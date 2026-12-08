@@ -249,6 +249,10 @@ impl UnifiedExecProcess {
         self.interaction_lock.clone()
     }
 
+    pub(super) fn state(&self) -> ProcessState {
+        self.state_rx.borrow().clone()
+    }
+
     pub fn has_exited(&self) -> bool {
         self.state_rx.borrow().has_exited
     }

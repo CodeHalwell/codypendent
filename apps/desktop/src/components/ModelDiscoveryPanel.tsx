@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { describeError, type LocalConfigClient, type ModelDiscovery } from "./localConfig.js";
 import { surfaceButton, surfaceStyles } from "./surfaceChrome.js";
 import { providerLabel } from "../modelPresentation.js";
@@ -10,18 +10,32 @@ export const ModelDiscoveryPanel: React.FC<{
   const [scanning, setScanning] = useState(false);
   const [report, setReport] = useState<ModelDiscovery | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const generation = useRef(0);
+  const pending = useRef(false);
+  useEffect(() => {
+    generation.current++;
+    pending.current = false;
+    setScanning(false); setReport(null); setError(null);
+    return () => { generation.current++; };
+  }, [client]);
   if (!client.discoverModels) return null;
 
   const scan = async () => {
+    if (pending.current) return;
+    pending.current = true;
+    const started = ++generation.current;
     setScanning(true);
+    setReport(null);
     setError(null);
     try {
-      setReport(await client.discoverModels!());
+      const found = await client.discoverModels!();
+      if (generation.current !== started) return;
+      setReport(found);
       onDiscovered?.();
     } catch (failure) {
-      setError(describeError(failure));
+      if (generation.current === started) setError(describeError(failure));
     } finally {
-      setScanning(false);
+      if (generation.current === started) { pending.current = false; setScanning(false); }
     }
   };
   const connected = report?.detected.filter((provider) => ["ready", "connected", "listed"].includes(provider.state)) ?? [];

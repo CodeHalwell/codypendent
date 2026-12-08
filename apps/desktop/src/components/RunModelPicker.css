@@ -1,0 +1,20 @@
+.run-model-backdrop { position: fixed; inset: 0; z-index: 200; background: color-mix(in srgb, var(--cody-canvas) 55%, transparent); display: grid; place-items: center; padding: 20px; }
+.run-model-dialog { width: min(100%, 490px); max-height: min(650px, 85vh); display: flex; flex-direction: column; background: var(--cody-panel-raised); color: var(--cody-text); border: 1px solid var(--cody-border-strong); border-radius: 16px; box-shadow: 0 20px 80px #0005; overflow: hidden; }
+.run-model-dialog header, .run-model-dialog footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; }
+.run-model-dialog header { font-size: 14px; }
+.run-model-dialog button { color: inherit; background: transparent; border: 0; border-radius: 8px; font: inherit; cursor: pointer; }
+.run-model-dialog button:disabled { opacity: .55; cursor: default; }
+.run-model-dialog button:focus-visible, .run-model-search:focus-within { outline: 2px solid var(--cody-accent); outline-offset: -2px; }
+.run-model-dialog header button { display: flex; padding: 6px; }
+.run-model-search { display: flex; align-items: center; gap: 8px; margin: 0 12px 10px; padding: 10px; border: 1px solid var(--cody-border-strong); border-radius: 8px; color: var(--cody-text-muted); }
+.run-model-search input { min-width: 0; width: 100%; border: 0; outline: 0; background: transparent; color: var(--cody-text); font: inherit; font-size: 13px; }
+.run-model-search input:focus-visible { outline: none !important; }
+.run-model-choices { overflow-y: auto; min-height: 0; padding: 0 8px; }
+.run-model-choices button { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; text-align: left; padding: 10px; font-size: 13px; }
+.run-model-choices button:hover, .run-model-choices button[aria-pressed="true"] { background: var(--cody-panel-hover); }
+.run-model-choices span { min-width: 0; overflow-wrap: anywhere; }
+.run-model-choices small { display: block; margin-top: 3px; color: var(--cody-text-muted); font-size: 11px; }
+.run-model-dialog p { padding: 0 16px; font-size: 12px; color: var(--cody-text-muted); }
+.run-model-dialog [role="alert"] { color: var(--cody-danger-text); }
+.run-model-dialog footer { border-top: 1px solid var(--cody-border); font-size: 11px; color: var(--cody-text-muted); }
+.run-model-dialog footer button { flex-shrink: 0; padding: 6px 8px; color: var(--cody-accent); }

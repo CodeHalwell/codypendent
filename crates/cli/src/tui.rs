@@ -46,7 +46,7 @@ use codypendent_protocol::{
     read_envelope, write_envelope, BlackboardItemDraft, BlackboardScope, Catchup, ClientId,
     ClientRole, Command, CommandBody, CommandId, DocumentEditLease, DocumentId, DocumentSync,
     Envelope, LearningId, ModelId, Payload, RepositoryId, SessionEvent, SessionId, Subscription,
-    UserId, WorkspaceId,
+    UserId, WorkspaceId, HOSTED_CRITIQUE_MODEL_ID,
 };
 use codypendent_runtime::models::{
     load_audio_models, provider_auth_id, MAX_PLAUSIBLE_CONTEXT_TOKENS,
@@ -67,6 +67,11 @@ use sqlx::Row;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, watch};
 use tokio::{io::AsyncBufReadExt, task::JoinHandle};
+
+mod approval_mode;
+mod model_context;
+mod provider_catalog;
+mod tool_output;
 
 use crate::commands;
 use crate::connection::Connection;
@@ -1190,11 +1195,10 @@ async fn boot_phase(
     state.blackboard = projections.blackboard;
     // MP1: seed the model-picker projection (models.toml + any measured
     // profile from `model_profiles`), exactly like the projections above.
-    state.models = load_model_cards(paths, &mut loader_warnings).await;
-    refresh_runnable_models(state, None);
-    // Task 8: seed the provider-catalog picker projection (the built-in
-    // catalog + any user `providers.toml`), exactly like `load_model_cards`.
-    state.providers = load_provider_cards(paths, &mut loader_warnings);
+    (state.models, state.hosted_critique) = load_model_cards(paths, &mut loader_warnings).await;
+    refresh_runnable_models(state, paths, None);
+    // Installed-agent version checks run after the composer opens.
+    reduce(state, Action::ProviderCatalogLoading);
     // P12: which local model servers are answering right now, so first-run
     // setup can say "Ollama is answering on localhost:11434" instead of
     // listing three servers as if any might be running. Loopback, a TCP
@@ -1598,6 +1602,11 @@ async fn event_loop<P: Presentation>(
     let mut catalog_refresh = tokio::task::JoinSet::new();
     spawn_agent_catalog_refresh(&mut catalog_refresh, paths, false);
     let mut catalog_refresh_requested = false;
+    let mut provider_catalog = provider_catalog::ProviderCatalogLoader::default();
+    provider_catalog.request(state, paths);
+    let mut approval_mode = approval_mode::ApprovalModeLoader::default();
+    approval_mode.request(state, paths, session_id, None);
+    let mut context_writer = model_context::ContextWriter::default();
 
     loop {
         // A CRDT sync needs an async merge (+ a suggestion re-read) that cannot run
@@ -1970,6 +1979,13 @@ async fn event_loop<P: Presentation>(
                     }
                     None => Action::NoOp,
                 },
+                Some(ReaderSignal::ToolOutputPreview { session, run_id, artifact, request_id, result }) => {
+                    if session == session_id {
+                        Action::ToolOutputPreviewReceived { run_id, artifact, request_id, result }
+                    } else {
+                        Action::NoOp
+                    }
+                },
                 Some(ReaderSignal::EditorOpened { session: opened_session, result }) => {
                     if opened_session == session_id {
                         match result {
@@ -2230,6 +2246,18 @@ async fn event_loop<P: Presentation>(
                 }
                 None => return Ok(()), // input bridge ended
             },
+            result = context_writer.next(), if context_writer.is_pending() => {
+                PendingActions::One(result)
+            },
+            result = approval_mode.next(), if approval_mode.is_pending() => {
+                PendingActions::One(result)
+            },
+            projection = provider_catalog.next(), if provider_catalog.is_pending() => {
+                if let Some(result) = projection {
+                    provider_catalog::apply(state, result);
+                }
+                PendingActions::One(Action::NoOp)
+            },
             refreshed = catalog_refresh.join_next(), if !catalog_refresh.is_empty() => {
                 PendingActions::One(match refreshed {
                     // A manual request must bypass the cache even if it
@@ -2241,15 +2269,11 @@ async fn event_loop<P: Presentation>(
                         Action::NoOp
                     }
                     Some(Ok((_, Ok(())))) => {
-                        let mut warnings = Vec::new();
-                        let providers = load_provider_cards(paths, &mut warnings);
-                        for warning in warnings {
-                            reduce(state, Action::Issue(warning));
-                        }
+                        provider_catalog.request(state, paths);
                         if std::mem::take(&mut catalog_refresh_requested) {
                             reduce(state, Action::Notice("agent catalogue updated".to_owned()));
                         }
-                        Action::ProviderCatalogLoaded(providers)
+                        Action::NoOp
                     }
                     Some(Ok((_, Err(error)))) => {
                         catalog_refresh_requested = false;
@@ -2444,6 +2468,8 @@ async fn event_loop<P: Presentation>(
                         let old_live = std::mem::replace(live, next_live);
                         old_live.shutdown();
                         session_id = next_session_id;
+                        approval_mode.request(state, paths, session_id, None);
+                        reduce(state, Action::ResetToolOutputPreviews);
                         subscriptions = next_subscriptions;
                         tracker = GapTracker::new(watermark);
                         replicas.clear();
@@ -2611,10 +2637,10 @@ async fn event_loop<P: Presentation>(
                     {
                         Ok(()) => {
                             let mut warnings = Vec::new();
-                            state.models = load_model_cards(paths, &mut warnings).await;
-                            refresh_runnable_models(state, Some(model_id));
-                            let providers = load_provider_cards(paths, &mut warnings);
-                            reduce(state, Action::ProviderCatalogLoaded(providers));
+                            (state.models, state.hosted_critique) =
+                                load_model_cards(paths, &mut warnings).await;
+                            refresh_runnable_models(state, paths, Some(model_id));
+                            provider_catalog.request(state, paths);
                             state.local_endpoints =
                                 crate::local_endpoints::probe_catalog_defaults(paths).await;
                             for warning in warnings {
@@ -2776,6 +2802,30 @@ async fn event_loop<P: Presentation>(
                 );
                 continue;
             }
+            if let Intent::LoadToolOutputPreview {
+                run_id,
+                artifact,
+                request_id,
+            } = &intent
+            {
+                if !codypendent_tui::state::pending_tool_output_preview(
+                    state,
+                    *run_id,
+                    artifact,
+                    *request_id,
+                ) {
+                    continue;
+                }
+                tool_output::spawn(
+                    paths.clone(),
+                    session_id,
+                    *run_id,
+                    artifact.clone(),
+                    *request_id,
+                    live.query_tx.clone(),
+                );
+                continue;
+            }
             if let Intent::OpenReviewedSource { run_id, file, line } = &intent {
                 let (run_id, file, line) = (*run_id, file.clone(), *line);
                 let paths = paths.clone();
@@ -2893,6 +2943,10 @@ async fn event_loop<P: Presentation>(
             // reloaded immediately after the atomic models.toml edit.
             if let Intent::RemoveModel { model_id } = &intent {
                 apply_remove_model(state, paths, model_id).await;
+                continue;
+            }
+            if let Intent::SetModelContext { model_id, tokens } = &intent {
+                context_writer.request(paths, model_id.clone(), *tokens);
                 continue;
             }
             // `QueryProviderModels` is the other client-only intent (model
@@ -3234,6 +3288,10 @@ async fn event_loop<P: Presentation>(
             // switch already happened (the renderer draws in the picked theme),
             // so all that remains is to remember it for the next launch.
             // `theme_select` reads it back below `--theme`/`CODYPENDENT_THEME`.
+            if let Intent::SetApprovalMode { mode } = &intent {
+                approval_mode.request(state, paths, session_id, Some(*mode));
+                continue;
+            }
             if let Intent::SetTheme { id } = &intent {
                 store.theme = Some(id.clone());
                 store.save(paths);
@@ -4297,6 +4355,13 @@ fn apply_projection(state: &mut AppState, projection: ProjectionLoad) {
 
 /// What the reader task forwards to the loop.
 enum ReaderSignal {
+    ToolOutputPreview {
+        session: SessionId,
+        run_id: codypendent_protocol::RunId,
+        artifact: codypendent_protocol::ArtifactRef,
+        request_id: u64,
+        result: Result<codypendent_tui::state::ToolOutputPreviewData, String>,
+    },
     /// Local editor launcher completion; never a daemon mutation.
     EditorOpened {
         session: SessionId,
@@ -5319,6 +5384,7 @@ fn intent_to_command(intent: Intent, session_id: SessionId, repository: &str) ->
         Intent::RefreshAgentCatalog => unreachable!(
             "RefreshAgentCatalog is handled by the client background registry task"
         ),
+        Intent::LoadToolOutputPreview { .. } => unreachable!("stored output previews use a separate bounded read"),
         Intent::OpenReviewedSource { .. } => unreachable!(
             "OpenReviewedSource is a local editor handoff, never a daemon command"
         ),
@@ -5337,6 +5403,8 @@ fn intent_to_command(intent: Intent, session_id: SessionId, repository: &str) ->
         Intent::SetTheme { .. } => unreachable!(
             "SetTheme is a local display preference persisted by the harness, never sent to the daemon"
         ),
+        Intent::SetApprovalMode { .. } => unreachable!("approval settings are persisted locally"),
+        Intent::SetModelContext { .. } => unreachable!("model context settings are persisted locally"),
         Intent::SetOnboardComplete | Intent::SetOnboardSkipped => unreachable!(
             "onboarding preferences are persisted locally by the harness, never sent to the daemon"
         ),
@@ -5720,8 +5788,8 @@ async fn apply_add_model(
         Ok(()) => {
             // Re-seed the model picker so the new model shows immediately.
             let mut warnings = Vec::new();
-            state.models = load_model_cards(paths, &mut warnings).await;
-            refresh_runnable_models(state, Some(ModelId(display_id.to_owned())));
+            (state.models, state.hosted_critique) = load_model_cards(paths, &mut warnings).await;
+            refresh_runnable_models(state, paths, Some(ModelId(display_id.to_owned())));
             for warning in warnings {
                 reduce(state, Action::Issue(warning));
             }
@@ -5763,32 +5831,13 @@ async fn apply_remove_model(state: &mut AppState, paths: &RuntimePaths, model_id
                 state.pending_model = None;
             }
             let mut warnings = Vec::new();
-            state.models = load_model_cards(paths, &mut warnings).await;
-            refresh_runnable_models(state, None);
+            (state.models, state.hosted_critique) = load_model_cards(paths, &mut warnings).await;
+            refresh_runnable_models(state, paths, None);
             for warning in warnings {
                 reduce(state, Action::Issue(warning));
             }
             reload_key_statuses(state, paths);
-            if let codypendent_tui::Overlay::ModelPicker { query, selected } = &mut state.overlay {
-                let needle = query.to_ascii_lowercase();
-                let matches: Vec<usize> = state
-                    .models
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, card)| {
-                        (needle.is_empty()
-                            || card.id.0.to_ascii_lowercase().contains(&needle)
-                            || card.provider.to_ascii_lowercase().contains(&needle))
-                        .then_some(index)
-                    })
-                    .collect();
-                *selected = (*selected).min(matches.len().saturating_sub(1));
-                state.selected_model = matches.get(*selected).copied().unwrap_or(0);
-            } else {
-                state.selected_model = state
-                    .selected_model
-                    .min(state.models.len().saturating_sub(1));
-            }
+            state.clamp_model_picker_selection();
             reduce(state, Action::Notice(format!("removed model {model_id}")));
         }
         Err(error) => reduce(
@@ -6155,12 +6204,8 @@ fn reload_key_statuses(state: &mut AppState, paths: &RuntimePaths) {
     }
 }
 
-/// The provider's OpenAI-compatible model-list URL: `<base_url>/models`. The
-/// catalog `base_url` already carries its version segment (`…/v1`, `…/v4`, …),
-/// so the list route is its sibling `/models` — never `/v1/models` (which would
-/// double the version). A trailing slash is trimmed so the join is exact.
 fn models_url(base_url: &str) -> String {
-    format!("{}/models", base_url.trim_end_matches('/'))
+    codypendent_providers::model_list_url(base_url, codypendent_providers::Protocol::OpenAiChat)
 }
 
 /// One entry of a provider's `/models` response, keeping the OPTIONAL metadata
@@ -7642,7 +7687,10 @@ async fn load_wire_knowledge(
 /// profile-list failure degrades every model to its **id-only fallback**
 /// (every badge absent) since profiles are best-effort enrichment, not the
 /// selectable list itself.
-async fn load_model_cards(paths: &RuntimePaths, warnings: &mut Vec<String>) -> Vec<ModelCard> {
+async fn load_model_cards(
+    paths: &RuntimePaths,
+    warnings: &mut Vec<String>,
+) -> (Vec<ModelCard>, Option<codypendent_protocol::ModelReadiness>) {
     use codypendent_daemon::model_profiles::ModelProfileStore;
     use codypendent_runtime::models::load_models;
 
@@ -7654,11 +7702,11 @@ async fn load_model_cards(paths: &RuntimePaths, warnings: &mut Vec<String>) -> V
                 "model picker unavailable (reading {}: {error})",
                 models_path.display()
             ));
-            return Vec::new();
+            return (Vec::new(), None);
         }
     };
     if configs.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
 
     let database_path = paths.data_dir.join("codypendent.db");
@@ -7695,7 +7743,7 @@ async fn load_model_cards(paths: &RuntimePaths, warnings: &mut Vec<String>) -> V
         pool.close().await;
     }
 
-    let probes = match crate::commands::probe_models(paths, None, false).await {
+    let mut probes = match crate::commands::probe_models(paths, None, false).await {
         Ok(probes) => probes
             .into_iter()
             .map(|probe| (probe.id, probe.readiness))
@@ -7705,6 +7753,7 @@ async fn load_model_cards(paths: &RuntimePaths, warnings: &mut Vec<String>) -> V
             HashMap::new()
         }
     };
+    let critique = probes.remove(&ModelId(HOSTED_CRITIQUE_MODEL_ID.into()));
     let mut cards = Vec::with_capacity(configs.len());
     for config in configs {
         let local = local_model_endpoint(&config.base_url);
@@ -7717,7 +7766,7 @@ async fn load_model_cards(paths: &RuntimePaths, warnings: &mut Vec<String>) -> V
         };
         cards.push(model_card(config, &profiles, readiness, local));
     }
-    cards
+    (cards, critique)
 }
 
 /// The authoritative non-secret runnable projection emitted after boot and
@@ -7735,7 +7784,21 @@ fn runnable_model_ids(cards: &[ModelCard]) -> Vec<ModelId> {
 /// Fold the current authoritative harness projection into reducer state. The
 /// optional id correlates an add/ACP attempt; background/boot/removal refreshes
 /// update the set without completing any onboarding attempt.
-fn refresh_runnable_models(state: &mut AppState, onboard_attempt: Option<ModelId>) {
+fn refresh_runnable_models(
+    state: &mut AppState,
+    paths: &RuntimePaths,
+    onboard_attempt: Option<ModelId>,
+) {
+    state.local_context_models = match model_context::local_models(paths) {
+        Ok(models) => models,
+        Err(error) => {
+            reduce(
+                state,
+                Action::Issue(format!("local context settings unavailable: {error}")),
+            );
+            Vec::new()
+        }
+    };
     let model_ids = runnable_model_ids(&state.models);
     reduce(
         state,
@@ -7985,13 +8048,9 @@ fn model_card(
             },
         )),
         cost_per_1k_usd: profile.map(|profile| profile.performance.cost_per_1k_tokens_usd),
-        // A measured profile is the freshest source, but an explicit
-        // `models.toml` value is authoritative when no profile exists. The old
-        // projection discarded that configured value and showed `—` even while
-        // the runtime was correctly using it.
-        context_tokens: profile
-            .and_then(|profile| profile.capabilities.context_tokens)
-            .or(configured_context),
+        // Explicit configuration is the user's budget; profiles advertise model capacity.
+        context_tokens: configured_context
+            .or_else(|| profile.and_then(|profile| profile.capabilities.context_tokens)),
     }
 }
 
@@ -12381,12 +12440,12 @@ api_key_env = "CODYPENDENT_TEST_NOT_CONFIGURED"
             }
         });
         let mut warnings = Vec::new();
-        let cards = load_model_cards(&paths, &mut warnings).await;
+        let (cards, _) = load_model_cards(&paths, &mut warnings).await;
         assert!(
             matches!(&cards[0].readiness, ModelReadiness::Unavailable(reason) if reason.contains("daemon reports"))
         );
         assert!(runnable_model_ids(&cards).is_empty());
-        let cards = load_model_cards(&paths, &mut warnings).await;
+        let (cards, _) = load_model_cards(&paths, &mut warnings).await;
         assert_eq!(cards[0].readiness, ModelReadiness::Unverified);
         assert_eq!(
             runnable_model_ids(&cards),

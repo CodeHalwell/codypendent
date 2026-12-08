@@ -41,9 +41,13 @@ use crate::types::{
 };
 
 mod import_resolution;
+mod project;
+pub(crate) use project::project_facts;
+mod test_syntax;
+pub use test_syntax::python_test_fingerprints;
 mod traversal;
 pub use traversal::{
-    GraphDirection, GraphTraversal, GraphTraversalKind, GraphTraversalMetadata,
+    GraphDirection, GraphTraversal, GraphTraversalKind, GraphTraversalMetadata, TraversalEdge,
     TRAVERSAL_DEFAULT_LIMIT, TRAVERSAL_MAX_LIMIT, TRAVERSAL_MAX_OFFSET,
 };
 
@@ -1142,6 +1146,97 @@ pub fn parse_symbols(path: &str, source: &str) -> Result<Vec<ParsedSymbol>, Code
         .collect())
 }
 
+/// Whether a Python module explicitly defines a discoverable stdlib TestCase.
+/// Inspect declarations without importing or executing repository code.
+pub fn has_unittest_case(source: &str) -> bool {
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&Language::Python.grammar()).is_err() {
+        return false;
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return false;
+    };
+    let module = tree.root_node();
+    let text = |node: tree_sitter::Node<'_>| &source[node.byte_range()];
+    let mut bases = Vec::new();
+    for item in module.named_children(&mut module.walk()) {
+        let item = item.child_by_field_name("definition").unwrap_or(item);
+        match item.kind() {
+            "import_statement" | "import_from_statement" => {
+                let module = item.child_by_field_name("module_name").map(text);
+                for leaf in item.children_by_field_name("name", &mut item.walk()) {
+                    let name = leaf.child_by_field_name("name").unwrap_or(leaf);
+                    let bound = text(leaf.child_by_field_name("alias").unwrap_or(name));
+                    match (module, text(name)) {
+                        (None, "unittest") => bases.push(format!("{bound}.TestCase")),
+                        (Some("unittest"), "TestCase") => bases.push(bound.to_owned()),
+                        _ => {}
+                    }
+                }
+            }
+            "class_definition" => {
+                let (Some(parents), Some(body)) = (
+                    item.child_by_field_name("superclasses"),
+                    item.child_by_field_name("body"),
+                ) else {
+                    continue;
+                };
+                if parents
+                    .named_children(&mut parents.walk())
+                    .any(|parent| bases.iter().any(|base| base == text(parent)))
+                    && body.named_children(&mut body.walk()).any(|member| {
+                        let member = member.child_by_field_name("definition").unwrap_or(member);
+                        member.kind() == "function_definition"
+                            && member
+                                .child_by_field_name("name")
+                                .is_some_and(|name| text(name).starts_with("test"))
+                    })
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod unittest_discovery_tests {
+    use super::has_unittest_case;
+
+    #[test]
+    fn resolves_decorated_cases_and_import_bindings() {
+        for (imports, base) in [
+            ("import os, unittest as ut", "ut.TestCase"),
+            ("from unittest import TestCase, skip", "TestCase"),
+            (
+                "from unittest import (\n    skip,\n    TestCase as Case,\n)",
+                "Case",
+            ),
+        ] {
+            let source = format!(
+                "{imports}\n@dec(True)\nclass Suite({base}):\n    @dec(False)\n    def test_item(self): pass\n"
+            );
+            assert!(has_unittest_case(&source), "{source}");
+        }
+    }
+
+    #[test]
+    fn rejects_unrelated_classes_and_unused_import_names() {
+        for (imports, base) in [
+            ("from .unittest import TestCase", "TestCase"),
+            ("from other import TestCase, skip", "TestCase"),
+            ("import unittest as ut", "unittest.TestCase"),
+            ("from unittest import TestCase as Case", "TestCase"),
+        ] {
+            let source =
+                format!("{imports}\nclass Suite({base}):\n    def test_item(self): pass\n");
+            assert!(!has_unittest_case(&source), "{source}");
+        }
+    }
+}
+
 // --------------------------------------------------------------------------
 // Semantic layer — LSP/compiler edge supersession (STEP 4.5)
 // --------------------------------------------------------------------------
@@ -1179,8 +1274,8 @@ pub struct SemanticUpsertOutcome {
 }
 
 /// One edge the agent claims exists that no parser can see — a route handler to
-/// the service it dispatches to, a config key to its reader. Endpoints are named
-/// the way they appear in the source, not by the `symbol_key` composite.
+/// the service it dispatches to, a config key to its reader. Each endpoint accepts
+/// a node ID from the repository or a symbol name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentEdgeAssertion {
     pub from_symbol: String,
@@ -1227,8 +1322,8 @@ pub enum AssertionResult {
 
 /// Fold agent-asserted edges into the graph at [`AGENT_ASSERTED_CONFIDENCE`].
 ///
-/// Endpoints are resolved with [`find_symbols`] — the same three-tier lookup
-/// `graph.callers_of` uses — so the agent names symbols as it read them. A name
+/// Node IDs resolve exactly within the repository. Names use [`find_symbols`],
+/// the same three-tier lookup `graph.callers_of` uses. A name
 /// that matches nothing, or matches more than one symbol, is refused rather than
 /// guessed at, and **no node is ever created**: an assertion is a claim about
 /// the graph, never an addition to it.
@@ -1290,6 +1385,18 @@ async fn resolve_asserted_endpoint(
     repository: RepositoryId,
     name: &str,
 ) -> Result<Result<String, AssertionResult>, CodeGraphError> {
+    if let Ok(id) = name.trim().parse::<CodeNodeId>() {
+        let key =
+            sqlx::query_scalar("SELECT symbol_key FROM code_nodes WHERE repository = ? AND id = ?")
+                .bind(repository.to_string())
+                .bind(id.to_string())
+                .fetch_optional(pool)
+                .await?;
+        return Ok(key.ok_or_else(|| AssertionResult::Unresolved {
+            symbol: name.to_owned(),
+            candidates: Vec::new(),
+        }));
+    }
     let matches = find_symbols(pool, repository, name, GRAPH_CANDIDATE_LIMIT).await?;
     match matches.as_slice() {
         [only] => Ok(Ok(only.key.stable_key())),
@@ -1921,10 +2028,11 @@ pub enum GraphQuestion {
 }
 
 /// One disclosed symbol in a [`GraphAnswer`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GraphHit {
     /// Stable identity accepted by the next traversal query.
     pub id: CodeNodeId,
+    pub reached_by: Option<TraversalEdge>,
     /// Validated by the daemon against the current source, when available.
     pub location: Option<codypendent_protocol::CodeGraphSourceLocation>,
     pub qualified_name: String,
@@ -1935,9 +2043,46 @@ pub struct GraphHit {
     pub revision: String,
 }
 
+impl GraphHit {
+    fn render_into(&self, out: &mut String, show_details: bool) {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            out,
+            "  {} {} — {} @{}",
+            kind_label(self.kind),
+            self.qualified_name,
+            self.source_path,
+            self.revision
+        );
+        if !show_details {
+            return;
+        }
+        let _ = writeln!(out, "    node_id: {}", self.id);
+        if let Some(edge) = &self.reached_by {
+            let _ = writeln!(
+                out,
+                "    reached by: {} --{}--> {} [{}; confidence {:.2}; revision {}]",
+                edge.from_name,
+                edge.relation,
+                edge.to_name,
+                edge.evidence_kind,
+                edge.confidence,
+                edge.edge_revision
+            );
+        }
+        if let Some(location) = &self.location {
+            let _ = writeln!(
+                out,
+                "    definition: {}:{}:{}",
+                location.source_path, location.line, location.column
+            );
+        }
+    }
+}
+
 /// The answer to one [`GraphQuestion`]: what was asked, what it resolved to, and
 /// the (bounded) symbols found — plus the candidates to try when nothing matched.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GraphAnswer {
     /// Absent for legacy query variants; never an invented pagination state.
     pub traversal: Option<GraphTraversalMetadata>,
@@ -1990,43 +2135,32 @@ impl GraphAnswer {
             "{} result{}{}\n",
             self.total,
             if self.total == 1 { "" } else { "s" },
-            if let Some(page) = &self.traversal {
-                format!(
-                    " (showing {} at offset {}{})",
-                    self.hits.len(),
-                    page.offset,
-                    if page.total_is_exact {
-                        ""
-                    } else {
-                        "; count is a lower bound"
-                    }
-                )
-            } else if self.truncated() {
-                format!(" (showing the first {})", self.hits.len())
-            } else {
-                String::new()
-            }
+            self.page_summary()
         ));
         for hit in &self.hits {
-            out.push_str(&format!(
-                "  {} {} — {} @{}\n",
-                kind_label(hit.kind),
-                hit.qualified_name,
-                hit.source_path,
-                hit.revision
-            ));
-            if self.traversal.is_some() {
-                out.push_str(&format!("    node_id: {}\n", hit.id));
-                if let Some(location) = &hit.location {
-                    out.push_str(&format!(
-                        "    definition: {}:{}:{}\n",
-                        location.source_path, location.line, location.column
-                    ));
-                }
-            }
+            hit.render_into(&mut out, self.traversal.is_some());
         }
         self.render_traversal(&mut out);
         out
+    }
+
+    fn page_summary(&self) -> String {
+        if let Some(page) = &self.traversal {
+            format!(
+                " (showing {} at offset {}{})",
+                self.hits.len(),
+                page.offset,
+                if page.total_is_exact {
+                    ""
+                } else {
+                    "; count is a lower bound"
+                }
+            )
+        } else if self.truncated() {
+            format!(" (showing the first {})", self.hits.len())
+        } else {
+            String::new()
+        }
     }
 
     fn render_traversal(&self, out: &mut String) {
@@ -2342,6 +2476,7 @@ fn assemble(
         .take(GRAPH_ANSWER_LIMIT)
         .map(|node| GraphHit {
             id: node.id,
+            reached_by: None,
             location: None,
             qualified_name: node.key.qualified_name,
             kind: node.key.kind,
@@ -2656,6 +2791,14 @@ fn build_file_graph(
     path: &str,
     source: &str,
 ) -> Result<BuiltGraph, CodeGraphError> {
+    build_file_graph_with_tree(repository, path, source).map(|(graph, _)| graph)
+}
+
+fn build_file_graph_with_tree(
+    repository: RepositoryId,
+    path: &str,
+    source: &str,
+) -> Result<(BuiltGraph, tree_sitter::Tree), CodeGraphError> {
     let language =
         language_for(Path::new(path)).ok_or_else(|| CodeGraphError::UnsupportedLanguage {
             path: path.to_owned(),
@@ -2709,11 +2852,14 @@ fn build_file_graph(
     builder.visit_items(tree.root_node(), &root_ctx);
     builder.resolve_calls();
 
-    Ok(BuiltGraph {
-        file_artifact,
-        nodes: builder.nodes,
-        edges: builder.edges,
-    })
+    Ok((
+        BuiltGraph {
+            file_artifact,
+            nodes: builder.nodes,
+            edges: builder.edges,
+        },
+        tree,
+    ))
 }
 
 impl Builder<'_> {

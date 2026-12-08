@@ -1,4 +1,13 @@
 /** Display names only. Provider IDs and model coordinates remain unchanged. */
+export const HOSTED_AUTO_MODEL_ID = "hosted-auto";
+export const HOSTED_AUTO_DESCRIPTION = "Route by task difficulty. Primary attempts can retry on the stronger tier.";
+export const HOSTED_CRITIQUE_MODEL_ID = "hosted-critique";
+export const HOSTED_CRITIQUE_DESCRIPTION = "GPT-6.2 Sol implements the task, then a different hosted model reviews the patch.";
+
+export function isHostedRunMode(id: string | null | undefined): boolean {
+  return id === HOSTED_AUTO_MODEL_ID || id === HOSTED_CRITIQUE_MODEL_ID;
+}
+
 const PROVIDERS: Record<string, string> = {
   openai: "OpenAI", anthropic: "Anthropic", google: "Google", gemini: "Gemini", "gemini-cli": "Gemini",
   "codex-acp": "Codex", codex: "Codex", "claude-acp": "Claude", "claude-code": "Claude",
@@ -42,6 +51,8 @@ export function modelVersionLabel(value: string): string {
 
 export function modelLabel(id: string): string {
   if (!id) return "Choose model";
+  if (id === HOSTED_AUTO_MODEL_ID) return "Hosted Auto";
+  if (id === HOSTED_CRITIQUE_MODEL_ID) return "Hosted Critique";
   if (id.startsWith("acp/")) {
     const coordinate = id.slice(4);
     const marker = coordinate.indexOf("#");

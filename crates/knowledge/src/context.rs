@@ -221,9 +221,9 @@ pub struct ContextManifest {
 }
 
 pub const GRAPH_TRAVERSAL_CONTEXT: &str = "=== CODE GRAPH ===\n\
-    Code relationships are available through bounded graph tools. Find a symbol with graph.find_symbols,\n\
-    inspect its definition, then follow callers, callees, imports and neighbouring symbols as needed.\n\
-    Request only relevant nodes and relationships; the repository graph is not included in context.";
+    With graph.project, browse the current worktree by path or role and inspect a file's relationships.\n\
+    For indexed symbols, use graph.find_symbols with a name and optional path, then follow the returned\n\
+    node ID to its definition, callers or dependencies. Check live source when working on edited files.";
 
 pub fn without_repository_map(text: &str) -> String {
     let mut output = text.to_string();

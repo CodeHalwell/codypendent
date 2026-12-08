@@ -16,12 +16,34 @@ use std::time::Duration;
 
 use codypendent_daemon::policy::{CommandScope, PathScope};
 use codypendent_protocol::{ArtifactRef, RunId};
+use tokio::io::AsyncReadExt;
 
-use super::{ArtifactSink, CommandRequest, Shell, ShellOutcome, ToolError};
+use super::{
+    secure_fs, ArtifactSink, CommandRequest, DirectoryEntryKind, ListDirectory, ListDirectoryInput,
+    ReadFile, Shell, ShellOutcome, ToolError,
+};
 
 /// The default per-run wall clock before the command scope's own ceiling clamps
 /// it ([`Shell::execute`] applies the tighter of the two).
 const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+async fn configured_command(path: &Path, scope: &PathScope) -> Option<String> {
+    if !secure_fs::entry_allowed(path, scope) {
+        return None;
+    }
+    let path = path.to_owned();
+    let scope = scope.clone();
+    let scoped = tokio::task::spawn_blocking(move || secure_fs::open_read(&path, &scope))
+        .await
+        .ok()?
+        .ok()?;
+    let mut contents = String::new();
+    tokio::fs::File::from_std(scoped.file)
+        .read_to_string(&mut contents)
+        .await
+        .ok()?;
+    Some(contents)
+}
 
 /// The structured result of a `repository.test` run — the shape a `test_result`
 /// blackboard artifact is built from: the resolved command, the exit status, and
@@ -37,7 +59,7 @@ pub struct RepositoryTestOutcome {
     pub success: bool,
     /// Whether the command was killed for exceeding its timeout.
     pub timed_out: bool,
-    /// A reference to the full captured stdout in the artifact store, if any.
+    /// Primary captured output. Failures prefer stderr, successes prefer stdout.
     pub output_ref: Option<ArtifactRef>,
     /// A one-line human summary of the outcome.
     pub summary: String,
@@ -57,28 +79,74 @@ impl RepositoryTest {
     /// `pyproject.toml` → `pytest`). Returns the program + args, or a legible reason
     /// nothing could be resolved.
     pub async fn detect_command(worktree: &Path) -> Result<Vec<String>, String> {
+        let root = tokio::fs::canonicalize(worktree)
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::detect_command_scoped(worktree, &PathScope::new(vec![root], vec![])).await
+    }
+
+    /// Resolve the command using the calling run's effective file-read scope.
+    pub async fn detect_command_scoped(
+        worktree: &Path,
+        scope: &PathScope,
+    ) -> Result<Vec<String>, String> {
         // Repo config surface: a `.codypendent/test-command` file, its contents a
         // whitespace-separated command line. Deliberately simple (no shell quoting);
         // a project needing more configures the command it wants to run.
         let configured = worktree.join(".codypendent").join("test-command");
-        if let Ok(contents) = tokio::fs::read_to_string(&configured).await {
+        if let Some(contents) = configured_command(&configured, scope).await {
             let tokens: Vec<String> = contents.split_whitespace().map(str::to_string).collect();
             if !tokens.is_empty() {
                 return Ok(tokens);
             }
         }
-        if worktree.join("Cargo.toml").is_file() {
-            return Ok(vec!["cargo".to_string(), "test".to_string()]);
+        for (file, command) in [
+            ("Cargo.toml", &["cargo", "test"][..]),
+            ("package.json", &["npm", "test"]),
+            ("pyproject.toml", &["pytest"]),
+        ] {
+            let path = worktree.join(file);
+            if secure_fs::entry_allowed(&path, scope) && path.is_file() {
+                return Ok(command.iter().map(|&s| s.to_owned()).collect());
+            }
         }
-        if worktree.join("package.json").is_file() {
-            return Ok(vec!["npm".to_string(), "test".to_string()]);
-        }
-        if worktree.join("pyproject.toml").is_file() {
-            return Ok(vec!["pytest".to_string()]);
+        let tests = worktree.join("tests");
+        if let Ok(list) = ListDirectory::execute(
+            &ListDirectoryInput {
+                path: tests.clone(),
+                limit: 64,
+            },
+            scope,
+        )
+        .await
+        {
+            for file in list
+                .entries
+                .iter()
+                .filter(|file| {
+                    file.kind == DirectoryEntryKind::File
+                        && file.name.starts_with("test_")
+                        && file.name.ends_with(".py")
+                })
+                .take(8)
+            {
+                if let Ok(page) = ReadFile::page(&tests.join(&file.name), scope, 0, 32 * 1024).await
+                {
+                    if !page.lossy
+                        && codypendent_knowledge::codegraph::has_unittest_case(&page.content)
+                    {
+                        return Ok(
+                            ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]
+                                .map(str::to_owned)
+                                .to_vec(),
+                        );
+                    }
+                }
+            }
         }
         Err(format!(
             "no test command could be resolved for {} — add a `.codypendent/test-command`, \
-             or a Cargo.toml / package.json / pyproject.toml",
+             or use a supported build manifest or tests/test_*.py unittest suite",
             worktree.display()
         ))
     }
@@ -96,6 +164,37 @@ impl RepositoryTest {
         sink: &dyn ArtifactSink,
         run_id: RunId,
     ) -> Result<RepositoryTestOutcome, ToolError> {
+        let outcome =
+            Self::run_command(command, worktree, path_scope, command_scope, sink, run_id).await?;
+        let display = command.join(" ");
+        let summary = if outcome.timed_out {
+            format!("`{display}` timed out")
+        } else {
+            match outcome.exit_code {
+                Some(0) => format!("`{display}` exited successfully (exit 0)"),
+                Some(code) => format!("`{display}` failed (exit {code})"),
+                None => format!("`{display}` was killed"),
+            }
+        };
+        Ok(RepositoryTestOutcome {
+            command: display,
+            exit_code: outcome.exit_code,
+            success: outcome.success(),
+            timed_out: outcome.timed_out,
+            output_ref: outcome.primary_output().cloned(),
+            summary,
+        })
+    }
+
+    /// Keep both streams for the agent's next turn, including failure diagnostics.
+    pub(crate) async fn run_command(
+        command: &[String],
+        worktree: &Path,
+        path_scope: &PathScope,
+        command_scope: &CommandScope,
+        sink: &dyn ArtifactSink,
+        run_id: RunId,
+    ) -> Result<ShellOutcome, ToolError> {
         let (program, args) = command
             .split_first()
             .ok_or_else(|| ToolError::ProgramNotAllowed(String::new()))?;
@@ -108,26 +207,7 @@ impl RepositoryTest {
             environment: Vec::new(),
             timeout: DEFAULT_TEST_TIMEOUT,
         };
-        let outcome: ShellOutcome =
-            Shell::execute(&request, path_scope, command_scope, sink, run_id).await?;
-        let display = command.join(" ");
-        let summary = if outcome.timed_out {
-            format!("`{display}` timed out")
-        } else {
-            match outcome.exit_code {
-                Some(0) => format!("`{display}` passed"),
-                Some(code) => format!("`{display}` failed (exit {code})"),
-                None => format!("`{display}` was killed"),
-            }
-        };
-        Ok(RepositoryTestOutcome {
-            command: display,
-            exit_code: outcome.exit_code,
-            success: outcome.success(),
-            timed_out: outcome.timed_out,
-            output_ref: outcome.stdout_ref.clone(),
-            summary,
-        })
+        Shell::execute(&request, path_scope, command_scope, sink, run_id).await
     }
 }
 
@@ -187,5 +267,39 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("no test command"), "legible reason: {err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detects_manifestless_unittest_only_for_visible_test_cases() {
+        let dir = tempdir().await;
+        let root = dir.path().canonicalize().unwrap();
+        let tests = root.join("tests");
+        std::fs::create_dir(&tests).unwrap();
+        let file = tests.join("test_words.py");
+        std::fs::write(
+            &file,
+            "from unittest.mock import Mock\ndef test_one(): assert Mock()\n",
+        )
+        .unwrap();
+        assert!(RepositoryTest::detect_command(&root).await.is_err());
+        std::fs::write(
+            &file,
+            "import unittest\nclass Words(unittest.TestCase):\n    def test_one(self): pass\n",
+        )
+        .unwrap();
+        assert_eq!(
+            RepositoryTest::detect_command(&root).await.unwrap(),
+            ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]
+        );
+        let denied = PathScope::new(vec![root.clone()], vec![file.clone()]);
+        assert!(RepositoryTest::detect_command_scoped(&root, &denied)
+            .await
+            .is_err());
+        std::fs::write(root.join("pyproject.toml"), "[project]\n").unwrap();
+        assert_eq!(
+            RepositoryTest::detect_command(&root).await.unwrap(),
+            ["pytest"]
+        );
     }
 }

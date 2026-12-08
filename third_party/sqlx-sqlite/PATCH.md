@@ -1,0 +1,5 @@
+# SQLx SQLite compatibility patch
+
+This directory contains the published `sqlx-sqlite` 0.8.6 driver from SQLx commit `bab1b022bd56a64f9a08b46b36b97c5cff19d77e`. The crate archive SHA-256 is `c2d12fe70b2c1b4401038055f90f151b78208de1f9f89a7dbfd41587a10c3eea`. The upstream source is preserved with trailing whitespace removed from doc comments in `src/connection/serialize.rs`. Both license texts are byte-identical. [Published crate](https://crates.io/crates/sqlx-sqlite/0.8.6) · [Upstream source](https://github.com/launchbadge/sqlx/tree/bab1b022bd56a64f9a08b46b36b97c5cff19d77e/sqlx-sqlite)
+
+The only upstream manifest change selects `libsqlite3-sys` 0.39.1, which bundles SQLite 3.54.1 and supports Rust 1.88. The root and Tauri workspaces use this driver to retain SQLx 0.8.6 while applying the SQLite security update. Remove the patch when an upstream SQLx release supports the patched SQLite dependency at the workspace's Rust minimum. [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0459.html)

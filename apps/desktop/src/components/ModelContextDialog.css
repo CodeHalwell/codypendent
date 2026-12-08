@@ -1,0 +1,10 @@
+.model-context-backdrop { position: fixed; inset: 0; z-index: 220; background: color-mix(in srgb, var(--cody-canvas) 55%, transparent); display: grid; place-items: center; padding: 20px; }
+.model-context-dialog { width: min(100%, 380px); box-sizing: border-box; padding: 20px; border: 1px solid var(--cody-border-strong); border-radius: 14px; background: var(--cody-panel-raised); color: var(--cody-text); box-shadow: 0 20px 80px #0005; }
+.model-context-dialog h3 { margin: 0; }
+.model-context-dialog p { font-size: 12px; color: var(--cody-text-muted); overflow-wrap: anywhere; }
+.model-context-dialog label { display: grid; gap: 8px; font-size: 13px; }
+.model-context-dialog input { box-sizing: border-box; width: 100%; padding: 9px; border: 1px solid var(--cody-border-strong); border-radius: 6px; background: var(--cody-panel); color: inherit; font: inherit; }
+.model-context-dialog footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.model-context-dialog button { padding: 7px 10px; border: 1px solid var(--cody-border-strong); border-radius: 6px; background: var(--cody-panel); color: inherit; font: inherit; cursor: pointer; }
+.model-context-dialog button:disabled { cursor: default; opacity: .6; }
+.model-context-dialog [role="alert"] { color: var(--cody-danger-text); }

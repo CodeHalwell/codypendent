@@ -23,7 +23,7 @@ const recipes = {
   providers: { tools: ["desktop.listProviders"], userControls: "Inspect discovery and authentication status, connect or edit providers and installed agents." },
   keys: { tools: [], userControls: "Set or remove provider credentials. Agents must not request, read or print secret values." },
   mode: { tools: ["plan_enter", "plan_exit"], userControls: "Select the next run's mode. Plan hand-offs are available only when those tools are offered." },
-  edges: { tools: ["graph.find_symbols", "graph.definition", "graph.callers_of", "graph.callees_of", "graph.neighbors", "graph.dependencies", "graph.blast_radius", "graph.tests_covering", "graph.assert_edge"], userControls: "Explore the graph with search, filters, physics, selection and source opening. Traverse small neighbourhoods; never inject the whole graph." },
+  edges: { tools: ["graph.project", "graph.find_symbols", "graph.definition", "graph.callers_of", "graph.callees_of", "graph.neighbors", "graph.dependencies", "graph.blast_radius", "graph.tests_covering", "graph.assert_edge"], userControls: "Explore the graph with search, filters, physics, selection and source opening. Traverse small neighbourhoods; never inject the whole graph." },
 } satisfies Record<DesktopView, { tools: string[]; userControls: string }>;
 
 export const DESKTOP_VIEW_TOKENS = NAV_GROUPS.flatMap(({ views }) => views.map(([view]) => view));

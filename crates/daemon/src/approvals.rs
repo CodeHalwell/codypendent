@@ -107,23 +107,52 @@ pub struct PendingApproval {
 /// `approvals.resolved_by` so the audit trail names the authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoApproval {
+    SafetyReview {
+        audit: String,
+    },
     /// Byte-identical action already Run-approved (existing behavior).
     RunDigest,
     /// A Pattern-scoped approval in this run covers the prefix.
-    RunPattern { pattern: String },
+    RunPattern {
+        pattern: String,
+    },
     /// A persisted repository rule covers the prefix.
-    RepositoryRule { rule_id: String, pattern: String },
+    RepositoryRule {
+        rule_id: String,
+        pattern: String,
+    },
 }
 
 impl AutoApproval {
     #[must_use]
     pub fn resolved_by(&self) -> String {
         match self {
+            AutoApproval::SafetyReview { audit } => format!("auto:safety-review:{audit}"),
             AutoApproval::RunDigest => "auto:run-scope".to_string(),
             AutoApproval::RunPattern { pattern } => format!("auto:pattern:{pattern}"),
             AutoApproval::RepositoryRule { rule_id, .. } => format!("auto:repo-rule:{rule_id}"),
         }
     }
+}
+
+pub(crate) async fn fence_safety_review(
+    connection: &mut sqlx::SqliteConnection,
+    session: SessionId,
+    run: RunId,
+    approval: Option<AutoApproval>,
+    risk: &mut Risk,
+) -> Option<AutoApproval> {
+    if !matches!(approval, Some(AutoApproval::SafetyReview { .. })) {
+        return approval;
+    }
+    if let Some(reason) = crate::auto_review::intent_guard_reason(
+        crate::auto_review::user_intent_changed(connection, session, run).await,
+        "User instructions changed before approval; manual approval required",
+    ) {
+        risk.reasons.push(reason.into());
+        return None;
+    }
+    approval
 }
 
 /// A structured approval-broker error. Every variant is machine-branchable; raw
@@ -152,6 +181,8 @@ pub enum ApprovalError {
     WaiterGone { approval_id: ApprovalId },
     #[error("session is closed")]
     SessionClosed,
+    #[error("run {run_id} has ended; its tool approval is no longer actionable")]
+    RunTerminated { run_id: RunId },
     /// Pattern or repository scope requested for an unlearnable action or missing repository.
     #[error(
         "this action cannot be generalized to a rule — approve it Once or for the Run instead"
@@ -167,8 +198,38 @@ pub enum ApprovalError {
     Serde(#[from] serde_json::Error),
 }
 
+fn record_safety_review(
+    risk: &mut Risk,
+    outcome: crate::auto_review::ReviewOutcome,
+) -> Result<Option<AutoApproval>, ApprovalError> {
+    risk.reasons
+        .push(format!("Auto review: {}", outcome.reason));
+    if outcome.model.is_some()
+        || outcome.prompt_tokens.is_some()
+        || outcome.completion_tokens.is_some()
+    {
+        risk.reasons.push(format!(
+            "Reviewer: {}; input tokens: {}; output tokens: {}",
+            outcome.model.as_deref().unwrap_or("unreported"),
+            outcome
+                .prompt_tokens
+                .map_or_else(|| "unmeasured".into(), |count| count.to_string()),
+            outcome
+                .completion_tokens
+                .map_or_else(|| "unmeasured".into(), |count| count.to_string())
+        ));
+    }
+    if outcome.approve {
+        Ok(Some(AutoApproval::SafetyReview {
+            audit: serde_json::to_string(&outcome)?,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
 async fn enqueue_control_plane_decision(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     approval_id: ApprovalId,
 ) -> Result<(), ApprovalError> {
     crate::control_plane_sync::outbox::enqueue_approval_decision_snapshot(
@@ -178,6 +239,94 @@ async fn enqueue_control_plane_decision(
     .await
     .map_err(|error| ApprovalError::Corrupt(format!("control-plane outbox: {error}")))?;
     Ok(())
+}
+
+async fn ensure_approval_run(
+    connection: &mut sqlx::SqliteConnection,
+    session: SessionId,
+    run: RunId,
+    action: &ProposedAction,
+) -> Result<(), ApprovalError> {
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM runs WHERE id = ? AND session_id = ?")
+            .bind(run.to_string())
+            .bind(session.to_string())
+            .fetch_optional(connection)
+            .await?;
+    let Some(state) = state else {
+        return Err(ApprovalError::RunTerminated { run_id: run });
+    };
+    if matches!(action, ProposedAction::RestoreCheckpoint { .. }) {
+        return Ok(());
+    }
+    let state = crate::projections::run_state_from_db(&state);
+    if crate::projections::is_terminal(state) || state == codypendent_protocol::RunState::Unknown {
+        return Err(ApprovalError::RunTerminated { run_id: run });
+    }
+    Ok(())
+}
+
+async fn expire_approval_in_tx(
+    connection: &mut sqlx::SqliteConnection,
+    approval_id: ApprovalId,
+    session: SessionId,
+    now: DateTime<Utc>,
+) -> Result<Option<SessionEvent>, ApprovalError> {
+    let now_str = now.to_rfc3339();
+    let updated = sqlx::query("UPDATE approvals SET state = 'expired', resolved_at = ? WHERE id = ? AND state = 'pending'")
+        .bind(&now_str).bind(approval_id.to_string()).execute(&mut *connection).await?;
+    if updated.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let sequence = next_sequence(&mut *connection, session).await?;
+    let body = EventBody::ApprovalResolved {
+        approval_id,
+        decision: ApprovalDecision::Reject,
+    };
+    append_event(
+        &mut *connection,
+        session,
+        sequence,
+        &Actor::System,
+        &body,
+        &now_str,
+    )
+    .await?;
+    crate::inbox::resolve_approval_entry(&mut *connection, approval_id, now)
+        .await
+        .map_err(|error| ApprovalError::Corrupt(format!("approval inbox expiry: {error}")))?;
+    enqueue_control_plane_decision(connection, approval_id).await?;
+    Ok(Some(SessionEvent {
+        sequence: u64::try_from(sequence)
+            .map_err(|_| ApprovalError::Corrupt("invalid expiry sequence".into()))?,
+        occurred_at: now,
+        causation_id: None,
+        correlation_id: None,
+        actor: Actor::System,
+        body,
+    }))
+}
+
+pub(crate) async fn expire_run_in_tx(
+    connection: &mut sqlx::SqliteConnection,
+    session: SessionId,
+    run: RunId,
+    now: DateTime<Utc>,
+) -> Result<Vec<SessionEvent>, ApprovalError> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT a.id FROM approvals a JOIN runs r ON r.id = a.run_id WHERE a.run_id = ? AND r.session_id = ? \
+         AND r.state IN ('Completed','Failed','Cancelled') AND a.state = 'pending' \
+         AND COALESCE(CASE WHEN json_valid(a.action_json) THEN json_extract(a.action_json,'$.type') END,'') != 'RestoreCheckpoint' ORDER BY a.id",
+    ).bind(run.to_string()).bind(session.to_string()).fetch_all(&mut *connection).await?;
+    let mut events = Vec::new();
+    for id in ids {
+        if let Some(event) =
+            expire_approval_in_tx(&mut *connection, parse_approval_id(&id)?, session, now).await?
+        {
+            events.push(event);
+        }
+    }
+    Ok(events)
 }
 
 /// The registry of live waiters, shared by every clone of a broker.
@@ -193,6 +342,7 @@ type Waiters = Arc<Mutex<HashMap<ApprovalId, watch::Sender<Option<ApprovalDecisi
 #[derive(Debug, Clone, Default)]
 pub struct ApprovalBroker {
     waiters: Waiters,
+    auto_review: Option<crate::auto_review::AutoReview>,
     /// The live fan-out to publish an approval's lifecycle events on, when the
     /// broker is wired into a running daemon. `None` in the executor-less server
     /// and in unit tests, where nothing is attached to observe them (the events
@@ -202,6 +352,77 @@ pub struct ApprovalBroker {
 }
 
 impl ApprovalBroker {
+    async fn notify_expiration(&self, session: SessionId, event: SessionEvent) {
+        if let EventBody::ApprovalResolved {
+            approval_id,
+            decision,
+        } = event.body
+        {
+            self.wake(approval_id, decision).await;
+        }
+        if let Some(hub) = &self.subscriptions {
+            hub.publish(session, event);
+        }
+    }
+    pub async fn wake_resolutions(&self, events: &[SessionEvent]) {
+        for event in events {
+            if let EventBody::ApprovalResolved {
+                approval_id,
+                decision,
+            } = event.body
+            {
+                self.wake(approval_id, decision).await;
+            }
+        }
+    }
+
+    pub async fn expire_for_run(
+        &self,
+        pool: &SqlitePool,
+        run: RunId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ApprovalId>, ApprovalError> {
+        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let session: Option<String> =
+            sqlx::query_scalar("SELECT session_id FROM runs WHERE id = ?")
+                .bind(run.to_string())
+                .fetch_optional(&mut *transaction)
+                .await?;
+        let Some(session) = session else {
+            return Ok(Vec::new());
+        };
+        let session = parse_session_id(&session)?;
+        let events = expire_run_in_tx(&mut transaction, session, run, now).await?;
+        transaction.commit().await?;
+        let mut expired = Vec::new();
+        for event in events {
+            if let EventBody::ApprovalResolved { approval_id, .. } = event.body {
+                expired.push(approval_id);
+            }
+            self.notify_expiration(session, event).await;
+        }
+        Ok(expired)
+    }
+    pub fn with_auto_review(mut self, review: crate::auto_review::AutoReview) -> Self {
+        self.auto_review = Some(review);
+        self
+    }
+
+    async fn safety_review(
+        &self,
+        pool: &SqlitePool,
+        session: SessionId,
+        run: RunId,
+        action: &ProposedAction,
+        capabilities: &[Capability],
+        enabled: bool,
+    ) -> Option<crate::auto_review::ReviewOutcome> {
+        if !enabled {
+            return None;
+        }
+        let review = self.auto_review.as_ref()?;
+        Some(review.check(pool, session, run, action, capabilities).await)
+    }
     /// A broker with an empty waiter registry and no live fan-out.
     pub fn new() -> Self {
         Self::default()
@@ -305,20 +526,16 @@ impl ApprovalBroker {
         run_id: RunId,
         repository: Option<&str>,
         action: ProposedAction,
-        risk: Risk,
+        mut risk: Risk,
         capabilities: Vec<Capability>,
         expires_at: Option<DateTime<Utc>>,
         allow_run_reuse: bool,
     ) -> Result<ApprovalId, ApprovalError> {
         let digest = action_digest(&action)?;
         let action_json = serde_json::to_string(&action)?;
-        let risk_json = serde_json::to_string(&risk)?;
         let capabilities_json = serde_json::to_string(&capabilities)?;
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let expires_str = expires_at.map(|t| t.to_rfc3339());
 
-        let auto_approve: Option<AutoApproval> = if allow_run_reuse {
+        let mut auto_approve: Option<AutoApproval> = if allow_run_reuse {
             if self.run_scoped_match(pool, run_id, &digest).await? {
                 Some(AutoApproval::RunDigest)
             } else {
@@ -329,6 +546,23 @@ impl ApprovalBroker {
             None
         };
 
+        if let Some(outcome) = self
+            .safety_review(
+                pool,
+                session_id,
+                run_id,
+                &action,
+                &capabilities,
+                allow_run_reuse && auto_approve.is_none(),
+            )
+            .await
+        {
+            auto_approve = record_safety_review(&mut risk, outcome)?;
+        }
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let expires_str = expires_at.map(|t| t.to_rfc3339());
+
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let open: Option<(i64,)> =
             sqlx::query_as("SELECT 1 FROM sessions WHERE id = ? AND state != 'closed'")
@@ -338,6 +572,10 @@ impl ApprovalBroker {
         if open.is_none() {
             return Err(ApprovalError::SessionClosed);
         }
+        ensure_approval_run(&mut tx, session_id, run_id, &action).await?;
+        auto_approve =
+            fence_safety_review(&mut tx, session_id, run_id, auto_approve, &mut risk).await;
+        let risk_json = serde_json::to_string(&risk)?;
         let state = if auto_approve.is_some() {
             ApprovalState::Approved
         } else {
@@ -622,6 +860,10 @@ impl ApprovalBroker {
             });
         }
         let session_id = parse_session_id(&session_id)?;
+        if decision == ApprovalDecision::Approve {
+            let action = serde_json::from_str(&action_json)?;
+            ensure_approval_run(tx, session_id, parse_run_id(&run_id)?, &action).await?;
+        }
 
         let mut computed_pattern: Option<String> = None;
         if decision == ApprovalDecision::Approve
@@ -743,39 +985,13 @@ impl ApprovalBroker {
             }
             let approval_id = parse_approval_id(&id_str)?;
             let session_id = parse_session_id(&session_str)?;
-            let now_str = now.to_rfc3339();
-
             let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-            let updated = sqlx::query(
-                "UPDATE approvals SET state = 'expired', resolved_at = ? \
-                 WHERE id = ? AND state = 'pending'",
-            )
-            .bind(&now_str)
-            .bind(approval_id.to_string())
-            .execute(&mut *tx)
-            .await?;
-            if updated.rows_affected() != 1 {
-                // Resolved concurrently; skip.
-                continue;
-            }
-            let seq = next_sequence(&mut *tx, session_id).await?;
-            append_event(
-                &mut *tx,
-                session_id,
-                seq,
-                &Actor::System,
-                &EventBody::ApprovalResolved {
-                    approval_id,
-                    decision: ApprovalDecision::Reject,
-                },
-                &now_str,
-            )
-            .await?;
-            enqueue_control_plane_decision(&mut tx, approval_id).await?;
+            let event = expire_approval_in_tx(&mut tx, approval_id, session_id, now).await?;
             tx.commit().await?;
-
-            self.wake(approval_id, ApprovalDecision::Reject).await;
-            self.publish_resolved(session_id, seq, now, approval_id);
+            let Some(event) = event else {
+                continue;
+            };
+            self.notify_expiration(session_id, event).await;
             expired += 1;
         }
         Ok(expired)
@@ -795,7 +1011,8 @@ impl ApprovalBroker {
             "SELECT a.id, r.session_id FROM approvals a \
              JOIN runs r ON a.run_id = r.id \
              WHERE a.state = 'pending' \
-               AND r.state IN ('Completed', 'Failed', 'Cancelled')",
+               AND r.state IN ('Completed', 'Failed', 'Cancelled') \
+               AND COALESCE(CASE WHEN json_valid(a.action_json) THEN json_extract(a.action_json,'$.type') END,'') != 'RestoreCheckpoint'",
         )
         .fetch_all(pool)
         .await?;
@@ -804,38 +1021,13 @@ impl ApprovalBroker {
         for (id_str, session_str) in candidates {
             let approval_id = parse_approval_id(&id_str)?;
             let session_id = parse_session_id(&session_str)?;
-            let now_str = now.to_rfc3339();
-
             let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-            let updated = sqlx::query(
-                "UPDATE approvals SET state = 'expired', resolved_at = ? \
-                 WHERE id = ? AND state = 'pending'",
-            )
-            .bind(&now_str)
-            .bind(approval_id.to_string())
-            .execute(&mut *tx)
-            .await?;
-            if updated.rows_affected() != 1 {
-                continue;
-            }
-            let seq = next_sequence(&mut *tx, session_id).await?;
-            append_event(
-                &mut *tx,
-                session_id,
-                seq,
-                &Actor::System,
-                &EventBody::ApprovalResolved {
-                    approval_id,
-                    decision: ApprovalDecision::Reject,
-                },
-                &now_str,
-            )
-            .await?;
-            enqueue_control_plane_decision(&mut tx, approval_id).await?;
+            let event = expire_approval_in_tx(&mut tx, approval_id, session_id, now).await?;
             tx.commit().await?;
-
-            self.wake(approval_id, ApprovalDecision::Reject).await;
-            self.publish_resolved(session_id, seq, now, approval_id);
+            let Some(event) = event else {
+                continue;
+            };
+            self.notify_expiration(session_id, event).await;
             expired.push(approval_id);
         }
         Ok(expired)
@@ -844,33 +1036,6 @@ impl ApprovalBroker {
     /// Publish an `ApprovalResolved { Reject }` produced by an expiry to any
     /// live subscribers (persist-before-publish: callers commit first). Without
     /// this, an expiry is durable but invisible until the client re-attaches.
-    fn publish_resolved(
-        &self,
-        session_id: SessionId,
-        seq: i64,
-        now: DateTime<Utc>,
-        approval_id: ApprovalId,
-    ) {
-        if let Some(hub) = &self.subscriptions {
-            if let Ok(sequence) = u64::try_from(seq) {
-                hub.publish(
-                    session_id,
-                    SessionEvent {
-                        sequence,
-                        occurred_at: now,
-                        causation_id: None,
-                        correlation_id: None,
-                        actor: Actor::System,
-                        body: EventBody::ApprovalResolved {
-                            approval_id,
-                            decision: ApprovalDecision::Reject,
-                        },
-                    },
-                );
-            }
-        }
-    }
-
     /// Re-load every `pending` approval on daemon restart and re-register a
     /// waiter for each, so newly attached clients can re-surface the request and
     /// a resuming run can [`await_decision`](Self::await_decision) again. Nothing

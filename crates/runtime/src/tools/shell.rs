@@ -77,6 +77,15 @@ pub struct ShellOutcome {
 }
 
 impl ShellOutcome {
+    /// Stream to attach to the tool event when it can carry only one artifact.
+    pub fn primary_output(&self) -> Option<&ArtifactRef> {
+        if self.success() {
+            self.stdout_ref.as_ref().or(self.stderr_ref.as_ref())
+        } else {
+            self.stderr_ref.as_ref().or(self.stdout_ref.as_ref())
+        }
+    }
+
     /// Whether the command completed with a zero exit code.
     pub fn success(&self) -> bool {
         self.exit_code == Some(0)

@@ -23,7 +23,7 @@ use unicode_width::UnicodeWidthStr;
 
 use codypendent_protocol::{
     AgentMode, ApprovalScope, BudgetDimension, ProposedAction, Risk, RiskLevel, RunDisposition,
-    RunState,
+    RunState, HOSTED_AUTO_MODEL_ID, HOSTED_CRITIQUE_MODEL_ID,
 };
 
 use crate::action::{Action, KeyTarget};
@@ -33,11 +33,13 @@ use crate::reduce::capability_label;
 use crate::remote_ui_host::{TERMINAL_CENTRAL_SLOTS, TERMINAL_OVERLAY_SLOTS};
 use crate::state::{
     filter_council_member_models, filter_key_rows, filter_model_names, filter_models, filter_modes,
-    filter_onboard_providers, filter_providers, filter_themes, filter_unsloth_quants,
-    filter_unsloth_repos, AddModelRow, AppState, CouncilBuilderState, CouncilBuilderStep, DocFocus,
-    DocLeaseState, KeyStatus, LayoutMode, Link, ModelCard, ModelListOrigin, ModelLocationLabel,
-    ModelReadiness, OnboardProviderClass, OnboardStep, Overlay, Pane, PatchSummary, ProviderCard,
-    RunActivity, RunView, ToolCard, ToolStatus, TranscriptEntry, UnslothQuantCard, UnslothRepoCard,
+    filter_onboard_providers, filter_providers, filter_run_models, filter_themes,
+    filter_unsloth_quants, filter_unsloth_repos, AddModelRow, AppState, CouncilBuilderState,
+    CouncilBuilderStep, DocFocus, DocLeaseState, KeyStatus, LayoutMode, Link, ModelCard,
+    ModelListOrigin, ModelLocationLabel, ModelReadiness, OnboardProviderClass, OnboardStep,
+    Overlay, Pane, PatchSummary, ProviderCard, RunActivity, RunView, ToolCard, ToolStatus,
+    TranscriptEntry, UnslothQuantCard, UnslothRepoCard, HOSTED_AUTO_DESCRIPTION, HOSTED_AUTO_LABEL,
+    HOSTED_AUTO_ROW, HOSTED_CRITIQUE_DESCRIPTION, HOSTED_CRITIQUE_LABEL, HOSTED_CRITIQUE_ROW,
     NOTE_INLINE_LINE_THRESHOLD,
 };
 use crate::theme::{Theme, Tone};
@@ -327,6 +329,14 @@ pub(crate) fn context_severity_color(percent: Option<u16>, theme: &Theme) -> Col
     }
 }
 
+fn model_selection_label(model_id: &str) -> &str {
+    match model_id {
+        HOSTED_AUTO_MODEL_ID => HOSTED_AUTO_LABEL,
+        HOSTED_CRITIQUE_MODEL_ID => HOSTED_CRITIQUE_LABEL,
+        _ => model_id,
+    }
+}
+
 fn render_run_telemetry(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let status = state.status();
     // A newly staged model is the user's current selection for the next run.
@@ -334,9 +344,13 @@ fn render_run_telemetry(frame: &mut Frame, area: Rect, state: &AppState, theme: 
     // strip never appears to ignore a successful picker action.
     let model = state.pending_model.as_ref().or(status.model.as_ref());
     let model_card = model.and_then(|id| state.models.iter().find(|card| card.id == *id));
-    let model_label = model.map_or("none", |id| id.0.as_str());
+    let model_label = model.map_or("none", |id| model_selection_label(&id.0));
     let provider_label = model_card.map_or("—", |card| card.provider.as_str());
-    let context_window = model_card.and_then(|card| card.context_tokens);
+    let context_window = state
+        .selected_run()
+        .and_then(|run| run.context_breakdown)
+        .map(|context| context.window_tokens)
+        .or_else(|| model_card.and_then(|card| card.context_tokens));
     let context = match (status.context_percent, context_window) {
         (Some(percent), Some(tokens)) => format!(
             "{percent}% used/{}% left/{}",
@@ -473,6 +487,15 @@ fn render_run_telemetry(frame: &mut Frame, area: Rect, state: &AppState, theme: 
     ];
     let verbose = area.width >= 160;
     let mut optional: Vec<TelemetryItem> = Vec::new();
+    // A session with no known approval mode (never configured, load failed)
+    // stays silent: the committed contract keeps zero-approval sessions free
+    // of approval noise in the primary shell.
+    if state.approval_mode.is_some() || state.approval_mode_pending {
+        optional.push(TelemetryItem {
+            text: format!("new approvals:{}", state.approval_mode_label()),
+            color: theme.text.secondary,
+        });
+    }
     optional.push(TelemetryItem {
         text: format!("via {}", truncate_display_width(provider_label, 18)),
         color: theme.text.secondary,
@@ -618,7 +641,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
         .pending_model
         .as_ref()
         .or(status.model.as_ref())
-        .map(|model| truncate(&model.0, 22));
+        .map(|model| truncate(model_selection_label(&model.0), 22));
     // The measured figure when there is one, else the budget projection. The
     // gate is "is anything known", so a run whose provider reported tokens but
     // no price still gets a chip.
@@ -1497,8 +1520,18 @@ fn for_each_row_filtered<'a>(
         }
         let is_last_run = Some(run_idx) == last_run_idx;
         let last_entry_idx = run.transcript.len().checked_sub(1);
+        let run_model = run
+            .model
+            .as_ref()
+            .filter(|model| !model.0.trim().is_empty());
         let mut produced = false;
         let mut prev_was_agent_cell = false;
+        // The model of the most recent response entry, used as the baseline a
+        // new response is compared against: an unattributed reply inside a run
+        // that HAS a model context starts a new header (it must not inherit
+        // the previous response's identity), while a run that has never named
+        // a model keeps one header per turn.
+        let mut last_response_model: Option<Option<&codypendent_protocol::ModelId>> = None;
         for (idx, entry) in run.transcript.iter().enumerate() {
             let streaming_tail = is_last_run
                 && last_entry_idx == Some(idx)
@@ -1506,9 +1539,15 @@ fn for_each_row_filtered<'a>(
             let is_agent_cell = matches!(
                 entry,
                 TranscriptEntry::Model { .. }
+                    | TranscriptEntry::Reasoning { .. }
                     | TranscriptEntry::Tool(_)
                     | TranscriptEntry::Patch(_)
             );
+            let response_model = matches!(
+                entry,
+                TranscriptEntry::Model { .. } | TranscriptEntry::Reasoning { .. }
+            )
+            .then(|| entry.response_model());
             // One blank before the first backstage/note entry that follows an
             // agent reply, so the dim "memory updated"/"context carried"
             // notes don't jam straight onto the model's text. `prev_was_agent_cell`
@@ -1530,7 +1569,15 @@ fn for_each_row_filtered<'a>(
                 }
                 seen_user_turn = true;
                 awaiting_header = true;
-            } else if is_agent_cell && awaiting_header {
+            } else if is_agent_cell
+                && (awaiting_header
+                    || match &response_model {
+                        Some(entry_model) => {
+                            *entry_model != last_response_model.unwrap_or(run_model)
+                        }
+                        None => false,
+                    })
+            {
                 if produced {
                     visit(Row::built(Line::raw("")));
                 }
@@ -1545,9 +1592,12 @@ fn for_each_row_filtered<'a>(
                         Style::default().fg(accent),
                     ));
                 }
-                if let Some(model) = &run.model {
+                if let Some(model) = response_model {
                     spans.push(Span::styled(
-                        format!(" · {model}"),
+                        model.map_or_else(
+                            || " · model unreported".to_owned(),
+                            |model| format!(" · {model}"),
+                        ),
                         Style::default().fg(theme.text.muted),
                     ));
                 }
@@ -1555,15 +1605,21 @@ fn for_each_row_filtered<'a>(
                 visit(Row::built(Line::from(spans)));
                 produced = true;
                 awaiting_header = false;
+                if response_model.is_some() {
+                    last_response_model = response_model;
+                }
             }
+            let selected = browsed == Some((run_idx, idx));
             match entry {
-                TranscriptEntry::Model { text, rendered } => {
+                TranscriptEntry::Model { text, rendered, .. } => {
                     let accent = mode_accent(run.mode, theme);
                     match rendered {
                         // RICH: finalized and not the live tail → borrow cached lines.
                         Some(lines) if !streaming_tail => {
                             for rl in lines {
-                                visit(Row::rich(rl).with_rail(accent));
+                                let mut row = Row::rich(rl).with_rail(accent);
+                                row.selected = selected;
+                                visit(row);
                                 produced = true;
                             }
                         }
@@ -1577,10 +1633,11 @@ fn for_each_row_filtered<'a>(
                             let style = Style::default().fg(theme.agent.model_text);
                             for (i, l) in rows.into_iter().enumerate() {
                                 let prefix = if i == 0 { "▌ " } else { "  " };
-                                visit(
+                                let mut row =
                                     Row::model(prefix, l, streaming_tail && i == last, style)
-                                        .with_rail(accent),
-                                );
+                                        .with_rail(accent);
+                                row.selected = selected;
+                                visit(row);
                                 produced = true;
                             }
                         }
@@ -1591,7 +1648,6 @@ fn for_each_row_filtered<'a>(
                     // Highlighted only while the transcript is being BROWSED
                     // (`Alt-↑`/`Alt-↓`); a stale `transcript_selected` from an
                     // earlier click must not paint a selection nobody asked for.
-                    let selected = browsed == Some((run_idx, idx));
                     entry_lines_with_run(other, run, theme, selected, false, &mut scratch);
                     // Every run's fold heads are click targets, not just the
                     // selected run's: each follow-up message opens a new run, so
@@ -1959,8 +2015,13 @@ fn hash_entry(entry: &TranscriptEntry, hash: &mut MeasureHash) {
             hash.add(0x01);
             hash.text(text);
         }
-        TranscriptEntry::Model { text, rendered } => {
+        TranscriptEntry::Model {
+            text,
+            rendered,
+            model,
+        } => {
             hash.add(0x02);
+            hash.debug(model);
             // BOTH forms, always: which one the walk reads depends on whether
             // this entry is the streaming tail, and hashing only the live one
             // would tie this function to that rule.
@@ -2007,7 +2068,7 @@ fn hash_entry(entry: &TranscriptEntry, hash: &mut MeasureHash) {
             match output_preview {
                 Some(preview) => {
                     hash.add(1);
-                    hash.text(preview);
+                    hash.debug(preview);
                 }
                 None => hash.add(0),
             }
@@ -2066,10 +2127,15 @@ fn hash_entry(entry: &TranscriptEntry, hash: &mut MeasureHash) {
             hash.text(text);
             hash.add(u64::from(*expanded));
         }
-        TranscriptEntry::Reasoning { text, expanded } => {
+        TranscriptEntry::Reasoning {
+            text,
+            expanded,
+            model,
+        } => {
             // Own discriminant: reasoning and a note with identical text must
             // not collide in the render cache, or one would paint as the other.
             hash.add(0x0b);
+            hash.debug(model);
             hash.text(text);
             hash.add(u64::from(*expanded));
         }
@@ -2148,6 +2214,8 @@ struct TranscriptLayout {
     content_rows: u32,
     browsed_span: Option<(u32, u32)>,
     runs: Vec<RunPlacement>,
+    #[cfg(test)]
+    measured_runs: Vec<usize>,
 }
 
 /// A run whose measurement is being walked out right now.
@@ -2190,18 +2258,16 @@ fn measure_transcript(
 ) -> TranscriptLayout {
     let mut memo = cache.map(crate::state::TranscriptMeasureCache::entries);
     if let Some(memo) = memo.as_deref_mut() {
-        // A run appended or a session swapped: the slots no longer line up with
-        // the runs, so start over rather than trust an index.
-        if memo.len() != runs.len() {
-            memo.clear();
-            memo.resize(runs.len(), None);
-        }
+        // Keep valid prefix slots; each run's full key rejects shifted or changed content.
+        memo.resize(runs.len(), None);
     }
     let total = std::cell::Cell::new(0u32);
     let span = std::cell::Cell::new(None::<(u32, u32)>);
     let pending = std::cell::Cell::new(None::<PendingRun>);
     let mut placements = vec![RunPlacement::default(); runs.len()];
     let last_run_idx = runs.len().checked_sub(1);
+    #[cfg(test)]
+    let measured_runs = std::cell::RefCell::new(Vec::new());
 
     let carry_out = for_each_row_filtered(
         runs,
@@ -2265,6 +2331,8 @@ fn measure_transcript(
                 }
                 RunWalk::Skip(hit.carry_out)
             } else {
+                #[cfg(test)]
+                measured_runs.borrow_mut().push(run_idx);
                 pending.set(Some(PendingRun {
                     run_idx,
                     key,
@@ -2295,6 +2363,8 @@ fn measure_transcript(
         content_rows: total.get(),
         browsed_span: span.get(),
         runs: placements,
+        #[cfg(test)]
+        measured_runs: measured_runs.into_inner(),
     }
 }
 
@@ -2473,6 +2543,17 @@ fn build_transcript_window_placed<'a>(
     (out, scroll, hits)
 }
 
+fn browsed_entry_starts_at_top(state: &AppState) -> bool {
+    let Some(run) = state.fold_focus() else {
+        return false;
+    };
+    match run.transcript.get(run.transcript_selected) {
+        Some(TranscriptEntry::Model { .. }) => true,
+        Some(TranscriptEntry::Patch(patch)) => patch.review.is_some(),
+        _ => false,
+    }
+}
+
 /// Every run in the session as one continuous, unboxed conversation. Session,
 /// model, mode, and cost live in the project header; this surface is reserved
 /// for the task, agent activity, and results.
@@ -2585,13 +2666,7 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState, theme: &
     // offset moves — `run.scroll`/`run.follow` are untouched, so the view
     // returns to the tail the moment browsing ends.
     if let Some((start, end)) = browsed_span {
-        let reviewing_patch = state.fold_focus().is_some_and(|run| {
-            matches!(
-                run.transcript.get(run.transcript_selected),
-                Some(TranscriptEntry::Patch(patch)) if patch.review.is_some()
-            )
-        });
-        if reviewing_patch || start < offset {
+        if browsed_entry_starts_at_top(state) || start < offset {
             offset = start;
         } else if end > offset.saturating_add(u32::from(inner.height)) {
             offset = end.saturating_sub(u32::from(inner.height)).min(max_scroll);
@@ -3379,7 +3454,7 @@ fn entry_lines_with_model<'a>(
         TranscriptEntry::Note { text, expanded } => {
             note_lines(text, *expanded, theme, selected, out)
         }
-        TranscriptEntry::Reasoning { text, expanded } => {
+        TranscriptEntry::Reasoning { text, expanded, .. } => {
             reasoning_lines(text, *expanded, theme, selected, out)
         }
         TranscriptEntry::Backstage {
@@ -3678,8 +3753,18 @@ fn tool_card_lines<'a>(card: &'a ToolCard, theme: &Theme, selected: bool, out: &
                 Style::default().fg(theme.status.error),
             ));
         }
-        if let Some(preview) = &card.output_preview {
-            let pieces = bounded_head_tail(preview, TOOL_OUTPUT_MAX_LINES);
+        if let Some(crate::state::ToolOutputPreview::Ready(preview)) = &card.output_preview {
+            out.push(Line::styled(
+                "    Stored output preview",
+                Style::default().fg(theme.text.muted),
+            ));
+            if preview.truncated {
+                out.push(Line::styled(
+                    "    First 16 KiB only · more output is stored",
+                    Style::default().fg(theme.text.muted),
+                ));
+            }
+            let pieces = bounded_head_tail(&preview.text, TOOL_OUTPUT_MAX_LINES);
             for piece in pieces {
                 match piece {
                     HeadTail::Line(l) => {
@@ -3696,14 +3781,37 @@ fn tool_card_lines<'a>(card: &'a ToolCard, theme: &Theme, selected: bool, out: &
                     }
                 }
             }
-        } else if let Some(artifact) = &card.artifact {
+        } else if let Some(crate::state::ToolOutputPreview::Loading { .. }) = &card.output_preview {
             out.push(Line::styled(
-                format!(
-                    "    output: {} ({} bytes)",
-                    artifact.media_type, artifact.byte_length
-                ),
+                "    Loading stored output…",
                 Style::default().fg(theme.text.muted),
             ));
+        } else if let Some(crate::state::ToolOutputPreview::Failed(error)) = &card.output_preview {
+            out.push(Line::styled(
+                format!("    Output could not be loaded: {error}"),
+                Style::default().fg(theme.status.error),
+            ));
+            out.push(Line::styled(
+                "    Collapse and expand to retry",
+                Style::default().fg(theme.focus.active),
+            ));
+        }
+        // The stored-output size stays visible in every preview state: while
+        // the preview loads, fails, or when none was requested, the artifact
+        // summary is the only honest description of what the run produced.
+        if !matches!(
+            &card.output_preview,
+            Some(crate::state::ToolOutputPreview::Ready(_))
+        ) {
+            if let Some(artifact) = &card.artifact {
+                out.push(Line::styled(
+                    format!(
+                        "    output: {} ({} bytes)",
+                        artifact.media_type, artifact.byte_length
+                    ),
+                    Style::default().fg(theme.text.muted),
+                ));
+            }
         }
         out.push(Line::styled(
             "    Alt-Y copy card · Alt-Enter collapse",
@@ -4685,6 +4793,7 @@ fn render_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
                 buffer,
             );
         }
+        Overlay::ModelContextEdit(edit) => render_model_context_editor(frame, area, state, theme, edit),
         Overlay::AddModelKey { buffer, .. } => {
             render_masked_prompt(
                 frame,
@@ -5013,11 +5122,11 @@ fn render_onboard_provider_picker(
     let inner = modal_surface(
         frame,
         rect,
-        format!(
-            "{} providers  ·  {} of {}",
-            onboard_class_label(class),
+        provider_catalog_title(
+            state,
+            &format!("{} providers", onboard_class_label(class)),
             matches.len(),
-            class_total
+            class_total,
         ),
         state,
         theme,
@@ -5034,13 +5143,13 @@ fn render_onboard_provider_picker(
     let first = first_visible_row(selected, matches.len(), visible_rows);
     let mut items = Vec::new();
     if matches.is_empty() {
-        let message = if query.trim().is_empty() {
-            "  no available providers were discovered for this route"
-        } else {
-            "  no provider in this route matches the search"
-        };
+        let message = provider_catalog_empty_message(
+            state,
+            query,
+            "no available providers were discovered for this route",
+        );
         items.push(ListItem::new(Line::styled(
-            message,
+            format!("  {message}"),
             Style::default().fg(theme.text.muted),
         )));
     }
@@ -5699,7 +5808,16 @@ fn render_model_picker(
     query: &str,
     selected: usize,
 ) {
-    let matches = filter_models(&state.models, query);
+    let matches = filter_run_models(
+        &state.models,
+        query,
+        state.default_mode,
+        state.hosted_critique.is_some(),
+    );
+    let auto_selected = matches.get(selected) == Some(&HOSTED_AUTO_ROW);
+    let critique_selected = matches.get(selected) == Some(&HOSTED_CRITIQUE_ROW);
+    let additional_routes =
+        1 + usize::from(state.default_mode == AgentMode::Build && state.hosted_critique.is_some());
     let rect = centered_modal(area, 124, 34);
     let ready = state
         .models
@@ -5712,7 +5830,7 @@ fn render_model_picker(
         format!(
             "Model picker  ·  {} of {}  ·  {ready} ready",
             matches.len(),
-            state.models.len()
+            state.models.len() + additional_routes
         ),
         state,
         theme,
@@ -5737,27 +5855,28 @@ fn render_model_picker(
     let visible_rows = (list_area.height as usize / ROW_LINES).max(1);
     let first = first_visible_row(selected, matches.len(), visible_rows);
     let mut items: Vec<ListItem> = Vec::new();
-    if state.models.is_empty() {
-        // The genuinely-empty state names the next step, instead of leaving a
-        // first-run operator staring at a bare box.
-        items.push(ListItem::new(Line::styled(
-            "  no models configured yet \u{2014} open /provider to add one",
-            Style::default().fg(theme.text.muted),
-        )));
-    } else if matches.is_empty() {
+    if matches.is_empty() {
         items.push(ListItem::new(Line::styled(
             "  no matching model",
             Style::default().fg(theme.text.muted),
         )));
     }
     for (row, &idx) in matches.iter().enumerate().skip(first).take(visible_rows) {
-        let card = &state.models[idx];
+        let card = state.models.get(idx);
+        let route_label = if idx == HOSTED_CRITIQUE_ROW {
+            HOSTED_CRITIQUE_LABEL
+        } else {
+            HOSTED_AUTO_LABEL
+        };
+        let label = card.map_or(route_label, |card| card.id.0.as_str());
+        let provider = card.map_or("Hosted routing", |card| card.provider.as_str());
         let is_selected = row == selected;
-        let is_current = current == Some(&card.id);
-        let (readiness, readiness_color) = match &card.readiness {
-            ModelReadiness::Ready => ("✓ ", theme.status.success),
-            ModelReadiness::Unverified => ("? ", theme.status.warning),
-            ModelReadiness::Unavailable(_) => ("! ", theme.status.error),
+        let is_current = card.is_some_and(|card| current == Some(&card.id));
+        let (readiness, readiness_color) = match card.map(|card| &card.readiness) {
+            Some(ModelReadiness::Ready) => ("✓ ", theme.status.success),
+            Some(ModelReadiness::Unverified) => ("? ", theme.status.warning),
+            Some(ModelReadiness::Unavailable(_)) => ("! ", theme.status.error),
+            None => ("  ", theme.text.muted),
         };
         let head = Line::from(vec![
             Span::styled(
@@ -5773,12 +5892,12 @@ fn render_model_picker(
                 theme.selection_aware_text_style(is_selected, readiness_color),
             ),
             Span::styled(
-                truncate_display_width(&card.id.0, usize::from(list_area.width.saturating_sub(6))),
+                truncate_display_width(label, usize::from(list_area.width.saturating_sub(6))),
                 theme.selection_aware_text_style(is_selected, theme.text.primary),
             ),
         ]);
         let provider_line = picker_sub_line(
-            format!("      {}", card.provider),
+            format!("      {provider}"),
             list_area.width,
             theme.selection_aware_text_style(is_selected, theme.text.muted),
         );
@@ -5817,7 +5936,21 @@ fn render_model_picker(
     // Right: the detail panel for the focused model.
     let detail_block = modal_panel("Model details", theme);
     let mut lines: Vec<Line> = Vec::new();
-    if let Some(card) = state.focused_model() {
+    if auto_selected {
+        lines.push(Line::styled(HOSTED_AUTO_LABEL, theme.heading()));
+        lines.push(Line::styled(HOSTED_AUTO_DESCRIPTION, theme.secondary()));
+    } else if critique_selected {
+        lines.push(Line::styled(HOSTED_CRITIQUE_LABEL, theme.heading()));
+        lines.push(Line::styled(HOSTED_CRITIQUE_DESCRIPTION, theme.secondary()));
+        if let Some(status) = state.hosted_critique.as_ref() {
+            let color = if status.is_unavailable() {
+                theme.status.error
+            } else {
+                theme.text.muted
+            };
+            lines.push(Line::styled(status.detail(), Style::default().fg(color)));
+        }
+    } else if let Some(card) = state.focused_model() {
         let is_current = current == Some(&card.id);
         lines.push(Line::from(vec![
             Span::styled(
@@ -5907,14 +6040,33 @@ fn render_model_picker(
             detail_area,
         );
     }
-    let submit_hint = state
-        .focused_model()
+    let focused_card = if auto_selected {
+        None
+    } else {
+        state.focused_model()
+    };
+    let submit_hint = focused_card
         .and_then(ModelCard::acp_supplier)
         .map_or("Enter stage", |_| "Enter browse/test");
+    let context_hint = if focused_card.is_some_and(|card| {
+        state
+            .local_context_models
+            .iter()
+            .any(|(id, _)| id == &card.id)
+    }) {
+        " · Ctrl-E context size"
+    } else {
+        ""
+    };
+    let remove_hint = if auto_selected {
+        ""
+    } else {
+        " · Ctrl-D remove"
+    };
     frame.render_widget(
         Paragraph::new(Line::styled(
             format!(
-                "↑/↓ or wheel · PgUp/PgDn · Home/End · {submit_hint} · Ctrl-D remove · Esc close"
+                "↑/↓ or wheel · PgUp/PgDn · Home/End · {submit_hint}{context_hint}{remove_hint} · Esc close"
             ),
             Style::default().fg(theme.text.muted),
         ))
@@ -5970,6 +6122,70 @@ fn cost_label(cost_per_1k_usd: Option<f64>) -> String {
     }
 }
 
+fn render_model_context_editor(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    edit: &crate::state::ModelContextEdit,
+) {
+    // A 12-row minimum clipped the "Saving… / Enter save · Esc cancel" footer
+    // (and any error) below the modal at small terminal sizes; 14 keeps the
+    // content rows plus footer and error line visible.
+    let rect = centered_rect_min(80, 35, 56, 14, area);
+    shield_modal(state, rect);
+    frame.render_widget(Clear, rect);
+    let current = edit
+        .current
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "not set (provider default)".into());
+    let saving = state.model_context_saving.as_ref() == Some(&edit.model_id);
+    let cursor = edit.cursor.min(edit.buffer.len());
+    let (before, after) = edit.buffer.split_at(cursor);
+    let mut lines = vec![
+        Line::styled(format!("Model: {}", edit.model_id.0), theme.heading()),
+        Line::styled(format!("Saved context: {current}"), theme.secondary()),
+        Line::styled(
+            "Changes apply to new runs; running runs keep their size.",
+            theme.muted(),
+        ),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("Tokens: ", theme.key()),
+            Span::styled(before.to_owned(), theme.text()),
+            Span::styled("█", theme.key()),
+            Span::styled(after.to_owned(), theme.text()),
+        ]),
+        Line::styled(
+            "Use a positive whole number; local model limits are checked on save.",
+            theme.muted(),
+        ),
+    ];
+    if let Some(error) = &edit.error {
+        lines.push(Line::styled(error.clone(), theme.status_fg(Tone::Danger)));
+    }
+    lines.push(Line::styled(
+        if saving {
+            "Saving… · Esc returns while the save finishes"
+        } else {
+            "Enter save · Esc cancel · Ctrl-U clear · ←/→ · Home/End"
+        },
+        theme.muted(),
+    ));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title("Local context size")
+                    .borders(Borders::ALL)
+                    .border_style(theme.border_style(true))
+                    .style(theme.overlay_style()),
+            )
+            .wrap(Wrap { trim: false }),
+        rect,
+    );
+}
+
 fn context_label(context_tokens: Option<u64>) -> String {
     match context_tokens {
         Some(tokens) => format!("{}k", tokens / 1000),
@@ -5984,6 +6200,24 @@ fn price_per_1m_label(cost_per_1m_usd: Option<f64>) -> String {
     match cost_per_1m_usd {
         Some(cost) => format!("${cost}"),
         None => "—".to_owned(),
+    }
+}
+
+fn provider_catalog_title(state: &AppState, label: &str, matching: usize, total: usize) -> String {
+    match state.provider_catalog_status.message() {
+        Some(message) => format!("{label} · {message}"),
+        None => format!("{label} · {matching} of {total}"),
+    }
+}
+
+fn provider_catalog_empty_message<'a>(state: &AppState, query: &str, empty: &'a str) -> &'a str {
+    if let Some(message) = state.provider_catalog_status.message() {
+        return message;
+    }
+    if query.trim().is_empty() {
+        empty
+    } else {
+        "no matching provider"
     }
 }
 
@@ -6005,10 +6239,11 @@ fn render_provider_picker(
     let inner = modal_surface(
         frame,
         rect,
-        format!(
-            "Provider catalog · Step 1 of 2 · {} of {} adapters",
+        provider_catalog_title(
+            state,
+            "Provider catalog · Step 1 of 2",
             matches.len(),
-            state.providers.len()
+            state.providers.len(),
         ),
         state,
         theme,
@@ -6032,14 +6267,10 @@ fn render_provider_picker(
     let visible_rows = (list_area.height as usize / ROW_LINES).max(1);
     let first = first_visible_row(selected, matches.len(), visible_rows);
     let mut items: Vec<ListItem> = Vec::new();
-    if state.providers.is_empty() {
+    if matches.is_empty() {
+        let message = provider_catalog_empty_message(state, query, "no providers configured");
         items.push(ListItem::new(Line::styled(
-            "  no providers configured",
-            Style::default().fg(theme.text.muted),
-        )));
-    } else if matches.is_empty() {
-        items.push(ListItem::new(Line::styled(
-            "  no matching provider",
+            format!("  {message}"),
             Style::default().fg(theme.text.muted),
         )));
     }
@@ -12255,6 +12486,61 @@ mod tests {
     use crate::reduce::reduce;
 
     #[test]
+    fn provider_discovery_pending_and_failed_are_not_empty_catalogs() {
+        for overlay in [
+            Overlay::ProviderPicker {
+                query: String::new(),
+                selected: 0,
+            },
+            Overlay::OnboardProviderPicker {
+                class: OnboardProviderClass::AcpAgent,
+                query: String::new(),
+                selected: 0,
+            },
+        ] {
+            let mut state = AppState::new();
+            state.overlay = overlay;
+            reduce(&mut state, Action::ProviderCatalogLoading);
+            let screen = render_to_string(&state, 120, 40);
+            assert!(screen.contains("Discovering installed providers"));
+            assert!(!screen.contains("no providers configured"));
+            assert!(!screen.contains("no available providers"));
+            let accessible = crate::accessible_snapshot(&state);
+            assert!(accessible.contains("Discovering installed providers"));
+            assert!(!accessible.contains("No matching"));
+
+            reduce(
+                &mut state,
+                Action::ProviderCatalogFailed("synthetic failure".to_owned()),
+            );
+            let screen = render_to_string(&state, 120, 40);
+            assert!(screen.contains("Provider discovery failed"));
+            assert!(!screen.contains("no providers configured"));
+            assert!(!screen.contains("no available providers"));
+            assert!(crate::accessible_snapshot(&state).contains("Provider discovery failed"));
+        }
+    }
+
+    #[test]
+    fn configured_composer_remains_usable_during_provider_discovery() {
+        let mut state = AppState::new();
+        let model = codypendent_protocol::ModelId("configured-model".to_owned());
+        state.pending_model = Some(model.clone());
+        state.runnable_models = vec![model.clone()];
+        state.default_mode = AgentMode::Ask;
+        reduce(&mut state, Action::ProviderCatalogLoading);
+        for character in "unsent startup draft".chars() {
+            reduce(&mut state, Action::InputChar(character));
+        }
+        let screen = render_to_string(&state, 100, 30);
+        assert!(screen.contains("unsent startup draft"));
+        assert!(!screen.contains("Connect a runnable model"));
+        assert_eq!(state.pending_model, Some(model));
+        assert_eq!(state.default_mode, AgentMode::Ask);
+        assert_eq!(state.overlay, Overlay::None);
+    }
+
+    #[test]
     fn first_visible_row_keeps_the_selection_in_view() {
         // Fits entirely: never scrolls.
         assert_eq!(first_visible_row(0, 5, 10), 0);
@@ -15941,16 +16227,16 @@ mod tests {
         };
         let text = render_to_string(&state, 120, 30);
         assert!(
-            !text.contains("3 of 3 available"),
+            !text.contains("4 of 4 available"),
             "filter matches must not be labelled available:\n{text}"
         );
         assert!(
             text.contains("1 ready"),
-            "the title should report how many models can actually be staged:\n{text}"
+            "the title should report how many models are verified ready:\n{text}"
         );
         assert!(
-            text.contains("3 of 3"),
-            "the title should still say how many rows are listed:\n{text}"
+            text.contains("4 of 4") && text.contains("Hosted Auto"),
+            "the title should count configured models and Hosted Auto:\n{text}"
         );
     }
 
@@ -17382,6 +17668,141 @@ mod tests {
             );
         }
         s
+    }
+
+    fn assert_measure_matches_full(
+        state: &AppState,
+        view: TranscriptView<'_>,
+        cached: &TranscriptLayout,
+    ) {
+        let fresh = measure_transcript(&state.runs, view, None);
+        assert_eq!(cached.content_rows, fresh.content_rows);
+        assert_eq!(cached.browsed_span, fresh.browsed_span);
+        assert_eq!(cached.runs, fresh.runs);
+    }
+
+    fn search_transcript(state: &mut AppState, query: &str) {
+        reduce(state, Action::TranscriptSearchOpen);
+        for character in query.chars() {
+            reduce(state, Action::InputChar(character));
+        }
+        reduce(state, Action::InputSubmit);
+    }
+
+    #[test]
+    fn transcript_search_reveals_late_model_without_changing_history_or_draft() {
+        for rich in [false, true] {
+            let mut state = mixed_session(16);
+            let run = state.runs.last_mut().expect("late run");
+            run.activity = RunActivity::Idle;
+            let reply = run
+                .transcript
+                .iter_mut()
+                .find(|entry| matches!(entry, TranscriptEntry::Model { .. }))
+                .expect("model reply");
+            if let TranscriptEntry::Model { text, rendered, .. } = reply {
+                *text = format!(
+                    "LATE MODEL SEARCH TARGET 日本語\n{}",
+                    "later line\n".repeat(80)
+                );
+                *rendered = rich.then(|| crate::markdown::parse(text, 74));
+            }
+            state.composer = "unsent inspection draft".to_owned();
+            state.composer_cursor = state.composer.len();
+            let history = state.runs.clone();
+            render_to_string(&state, 80, 24);
+            search_transcript(&mut state, "Reply 0:");
+            assert!(render_to_string(&state, 80, 24).contains("Reply 0:"));
+
+            search_transcript(&mut state, "LATE MODEL SEARCH TARGET");
+            let screen = render_to_string(&state, 80, 24);
+            assert!(
+                screen.contains("LATE MODEL SEARCH TARGET"),
+                "rich={rich}:\n{screen}"
+            );
+            assert!(!screen.contains("Reply 0:"));
+            assert_eq!(state.composer, "unsent inspection draft");
+            assert!(state.transcript_search.is_none());
+            for (before, after) in history.iter().zip(&state.runs) {
+                assert_eq!(before.run_id, after.run_id);
+                assert_eq!(before.objective, after.objective);
+                assert_eq!(before.model, after.model);
+                assert_eq!(before.mode, after.mode);
+                assert_eq!(before.transcript, after.transcript);
+                assert_eq!(before.entry_times, after.entry_times);
+            }
+        }
+    }
+
+    #[test]
+    fn appended_run_reuses_earlier_measurements_and_detects_historical_edits() {
+        let mut state = mixed_session(4);
+        let theme = Theme::dark();
+        let view = test_view(&theme, 78);
+        let cold = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+        assert_eq!(cold.measured_runs, vec![0, 1, 2, 3]);
+        let warm = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+        assert!(warm.measured_runs.is_empty());
+
+        reduce(
+            &mut state,
+            system_ev(EventBody::RunStarted {
+                run_id: RunId::new(),
+                objective: "follow-up".to_owned(),
+                mode: AgentMode::Build,
+            }),
+        );
+        let appended = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+        assert_eq!(appended.measured_runs, vec![3, 4]);
+        assert_measure_matches_full(&state, view, &appended);
+
+        let note = state.runs[0]
+            .transcript
+            .iter_mut()
+            .find(|entry| matches!(entry, TranscriptEntry::Note { .. }))
+            .expect("historical note");
+        if let TranscriptEntry::Note { expanded, .. } = note {
+            *expanded = true;
+        }
+        let edited = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+        assert!(edited.measured_runs.contains(&0));
+        assert!(!edited.measured_runs.contains(&1));
+        assert_measure_matches_full(&state, view, &edited);
+    }
+
+    #[test]
+    fn removed_historical_run_remeasures_shifted_slots() {
+        let mut state = mixed_session(4);
+        let theme = Theme::dark();
+        let view = test_view(&theme, 78);
+        measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+
+        state.runs.remove(1);
+        let removed = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+        assert_eq!(removed.measured_runs, vec![1, 2]);
+        assert_measure_matches_full(&state, view, &removed);
+        let warm = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+        assert!(warm.measured_runs.is_empty());
+    }
+
+    #[test]
+    fn preserved_run_measurements_invalidate_for_width_and_theme() {
+        let state = mixed_session(4);
+        let dark = Theme::dark();
+        let light = Theme::light();
+        measure_transcript(
+            &state.runs,
+            test_view(&dark, 78),
+            Some(&state.transcript_measure),
+        );
+
+        for view in [test_view(&dark, 40), test_view(&light, 40)] {
+            let changed = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+            assert_eq!(changed.measured_runs, vec![0, 1, 2, 3]);
+            assert_measure_matches_full(&state, view, &changed);
+            let warm = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+            assert!(warm.measured_runs.is_empty());
+        }
     }
 
     /// The measurement the renderer publishes must be the measurement a full
