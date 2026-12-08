@@ -49,12 +49,15 @@ pub enum PaletteCommand {
     UiPlugins,
     /// Open the model picker (MP1).
     Model,
+    ModelContext,
     /// Open the provider catalog picker (Task 8).
     Provider,
     /// Refresh the downloadable agent catalogue in the background.
     RefreshAgents,
     /// Open the submission-mode picker (PR C2 — plan mode).
     Mode,
+    ApprovalAuto,
+    ApprovalAsk,
     /// Open the `/keys` overlay (D1): set/replace/remove API keys.
     ApiKeys,
     /// Surface the persisted multi-provider council workflow.
@@ -114,6 +117,21 @@ pub struct PaletteEntry {
 /// whenever the group changes. [`filtered`] preserves this table order, so the
 /// selectable index math is unaffected by the grouping.
 pub const COMMANDS: &[PaletteEntry] = &[
+    PaletteEntry {
+        command: PaletteCommand::ApprovalAuto,
+        title: "/auto  Approvals: Auto",
+        description:
+            "review routine approvals automatically for new runs; repository policy still applies",
+        key: "—",
+        group: "Approvals",
+    },
+    PaletteEntry {
+        command: PaletteCommand::ApprovalAsk,
+        title: "/ask  Approvals: Ask",
+        description: "ask before actions requiring approval in new runs",
+        key: "—",
+        group: "Approvals",
+    },
     // --- Setup: first-run health and model configuration. ---
     PaletteEntry {
         command: PaletteCommand::Setup,
@@ -148,21 +166,21 @@ pub const COMMANDS: &[PaletteEntry] = &[
         command: PaletteCommand::Steer,
         title: "Steer run",
         description: "queue a message for the next safe point",
-        key: "s",
+        key: "F7",
         group: "Run",
     },
     PaletteEntry {
         command: PaletteCommand::PauseResume,
         title: "Pause / resume run",
         description: "pause the selected run, or resume it",
-        key: "p",
+        key: "F8",
         group: "Run",
     },
     PaletteEntry {
         command: PaletteCommand::Cancel,
         title: "Cancel run",
         description: "cancel the selected run (asks to confirm)",
-        key: "c",
+        key: "F9",
         group: "Run",
     },
     // --- Models: choosing what runs the next turn. ---
@@ -173,6 +191,14 @@ pub const COMMANDS: &[PaletteEntry] = &[
         // Palette-only this task: no single-key equivalent (see the field's
         // doc comment).
         key: "—",
+        group: "Models",
+    },
+    PaletteEntry {
+        command: PaletteCommand::ModelContext,
+        title: "/model-context  Local context size",
+        description:
+            "edit the selected local model's token count for new runs; use /model to choose a model",
+        key: "Ctrl-E in /model",
         group: "Models",
     },
     PaletteEntry {

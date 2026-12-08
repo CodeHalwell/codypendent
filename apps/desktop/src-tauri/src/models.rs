@@ -27,7 +27,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context};
-use codypendent_protocol::discovery::RuntimePaths;
 use codypendent_protocol::ModelId;
 use codypendent_providers::{AuthMethod, Catalog, Protocol, Provider};
 use codypendent_runtime::auth::{AuthStore, Save};
@@ -38,13 +37,13 @@ use serde::{Deserialize, Serialize};
 #[path = "model_discovery.rs"]
 mod discovery;
 pub use discovery::{
-    discover_models, reconcile_discovery_default, DetectedProvider, ModelDiscovery,
+    discover_models_with_progress, reconcile_discovery_default, DetectedProvider, ModelDiscovery,
 };
 
 /// The `<data_dir>` every file in this module hangs off, resolved exactly the
 /// way `socket_path()` resolves the socket.
 fn data_dir() -> anyhow::Result<PathBuf> {
-    Ok(RuntimePaths::resolve()
+    Ok(crate::runtime_paths::resolve()
         .context("resolving the codypendent data directory")?
         .data_dir)
 }
@@ -148,6 +147,7 @@ pub struct ModelRow {
     pub provider_id: Option<String>,
     /// The declared context window. `None` is unknown — never rendered as 0.
     pub context_tokens: Option<u64>,
+    pub context_editable: bool,
     /// Presence of a credential for this entry. Value never included.
     pub key: KeyStatus,
 }
@@ -166,6 +166,9 @@ pub struct ModelsView {
     pub warnings: Vec<String>,
     /// The model pinned for the next run, if one is pinned in this shell.
     pub pinned: Option<String>,
+    /// Passive daemon readiness for the optional Hosted Critique route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosted_critique: Option<codypendent_protocol::ModelReadiness>,
 }
 
 /// Every configured model, with credential PRESENCE.
@@ -194,6 +197,8 @@ pub fn list_models(pinned: Option<&ModelId>) -> anyhow::Result<ModelsView> {
         .into_iter()
         .map(|config| {
             let key = model_key_status(&auth, &catalog, &config);
+            let context_editable =
+                codypendent_runtime::model_context::local_context_editable(&config);
             ModelRow {
                 id: config.id.0,
                 provider: config.provider,
@@ -201,6 +206,7 @@ pub fn list_models(pinned: Option<&ModelId>) -> anyhow::Result<ModelsView> {
                 model: config.model,
                 provider_id: config.provider_id,
                 context_tokens: config.context_tokens,
+                context_editable,
                 key,
             }
         })
@@ -212,6 +218,7 @@ pub fn list_models(pinned: Option<&ModelId>) -> anyhow::Result<ModelsView> {
         configured,
         warnings,
         pinned: pinned.map(|id| id.0.clone()),
+        hosted_critique: None,
     })
 }
 

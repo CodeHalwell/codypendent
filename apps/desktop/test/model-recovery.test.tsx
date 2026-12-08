@@ -91,6 +91,23 @@ it("tries an available route after provider billing refusal", async () => {
   expect(s.options.stage.mock.calls[0][0]).toBe("acp/codex");
 });
 
+it.each([
+  ["hosted-auto", "hosted-auto"], ["hosted-critique", "hosted-critique"],
+  [null, "hosted-auto"], [null, "hosted-critique"],
+] as const)("leaves hosted recovery to the daemon for composer %s and pin %s", async (model, pinned) => {
+  const s = setup();
+  s.snapshot.model = model;
+  s.models.pinned = pinned;
+  await s.recovery.submit("Do the task");
+  s.started();
+  s.failed("r1", "Hosted route could not start its configured model: 503 unavailable");
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(s.options.discover).not.toHaveBeenCalled();
+  expect(s.options.stage).not.toHaveBeenCalled();
+  expect(s.options.submit).toHaveBeenCalledTimes(1);
+});
+
 it.each(["model request denied by policy: token budget exceeded", "model ContextBudgetExceeded", "provider denied by classification ceiling", "ACP approval rejected"])("does not bypass a user limit: %s", async (reason) => {
   const s = setup();
   await s.recovery.submit("Do the task"); s.started(); s.failed("r1", reason);

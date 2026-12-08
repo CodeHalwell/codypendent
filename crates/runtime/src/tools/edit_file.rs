@@ -25,6 +25,7 @@
 //! been applied; a failure to match uniquely fails the whole call and writes
 //! nothing.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use codypendent_daemon::policy::PathScope;
@@ -138,12 +139,13 @@ impl EditFile {
                 if edit.search.is_empty() {
                     return Err(ToolError::EmptySearch { index });
                 }
-                match edit_match::find_unique_span(&buffer, &edit.search) {
+                match find_edit_span(&buffer, &edit.search) {
                     Ok(m) => {
                         if m.stage != MatchStage::Exact {
                             fuzzy_matches += 1;
                         }
-                        buffer.replace_range(m.start..m.start + m.len, &edit.replace);
+                        let replacement = replacement_at(&buffer, m.start, &edit.replace);
+                        buffer.replace_range(m.start..m.start + m.len, &replacement);
                     }
                     Err(MatchFailure::NotFound) => {
                         return Err(ToolError::SearchNotFound {
@@ -187,6 +189,55 @@ impl EditFile {
     }
 }
 
+// Line-oriented reads expose LF to the model. Match that view, then map the
+// accepted span back to original bytes so unrelated mixed endings survive.
+fn find_edit_span(content: &str, search: &str) -> Result<edit_match::MatchResult, MatchFailure> {
+    let search = normalized_lf(search);
+    let normalized = normalized_lf(content);
+    let mut matched = edit_match::find_unique_span(&normalized, &search)?;
+    if matches!(normalized, Cow::Owned(_)) {
+        matched.start = raw_offset(content, matched.start);
+        matched.len = raw_offset(&content[matched.start..], matched.len);
+    }
+    Ok(matched)
+}
+
+fn raw_offset(content: &str, mut offset: usize) -> usize {
+    for (cr, _) in content.match_indices("\r\n") {
+        if cr >= offset {
+            break;
+        }
+        offset += 1;
+    }
+    offset
+}
+
+fn normalized_lf(text: &str) -> Cow<'_, str> {
+    if text.contains("\r\n") {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn replacement_at<'a>(content: &str, start: usize, replacement: &'a str) -> Cow<'a, str> {
+    if !replacement.contains('\n') {
+        return Cow::Borrowed(replacement);
+    }
+    // Follow the edited line's own terminator, or the preceding terminator
+    // when editing the final unterminated line.
+    let newline = content[start..]
+        .find('\n')
+        .map(|i| start + i)
+        .or_else(|| content[..start].rfind('\n'));
+    let replacement = normalized_lf(replacement);
+    if newline.is_some_and(|i| content[..i].ends_with('\r')) {
+        Cow::Owned(replacement.replace('\n', "\r\n"))
+    } else {
+        replacement
+    }
+}
+
 /// Parse `workspace.edit_file` arguments: `path` (required string) and
 /// `edits` (required non-empty array of `{search, replace}` objects, both
 /// required strings; `search` must be non-empty).
@@ -198,7 +249,7 @@ pub fn parse_edit_file(args: &Value) -> Result<EditFileInput, String> {
     let edits_value = args
         .get("edits")
         .and_then(Value::as_array)
-        .ok_or("workspace.edit_file requires an array `edits`")?;
+        .ok_or(r#"workspace.edit_file requires an array `edits`, for example {"path":"file.py","edits":[{"search":"old text","replace":"new text"}]}"#)?;
     if edits_value.is_empty() {
         return Err("workspace.edit_file requires at least one edit".to_string());
     }
@@ -238,6 +289,60 @@ mod tests {
     /// A scope rooted at `root` with no deny entries.
     fn scope_for(root: &std::path::Path) -> PathScope {
         PathScope::new(vec![root.to_path_buf()], vec![])
+    }
+
+    #[tokio::test]
+    async fn edits_keep_local_line_endings_and_original_unedited_bytes() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("mixed.txt");
+        let scope = scope_for(&root);
+        let source = "\u{feff}head\nα\r\nβ\r\nγ\nfoot";
+        std::fs::write(&path, source).unwrap();
+        let input = parse_edit_file(&serde_json::json!({
+            "path": path,
+            "edits": [
+                {"search": "α\nβ", "replace": "一\n二\n三"},
+                {"search": "二\r\n三", "replace": "三\r\n四"},
+                {"search": "foot", "replace": "end\r\n!"}
+            ]
+        }))
+        .unwrap();
+        let result = EditFile::execute(&input, &scope).await.unwrap();
+        assert_eq!(result.fuzzy_matches, 0);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}head\n一\r\n三\r\n四\r\nγ\nend\n!"
+        );
+    }
+
+    #[tokio::test]
+    async fn equivalent_lf_and_crlf_targets_refuse_the_whole_edit() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("mixed.txt");
+        let source = "header\nstart\nend\nstart\r\nend\r\n";
+        std::fs::write(&path, source).unwrap();
+        let input = parse_edit_file(&serde_json::json!({
+            "path": path,
+            "edits": [
+                {"search": "header", "replace": "title"},
+                {"search": "start\nend", "replace": "replacement"}
+            ]
+        }))
+        .unwrap();
+        let err = EditFile::execute(&input, &scope_for(&root))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ToolError::SearchAmbiguous {
+                index: 2,
+                count: 2,
+                ..
+            }
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     }
 
     #[tokio::test]
@@ -390,7 +495,7 @@ mod tests {
         }
         assert_eq!(
             err.to_string(),
-            "edit 1: search text is ambiguous (2 matches) — include more surrounding context so it is unique"
+            "edit 1: search text is ambiguous (at least 2 matches) — include more surrounding context so it is unique"
         );
         assert_eq!(
             std::fs::read_to_string(root.join("f.txt")).unwrap(),

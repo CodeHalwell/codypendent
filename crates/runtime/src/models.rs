@@ -34,6 +34,7 @@ use codypendent_protocol::{AgentMode, ModelId};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::AuthStore;
+use crate::harness_profile::{HarnessProfile, HarnessProfileOverride};
 use codypendent_providers::Catalog;
 
 #[cfg(feature = "provider-openai")]
@@ -314,6 +315,17 @@ pub struct ModelExtras {
     /// The `[lsp]` tuning; defaults to enabled when the table is absent.
     #[serde(default)]
     pub lsp: LspSettings,
+    #[serde(default)]
+    pub harness_profiles: std::collections::BTreeMap<String, HarnessProfileOverride>,
+}
+
+impl ModelExtras {
+    pub fn harness_profile(&self, model: &ModelConfig) -> HarnessProfile {
+        let default = HarnessProfile::for_model(model);
+        self.harness_profiles
+            .get(&model.id.0)
+            .map_or(default, |profile| profile.resolve(default))
+    }
 }
 
 /// Parse the `[embedding]` / `[retrieval]` extras from `models.toml`. An
@@ -795,6 +807,8 @@ pub struct ModelRegistry {
     #[cfg(feature = "provider-openai")]
     token_providers: HashMap<String, Arc<dyn TokenProvider>>,
     #[cfg(feature = "provider-openai")]
+    hosted_session: Option<codypendent_protocol::SessionId>,
+    #[cfg(feature = "provider-openai")]
     credential_resolvers: Arc<tokio::sync::Mutex<HashMap<String, Arc<dyn CredentialProvider>>>>,
 }
 
@@ -827,6 +841,8 @@ impl ModelRegistry {
             #[cfg(feature = "provider-openai")]
             token_providers: HashMap::new(),
             #[cfg(feature = "provider-openai")]
+            hosted_session: None,
+            #[cfg(feature = "provider-openai")]
             credential_resolvers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -837,6 +853,13 @@ impl ModelRegistry {
     #[must_use]
     pub fn with_auth(mut self, auth: AuthStore) -> Self {
         self.auth = auth;
+        self
+    }
+
+    #[cfg(feature = "provider-openai")]
+    #[must_use]
+    pub fn with_hosted_session(mut self, session: codypendent_protocol::SessionId) -> Self {
+        self.hosted_session = Some(session);
         self
     }
 
@@ -1376,17 +1399,15 @@ impl ModelRegistry {
         // Anything else this build cannot wire a client for should not claim
         // to be checkable either — a passing `check` must mean the run that
         // follows can actually build a client.
-        let models_suffix = match protocol {
-            Protocol::OpenAiChat => "/models",
-            Protocol::Anthropic => "/v1/models",
-            Protocol::GeminiNative => "/models",
-            _ => {
-                return Err(ModelsError::ProtocolNotWired {
-                    model: id.clone(),
-                    protocol: format!("{protocol:?}"),
-                });
-            }
-        };
+        if !matches!(
+            protocol,
+            Protocol::OpenAiChat | Protocol::Anthropic | Protocol::GeminiNative
+        ) {
+            return Err(ModelsError::ProtocolNotWired {
+                model: id.clone(),
+                protocol: format!("{protocol:?}"),
+            });
+        }
         if cfg.base_url.trim().is_empty() {
             return Err(ModelsError::InvalidBaseUrl {
                 base_url: cfg.base_url.clone(),
@@ -1403,7 +1424,7 @@ impl ModelRegistry {
         } else {
             String::new()
         };
-        let endpoint = format!("{}{models_suffix}", cfg.base_url.trim_end_matches('/'));
+        let endpoint = codypendent_providers::model_list_url(&cfg.base_url, protocol);
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
             .build()
@@ -1548,7 +1569,19 @@ impl ModelRegistry {
                 // key is moved straight into the client and is never logged or
                 // retained by this function.
                 let api_key = self.api_key_for(cfg).await?;
-                let auth = endpoint_auth_for(cfg, self.catalog());
+                let mut auth = endpoint_auth_for(cfg, self.catalog());
+                if cfg.base_url.trim_end_matches('/')
+                    == "https://opencode.ai/inference/go/openai/v1"
+                {
+                    auth.extra_headers.insert(
+                        "user-agent".into(),
+                        concat!("Codypendent/", env!("CARGO_PKG_VERSION")).into(),
+                    );
+                    if let Some(session) = self.hosted_session {
+                        auth.extra_headers
+                            .insert("x-opencode-session".into(), session.to_string());
+                    }
+                }
                 // Use the same custom transport for the ordinary bearer case as
                 // for provider-specific headers. Besides being wire-identical,
                 // this lets Codypendent own connect/read-idle timeouts and
@@ -1563,6 +1596,25 @@ impl ModelRegistry {
                         ),
                     }
                 })?;
+                if crate::ollama::is_local_ollama(
+                    cfg.provider_id.as_deref(),
+                    &cfg.base_url,
+                    &cfg.model,
+                ) {
+                    let native = crate::ollama::OllamaChatClient::new(
+                        &cfg.base_url,
+                        &cfg.model,
+                        self.context_tokens_for(id),
+                        client.headers,
+                        client.query_params.into_iter().collect(),
+                    )
+                    .map_err(|error| ModelsError::ModelUnavailable {
+                        model: id.clone(),
+                        provider_model: cfg.model.clone(),
+                        reason: error.to_string(),
+                    })?;
+                    return Ok(Arc::new(native));
+                }
                 Ok(Arc::new(client))
             }
             // Same key-resolution precedence as the OpenAiChat arm above;
@@ -1610,6 +1662,25 @@ impl ModelRegistry {
 enum NativeProtocol {
     Anthropic,
     Gemini,
+}
+
+#[cfg(feature = "provider-openai")]
+impl NativeProtocol {
+    fn response_model(self, value: &serde_json::Value) -> Option<String> {
+        let field = match self {
+            Self::Anthropic => "model",
+            Self::Gemini => "modelVersion",
+        };
+        value
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .filter(|model| {
+                !model.trim().is_empty()
+                    && model.len() <= 512
+                    && !model.chars().any(char::is_control)
+            })
+            .map(str::to_owned)
+    }
 }
 
 #[cfg(feature = "provider-openai")]
@@ -2301,6 +2372,7 @@ impl agent_framework_core::client::ChatClient for NativeChatClient {
             .map_err(|e| Error::service(format!("invalid native response json: {e}")))?;
         let contents = self.normalize(&value)?;
         Ok(agent_framework_core::types::ChatResponse {
+            model: self.protocol.response_model(&value),
             messages: vec![agent_framework_core::types::Message::with_contents(
                 agent_framework_core::types::Role::assistant(),
                 contents,
@@ -2648,7 +2720,11 @@ impl StreamNormalizer {
         {
             return Err(Error::service("native provider error event"));
         }
-        let update = match self.protocol {
+        let model = self.protocol.response_model(match self.protocol {
+            NativeProtocol::Anthropic => value.get("message").unwrap_or(&value),
+            NativeProtocol::Gemini => &value,
+        });
+        let mut update = match self.protocol {
             NativeProtocol::Anthropic => match value.get("type").and_then(|v| v.as_str()) {
                 Some("content_block_delta") => {
                     let delta = value
@@ -2837,6 +2913,7 @@ impl StreamNormalizer {
                 })
             }
         }?;
+        update.model = model;
         Ok(Some(update))
     }
 }
@@ -4888,6 +4965,143 @@ api_key_env = "OPENAI_API_KEY"
     }
 
     #[test]
+    fn harness_profile_defaults_and_per_model_overrides_resolve_independently() {
+        use crate::harness_profile::{HarnessProfile, HarnessPrompt, HarnessTools};
+        let extras: ModelExtras = toml::from_str(
+            r#"
+[harness_profiles."hosted/full"]
+prompt = "current"
+tools = "current"
+meter = false
+
+[harness_profiles."hosted/partial"]
+prompt = "current"
+meter = true
+
+[harness_profiles."other/explicit"]
+tools = "on-demand"
+"#,
+        )
+        .unwrap();
+        let mut model: ModelConfig = toml::from_str(
+            r#"
+id = "test-alias"
+provider = "openai-compatible"
+provider_id = "openai"
+base_url = "https://api.openai.com/v1/"
+model = "gpt-5.3-codex"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extras.harness_profile(&model),
+            HarnessProfile {
+                prompt: HarnessPrompt::Concise,
+                tools: HarnessTools::OnDemand,
+                meter: false,
+            }
+        );
+        model.id = model_id("hosted/full");
+        assert_eq!(extras.harness_profile(&model), HarnessProfile::default());
+        model.id = model_id("hosted/partial");
+        assert_eq!(
+            extras.harness_profile(&model),
+            HarnessProfile {
+                prompt: HarnessPrompt::Current,
+                tools: HarnessTools::OnDemand,
+                meter: true,
+            }
+        );
+
+        model.id = model_id("other/explicit");
+        model.model = "gpt-5.3".into();
+        assert_eq!(
+            extras.harness_profile(&model),
+            HarnessProfile {
+                tools: HarnessTools::OnDemand,
+                ..HarnessProfile::default()
+            }
+        );
+    }
+
+    #[test]
+    fn harness_profile_does_not_apply_to_unrecognised_codex_routes() {
+        use crate::harness_profile::{HarnessPrompt, HarnessTools};
+        let mut model: ModelConfig = toml::from_str(
+            r#"
+id = "hosted-codex"
+provider = "openai-compatible"
+base_url = "https://api.openai.com/v1"
+model = "gpt-6.2-sol"
+"#,
+        )
+        .unwrap();
+        let extras = ModelExtras::default();
+        for name in ["gpt-6.2-sol", "gpt-5.1-codex-mini", "codex-mini-latest"] {
+            model.model = name.into();
+            let profile = extras.harness_profile(&model);
+            assert_eq!(profile.prompt, HarnessPrompt::Concise, "{name}");
+            assert_eq!(profile.tools, HarnessTools::OnDemand, "{name}");
+            assert!(!profile.meter, "{name}");
+        }
+        model.provider_id = Some("openai".into());
+        for url in [
+            "http://127.0.0.1:11434/v1",
+            "http://api.openai.com/v1",
+            "https://api.openai.com.example.com/v1",
+            "https://api.openai.com:8443/v1",
+        ] {
+            let mut other = model.clone();
+            other.base_url = url.into();
+            assert_eq!(
+                extras.harness_profile(&other),
+                HarnessProfile::default(),
+                "{url}"
+            );
+        }
+        let mut other_catalog = model.clone();
+        other_catalog.provider_id = Some("openrouter".into());
+        assert_eq!(
+            extras.harness_profile(&other_catalog),
+            HarnessProfile::default()
+        );
+        let mut acp = model.clone();
+        acp.provider = "acp".into();
+        assert_eq!(extras.harness_profile(&acp), HarnessProfile::default());
+        model.model = "gpt-5.3".into();
+        assert_eq!(extras.harness_profile(&model), HarnessProfile::default());
+    }
+
+    #[test]
+    fn harness_profile_recognises_the_signed_in_codex_evaluation_relay() {
+        use crate::harness_profile::{HarnessPrompt, HarnessTools};
+        let mut model: ModelConfig = toml::from_str(
+            r#"
+id = "qa-model"
+provider = "openai-compatible"
+provider_id = "hosted-cli-eval"
+model = "gpt-6.2-sol"
+base_url = "http://127.0.0.1:8078/desktop-csv/v1"
+"#,
+        )
+        .unwrap();
+        let extras = ModelExtras::default();
+        assert_eq!(
+            extras.harness_profile(&model),
+            HarnessProfile {
+                prompt: HarnessPrompt::Concise,
+                tools: HarnessTools::OnDemand,
+                meter: false,
+            }
+        );
+        let mut local = model.clone();
+        local.provider_id = None;
+        assert_eq!(extras.harness_profile(&local), HarnessProfile::default());
+        model.model = "qwen3.5:2b".into();
+        assert_eq!(extras.harness_profile(&model), HarnessProfile::default());
+    }
+
+    #[test]
     fn malformed_extras_are_a_legible_error_not_a_silent_default() {
         let mut file = tempfile::NamedTempFile::new().expect("create temp file");
         write!(file, "[embedding]\nmodel = 42\n").expect("write temp file");
@@ -5545,6 +5759,99 @@ prefix = "Key "
         assert!(stream_request.starts_with(
             "POST /v1beta/models/gemini-test:streamGenerateContent?alt=sse&region=north+west&token=a%26b "
         ));
+    }
+
+    #[cfg(feature = "provider-openai")]
+    #[tokio::test]
+    async fn native_complete_responses_preserve_reported_models_without_request_fallbacks() {
+        use agent_framework_core::client::ChatClient;
+        use agent_framework_core::types::{ChatOptions, Message};
+        use serde_json::json;
+
+        for (protocol, provider, field, payload) in [
+            (
+                NativeProtocol::Anthropic,
+                "anthropic",
+                "model",
+                json!({"content": [{"type": "text", "text": "hello"}]}),
+            ),
+            (
+                NativeProtocol::Gemini,
+                "gemini",
+                "modelVersion",
+                json!({"candidates": [{"content": {"parts": [{"text": "hello"}]}}]}),
+            ),
+        ] {
+            for reported in [Some("provider-reported-model"), None] {
+                let mut payload = payload.clone();
+                if let Some(model) = reported {
+                    payload[field] = json!(model);
+                }
+                let (base_url, server) =
+                    native_capture_server("200 OK", "application/json", payload.to_string()).await;
+                let client = NativeChatClient::new(
+                    &ModelConfig {
+                        id: model_id("configured-profile"),
+                        provider: "openai-compatible".into(),
+                        base_url,
+                        model: "configured-model-alias".into(),
+                        api_key_env: String::new(),
+                        provider_id: Some(provider.into()),
+                        context_tokens: None,
+                    },
+                    protocol,
+                    "",
+                )
+                .unwrap();
+                let response = client
+                    .get_response(vec![Message::user("ping")], ChatOptions::default())
+                    .await
+                    .unwrap();
+                assert_eq!(response.model.as_deref(), reported);
+                assert_eq!(response.text(), "hello");
+                server.await.unwrap();
+            }
+        }
+    }
+
+    #[cfg(feature = "provider-openai")]
+    #[test]
+    fn native_streams_preserve_only_the_provider_reported_model_field() {
+        use serde_json::json;
+
+        for (protocol, envelope, expected) in [
+            (
+                NativeProtocol::Anthropic,
+                json!({"type": "message_start", "message": {"model": "claude-reported"}}),
+                Some("claude-reported"),
+            ),
+            (
+                NativeProtocol::Anthropic,
+                json!({"type": "message_start", "message": {"modelVersion": "wrong-field"}}),
+                None,
+            ),
+            (
+                NativeProtocol::Anthropic,
+                json!({"type": "message_delta", "model": "claude-usage-metadata", "usage": {"output_tokens": 5}}),
+                Some("claude-usage-metadata"),
+            ),
+            (
+                NativeProtocol::Gemini,
+                json!({"modelVersion": "gemini-reported", "candidates": [{"content": {"parts": [{"text": "hello"}]}}]}),
+                Some("gemini-reported"),
+            ),
+            (
+                NativeProtocol::Gemini,
+                json!({"model": "wrong-field", "candidates": [{"content": {"parts": [{"text": "hello"}]}}]}),
+                None,
+            ),
+        ] {
+            let update = StreamNormalizer::new(protocol)
+                .normalize(envelope.to_string())
+                .unwrap()
+                .unwrap();
+            assert_eq!(update.model.as_deref(), expected);
+        }
     }
 
     #[cfg(feature = "provider-openai")]

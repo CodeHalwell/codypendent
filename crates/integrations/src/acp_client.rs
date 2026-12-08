@@ -21,7 +21,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 
 use agent_client_protocol::schema::v1::{
     ConfigOptionUpdate, ContentBlock, ContentChunk, CurrentModeUpdate, SessionConfigKind,
@@ -40,11 +39,11 @@ use agent_client_protocol::schema::v1::{
     SetSessionConfigOptionRequest, StopReason, TextContent,
 };
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::{
-    AcpAgent, AcpAgentConfig, Agent, Client, ConnectTo, ConnectionTo, Lines,
-};
+use agent_client_protocol::{AcpAgentConfig, Agent, Client, ConnectTo, ConnectionTo, Lines};
 
 use crate::acp::PermissionOption;
+pub use crate::acp_process::AcpProcessScope;
+use crate::acp_process::{abort_driver, join_driver, owned_transport, Driver};
 use crate::acp_tool_failure::AcpToolFailure;
 use crate::poison::lock_recovering;
 use codypendent_protocol::{EventBody, RunId, ToolOutcome};
@@ -452,6 +451,22 @@ pub enum AcpClientError {
     Prompt(String),
 }
 
+fn process_diagnostic(error: AcpClientError, diagnostic: &str) -> AcpClientError {
+    if error.to_string().contains(diagnostic) {
+        return error;
+    }
+    match error {
+        AcpClientError::Io(error) => AcpClientError::Io(std::io::Error::new(
+            error.kind(),
+            format!("{error}; {diagnostic}"),
+        )),
+        AcpClientError::Handshake(error) => {
+            AcpClientError::Handshake(format!("{error}; {diagnostic}"))
+        }
+        AcpClientError::Prompt(error) => AcpClientError::Prompt(format!("{error}; {diagnostic}")),
+    }
+}
+
 fn streamed_provider_failure(text: &str) -> Option<String> {
     let content = text
         .lines()
@@ -536,6 +551,7 @@ pub struct AcpSessionOptions {
     pub cached_auth: Option<AcpCachedAuth>,
     /// Original Google home; the process receives an isolated MCP configuration.
     pub google_home: Option<PathBuf>,
+    pub process_scope: AcpProcessScope,
 }
 
 #[derive(Debug, Clone)]
@@ -702,7 +718,7 @@ fn recovery_gemini_model(models: &[AcpModel], requested: Option<&str>) -> Option
         .iter()
         .filter(gemini)
         .find(|model| model.current)
-        .or_else(|| models.iter().filter(gemini).next())
+        .or_else(|| models.iter().find(gemini))
         .map(|model| model.id.clone())
 }
 
@@ -804,6 +820,13 @@ struct AcpDiscovery {
 }
 
 impl AcpDiscovery {
+    fn current_model(&self) -> Option<String> {
+        self.models
+            .iter()
+            .find(|model| model.current)
+            .map(|model| model.id.clone())
+    }
+
     fn apply_initialize(&mut self, response: &InitializeResponse) {
         self.auth_methods = response
             .auth_methods
@@ -969,6 +992,8 @@ fn authentication_required(message: &str) -> bool {
 /// implement it to record events and auto-answer.
 #[async_trait]
 pub trait AcpEventSink: Send {
+    async fn on_model(&mut self, _: Option<&str>) {}
+
     /// A Codypendent event mapped from a streamed `session/update`.
     async fn on_event(&mut self, event: EventBody);
 
@@ -983,20 +1008,19 @@ pub trait AcpEventSink: Send {
     ) -> Option<String>;
 }
 
-/// A connected ACP agent session. Dropping it closes the command channel, which
-/// ends the driver's `main_fn`; the connection then shuts down and — for the
-/// spawn path — [`AcpAgent`] tears down the child process group (SIGKILL on
-/// Unix, covering `npx`/`uvx` wrapper descendants).
+/// A connected ACP agent session. Explicit shutdown joins its driver and waits
+/// for its owned process scope; dropping it requests best-effort cleanup.
 pub struct AcpClient {
     commands: mpsc::Sender<PromptCommand>,
     /// The driver task owns the live `agent_client_protocol` connection. Held so
     /// it is not detached mid-handshake; it exits on its own once `commands`
     /// (its only sender) is dropped.
-    driver: JoinHandle<Result<(), AcpClientError>>,
+    driver: Driver,
     /// Handshake discovery (auth methods, models, modes), kept live by the
     /// driver as the agent announces config changes.
     discovery: Arc<Mutex<AcpDiscovery>>,
-    google_home: Option<crate::acp_google_home::GoogleHome>,
+    google_home: Option<Arc<crate::acp_google_home::GoogleHome>>,
+    process_scope: AcpProcessScope,
 }
 
 /// A clonable handle that asks the agent to wind down the in-flight prompt
@@ -1024,7 +1048,7 @@ impl Drop for AcpClient {
         // `JoinHandle` normally detaches on drop. An ACP prompt may still be
         // awaiting the external agent, so detaching would also retain its child
         // process. Aborting drops the SDK transport's process-group guard.
-        self.driver.abort();
+        abort_driver(&self.driver);
     }
 }
 
@@ -1039,6 +1063,16 @@ impl Drop for PendingConnection {
 }
 
 impl AcpClient {
+    /// Orderly teardown of this connection AND its whole process scope: every
+    /// driver is aborted and every owned process killed. The scope must not be
+    /// shared with another live connection (see [`AcpProcessScope`]).
+    pub async fn shutdown(&mut self) -> Result<(), AcpClientError> {
+        self.process_scope
+            .shutdown()
+            .await
+            .map_err(AcpClientError::Io)
+    }
+
     /// Connect over an existing byte transport (`reader` = the agent's output,
     /// `writer` = the agent's input) and complete the ACP handshake. Generic over
     /// the stream halves so an in-memory `tokio::io::duplex` can drive the whole
@@ -1094,7 +1128,8 @@ impl AcpClient {
             .as_deref()
             .map(crate::acp_google_home::GoogleHome::prepare)
             .transpose()
-            .map_err(AcpClientError::Io)?;
+            .map_err(AcpClientError::Io)?
+            .map(Arc::new);
         let mut env = env.clone();
         if let Some(home) = &google_home {
             env.insert(
@@ -1103,7 +1138,24 @@ impl AcpClient {
             );
         }
         let config = AcpAgentConfig::new(command).args(args).envs(env);
-        let mut client = Self::connect_transport(AcpAgent::new(config), cwd, options).await?;
+        let scope = options.process_scope.clone();
+        let (reader, writer, process) = scope.spawn(&config, google_home.clone())?;
+        let transport = owned_transport(tokio_transport(reader, writer), process.clone());
+        let mut client = match Self::connect_transport(transport, cwd, options).await {
+            Ok(client) => client,
+            Err(error) => {
+                if let Err(stop) = scope.shutdown().await {
+                    return Err(process_diagnostic(
+                        error,
+                        &format!("ACP shutdown failed: {stop}"),
+                    ));
+                }
+                return Err(match process.failure_diagnostic().await? {
+                    Some(diagnostic) => process_diagnostic(error, &diagnostic),
+                    None => error,
+                });
+            }
+        };
         client.google_home = google_home;
         Ok(client)
     }
@@ -1145,6 +1197,7 @@ impl AcpClient {
             return Err(original);
         };
         let mut replacement_options = AcpSessionOptions::for_agent(&replacement);
+        replacement_options.process_scope = options.process_scope.clone();
         if !replacement_options
             .cached_auth
             .as_ref()
@@ -1200,7 +1253,8 @@ impl AcpClient {
             handshake_phase: Some("initialization"),
             ..AcpDiscovery::default()
         }));
-        let driver = tokio::spawn(run_connection(
+        let process_scope = options.process_scope.clone();
+        let spawned = tokio::spawn(run_connection(
             transport,
             cwd,
             options,
@@ -1208,10 +1262,11 @@ impl AcpClient {
             ready_tx,
             command_rx,
         ));
-        let mut pending = PendingConnection(Some(driver.abort_handle()));
+        let mut pending = PendingConnection(Some(spawned.abort_handle()));
+        let driver = process_scope.track_driver(spawned);
         let result = match tokio::time::timeout(HANDSHAKE_TIMEOUT, ready_rx).await {
             Err(_) => {
-                driver.abort();
+                abort_driver(&driver);
                 let phase = lock_recovering(&discovery)
                     .handshake_phase
                     .unwrap_or("connection");
@@ -1225,20 +1280,21 @@ impl AcpClient {
                 driver,
                 discovery,
                 google_home: None,
+                process_scope,
             }),
             // The driver reported a specific handshake failure before returning.
             Ok(Ok(Err(error))) => {
-                driver.abort();
+                abort_driver(&driver);
                 Err(error)
             }
             // The driver dropped `ready_tx` without signalling (e.g. the
             // transport itself failed before `main_fn` ran): recover its error.
-            Ok(Err(_)) => match driver.await {
-                Ok(Err(error)) => Err(error),
-                Ok(Ok(())) => Err(AcpClientError::Handshake(
+            Ok(Err(_)) => match join_driver(&driver).await {
+                Some(Ok(Err(error))) => Err(error),
+                Some(Ok(Ok(()))) | None => Err(AcpClientError::Handshake(
                     "acp connection closed before completing the handshake".to_string(),
                 )),
-                Err(join_error) => Err(AcpClientError::Handshake(format!(
+                Some(Err(join_error)) => Err(AcpClientError::Handshake(format!(
                     "acp connection task failed: {join_error}"
                 ))),
             },
@@ -1275,7 +1331,7 @@ impl AcpClient {
         let mut assistant_text = String::new();
         while let Some(message) = incoming.recv().await {
             match message {
-                PromptOut::Event(event) => {
+                PromptOut::Event { event, model } => {
                     if let EventBody::ModelStreamDelta {
                         text,
                         thought: false,
@@ -1289,6 +1345,7 @@ impl AcpClient {
                             .unwrap_or(0);
                         assistant_text.push_str(&text[..end]);
                     }
+                    sink.on_model(model.as_deref()).await;
                     sink.on_event(event).await;
                 }
                 PromptOut::Permission {
@@ -1417,7 +1474,10 @@ enum PromptCommand {
 /// One item streamed from the connection driver back to an in-flight `prompt`.
 enum PromptOut {
     /// A Codypendent event mapped from a `session/update`.
-    Event(EventBody),
+    Event {
+        event: EventBody,
+        model: Option<String>,
+    },
     /// A permission request awaiting the sink's choice.
     Permission {
         tool_call: Value,
@@ -1428,6 +1488,19 @@ enum PromptOut {
     Done(AcpStopReason),
     /// The turn failed; carries a human-readable reason.
     Failed(String),
+}
+
+async fn ordered_response<T: Send + 'static>(
+    request: agent_client_protocol::SentRequest<T>,
+) -> Result<T, agent_client_protocol::Error> {
+    let (reply, response) = oneshot::channel();
+    request.on_receiving_result(async move |result| {
+        let _ = reply.send(result);
+        Ok(())
+    })?;
+    response
+        .await
+        .map_err(|error| agent_client_protocol::util::internal_error(error.to_string()))?
 }
 
 /// Drive one ACP connection: run the builder's `connect_with`, complete the
@@ -1458,23 +1531,31 @@ where
                 let active = Arc::clone(&active);
                 let discovery = Arc::clone(&discovery);
                 async move |notification: SessionNotification, _cx| {
-                    match &notification.update {
-                        SessionUpdate::ConfigOptionUpdate(update) => {
-                            lock_recovering(&discovery)
-                                .apply_config_options(&update.config_options);
+                    let model = {
+                        let mut state = lock_recovering(&discovery);
+                        match &notification.update {
+                            SessionUpdate::ConfigOptionUpdate(update) => {
+                                state.apply_config_options(&update.config_options);
+                            }
+                            SessionUpdate::CurrentModeUpdate(update) => {
+                                state.apply_current_mode(&update.current_mode_id.to_string());
+                            }
+                            _ => {}
                         }
-                        SessionUpdate::CurrentModeUpdate(update) => {
-                            lock_recovering(&discovery)
-                                .apply_current_mode(&update.current_mode_id.to_string());
-                        }
-                        _ => {}
-                    }
+                        state.current_model()
+                    };
                     let current = lock_recovering(&active).clone();
                     if let Some(prompt) = current {
                         let events = lock_recovering(&prompt.tools)
                             .events(&notification.update, prompt.run_id);
                         for event in events {
-                            let _ = prompt.events.send(PromptOut::Event(event)).await;
+                            let _ = prompt
+                                .events
+                                .send(PromptOut::Event {
+                                    event,
+                                    model: model.clone(),
+                                })
+                                .await;
                         }
                     }
                     Ok(())
@@ -1549,23 +1630,21 @@ where
                 "session/new",
                 NewSessionRequest::new(cwd).mcp_servers(mcp_servers),
             )?;
-            let session_id = match cx.send_request(request).block_task().await {
-                Ok(response) => {
-                    let parsed: NewSessionResponse = match serde_json::from_value(response.clone())
-                    {
-                        Ok(parsed) => parsed,
-                        Err(error) => {
-                            let _ = ready.send(Err(AcpClientError::Handshake(format!(
-                                "invalid session/new response: {error}"
-                            ))));
-                            return Err(error.into());
-                        }
-                    };
-                    let mut slot = lock_recovering(&discovery);
-                    slot.apply_session(&parsed);
-                    slot.apply_legacy_models(&response);
-                    parsed.session_id
-                }
+            let session_discovery = Arc::clone(&discovery);
+            let session = cx.send_request(request).map(move |response| {
+                let parsed: NewSessionResponse =
+                    serde_json::from_value(response.clone()).map_err(|error| {
+                        agent_client_protocol::util::internal_error(format!(
+                            "invalid session/new response: {error}"
+                        ))
+                    })?;
+                let mut slot = lock_recovering(&session_discovery);
+                slot.apply_session(&parsed);
+                slot.apply_legacy_models(&response);
+                Ok(parsed.session_id)
+            });
+            let session_id = match ordered_response(session).await {
+                Ok(session_id) => session_id,
                 Err(error) => {
                     // An auth-gated agent fails exactly here; name its
                     // advertised remedies instead of an opaque failure.
@@ -1661,35 +1740,37 @@ where
                                 "session/set_model",
                                 serde_json::json!({"sessionId":session_id,"modelId":value}),
                             )?;
-                            let outcome = match cx.send_request(request).block_task().await {
-                                Ok(_) => {
-                                    for model in &mut lock_recovering(&discovery).models {
-                                        model.current = model.id == value;
-                                    }
-                                    Ok(())
+                            let model_discovery = Arc::clone(&discovery);
+                            let request = cx.send_request(request).map(move |_| {
+                                for model in &mut lock_recovering(&model_discovery).models {
+                                    model.current = model.id == value;
                                 }
+                                Ok(())
+                            });
+                            let outcome = match ordered_response(request).await {
+                                Ok(()) => Ok(()),
                                 Err(error) => Err(format!("session/set_model failed: {error}")),
                             };
                             let _ = reply.send(outcome);
                             continue;
                         };
-                        let result = cx
+                        let model_discovery = Arc::clone(&discovery);
+                        let request = cx
                             .send_request(SetSessionConfigOptionRequest::new(
                                 session_id.clone(),
                                 SessionConfigId::new(config_id),
                                 SessionConfigOptionValue::value_id(value),
                             ))
-                            .block_task()
-                            .await;
-                        let outcome = match result {
-                            Ok(response) => {
+                            .map(move |response| {
                                 // The response carries the full refreshed set;
                                 // fold it so `discovered_models()` reports the
                                 // new current selection.
-                                lock_recovering(&discovery)
+                                lock_recovering(&model_discovery)
                                     .apply_config_options(&response.config_options);
                                 Ok(())
-                            }
+                            });
+                        let outcome = match ordered_response(request).await {
+                            Ok(()) => Ok(()),
                             Err(error) => Err(format!("session/set_config_option failed: {error}")),
                         };
                         let _ = reply.send(outcome);
@@ -1825,6 +1906,14 @@ mod mapping_tests {
 
     fn rid() -> RunId {
         RunId::new()
+    }
+
+    #[test]
+    fn confirmed_process_diagnostics_are_not_appended_twice() {
+        let diagnostic = format!("ACP process exited with 7: {}", "x".repeat(64 * 1024));
+        let error = AcpClientError::Prompt(diagnostic.clone());
+        let expected = error.to_string();
+        assert_eq!(process_diagnostic(error, &diagnostic).to_string(), expected);
     }
 
     #[test]
@@ -2439,6 +2528,175 @@ mod client_tests {
     //! is spoken on the wire, and `session/cancel` reaches the agent mid-turn.
 
     use super::*;
+
+    #[cfg(unix)]
+    fn process_fixture(mode: &str) -> (tempfile::TempDir, Vec<String>, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("agent.py");
+        let ticks = root.path().join("writes");
+        std::fs::write(&script, r#"
+import json, pathlib, sys, threading, time
+mode, path = sys.argv[1], pathlib.Path(sys.argv[2])
+def writer():
+    while True:
+        with path.open('ab') as output: output.write(b'x')
+        time.sleep(.005)
+threading.Thread(target=writer, daemon=True).start()
+def send(value):
+    print(json.dumps(value), flush=True)
+pending = None
+for line in sys.stdin:
+    value = json.loads(line)
+    method, ident = value.get('method'), value.get('id')
+    if method == 'initialize':
+        if mode == 'handshake': continue
+        if mode == 'error':
+            sys.stderr.write('x' * 70000 + 'BOUNDED-FAILURE\n')
+            sys.stderr.flush()
+            sys.exit(7)
+        result = {'protocolVersion': 1, 'agentCapabilities': {}}
+    elif method == 'session/new': result = {'sessionId': 'process-test'}
+    elif method == 'session/prompt':
+        if mode == 'cancel':
+            pending = ident
+            continue
+        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'process-test','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'final reply'}}}})
+        send({'jsonrpc':'2.0','id':ident,'result':{'stopReason':'end_turn'}})
+        if mode == 'exit': sys.exit(0)
+        continue
+    elif method == 'session/cancel':
+        if pending is not None:
+            send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'process-test','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'final reply'}}}})
+            send({'jsonrpc':'2.0','id':pending,'result':{'stopReason':'cancelled'}})
+        continue
+    else: continue
+    send({'jsonrpc':'2.0','id':ident,'result':result})
+"#).unwrap();
+        let args = vec![
+            script.to_string_lossy().into_owned(),
+            mode.into(),
+            ticks.to_string_lossy().into_owned(),
+        ];
+        (root, args, ticks)
+    }
+
+    #[cfg(unix)]
+    async fn assert_process_writes_stopped(ticks: &std::path::Path) {
+        let bytes = std::fs::read(ticks).unwrap();
+        assert!(!bytes.is_empty());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(std::fs::read(ticks).unwrap(), bytes);
+    }
+
+    #[cfg(unix)]
+    async fn finish_process_fixture(mode: &str) {
+        let (root, args, ticks) = process_fixture(mode);
+        let mut client = AcpClient::spawn(
+            "python3",
+            &args,
+            &BTreeMap::new(),
+            root.path().to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let cancel = client.cancel_handle();
+        if mode == "cancel" {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                cancel.cancel().await;
+            });
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = RecordingSink {
+            events: events.clone(),
+        };
+        let stopped = client
+            .prompt("test process", RunId::new(), &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(
+            stopped,
+            if mode == "cancel" {
+                AcpStopReason::Cancelled
+            } else {
+                AcpStopReason::EndTurn
+            }
+        );
+        // Every mode — including CANCEL, where the agent flushed its final
+        // chunk after receiving `session/cancel` and before the cancelled
+        // result — must deliver the final reply before the prompt returns.
+        assert!(
+            events.lock().unwrap().iter().any(|event| matches!(event, EventBody::ModelStreamDelta { text, .. } if text == "final reply")),
+            "final reply drained for mode {mode}: {:?}",
+            events.lock().unwrap()
+        );
+        client.shutdown().await.unwrap();
+        assert_process_writes_stopped(&ticks).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_process_normal_prompt_stops_writes_before_shutdown_returns() {
+        finish_process_fixture("normal").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_process_cancelled_prompt_stops_writes_before_shutdown_returns() {
+        finish_process_fixture("cancel").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_process_successful_exit_drains_its_final_reply() {
+        finish_process_fixture("exit").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_process_cancelled_handshake_stops_writes_before_scope_returns() {
+        let (root, args, ticks) = process_fixture("handshake");
+        let scope = AcpProcessScope::default();
+        let options = AcpSessionOptions {
+            process_scope: scope.clone(),
+            ..Default::default()
+        };
+        let cwd = root.path().to_string_lossy().into_owned();
+        let pending = tokio::spawn(async move {
+            AcpClient::spawn_with("python3", &args, &BTreeMap::new(), &cwd, options).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while std::fs::metadata(&ticks).map_or(true, |metadata| metadata.len() == 0) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        pending.abort();
+        let _ = pending.await;
+        scope.shutdown().await.unwrap();
+        assert_process_writes_stopped(&ticks).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_process_failure_retains_bounded_stderr_diagnostics() {
+        let (root, args, _) = process_fixture("error");
+        let error = AcpClient::spawn(
+            "python3",
+            &args,
+            &BTreeMap::new(),
+            root.path().to_str().unwrap(),
+        )
+        .await
+        .err()
+        .expect("agent failed");
+        let text = error.to_string();
+        assert!(text.contains("BOUNDED-FAILURE"));
+        assert!(text.contains('7'));
+        assert!(text.len() < 66 * 1024);
+    }
+
     use serde_json::json;
     use tokio::io::AsyncBufRead;
 
@@ -2708,6 +2966,29 @@ mod client_tests {
         }
     }
 
+    #[derive(Default)]
+    struct ModelRecordingSink {
+        model: Option<String>,
+        chunks: Vec<(String, Option<String>)>,
+    }
+
+    #[async_trait]
+    impl AcpEventSink for ModelRecordingSink {
+        async fn on_model(&mut self, model: Option<&str>) {
+            self.model = model.map(str::to_string);
+        }
+
+        async fn on_event(&mut self, event: EventBody) {
+            if let EventBody::ModelStreamDelta { text, .. } = event {
+                self.chunks.push((text, self.model.clone()));
+            }
+        }
+
+        async fn on_permission(&mut self, _: Value, _: Vec<PermissionOption>) -> Option<String> {
+            None
+        }
+    }
+
     /// How the scripted agent answers the handshake and one `session/prompt`.
     /// Defaults to the pre-discovery agent: no auth methods, no config options,
     /// no permission ask, stream a text chunk + a tool call, end the turn.
@@ -2720,8 +3001,10 @@ mod client_tests {
         /// Extra keys merged into the `session/new` result (`configOptions`,
         /// `modes`).
         session_new_extra: serde_json::Map<String, Value>,
+        session_new_updates: Vec<Value>,
         /// Answer `session/set_config_option` with this full refreshed set.
         set_config_options: Option<Value>,
+        set_config_updates: Vec<Value>,
         /// Ask for tool permission before streaming (and record the answer).
         permission: bool,
         /// `session/update` payloads streamed before the turn resolves.
@@ -2768,6 +3051,25 @@ mod client_tests {
         line.push('\n');
         writer.write_all(line.as_bytes()).await.expect("write");
         writer.flush().await.expect("flush");
+    }
+
+    async fn write_reply_with_updates<W: AsyncWrite + Unpin>(
+        writer: &mut W,
+        reply: &Value,
+        updates: &[Value],
+    ) {
+        let mut messages = serde_json::to_string(reply).unwrap();
+        messages.push('\n');
+        for update in updates {
+            let notification = json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": { "sessionId": "s-1", "update": update }
+            });
+            messages.push_str(&serde_json::to_string(&notification).unwrap());
+            messages.push('\n');
+        }
+        writer.write_all(messages.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
     }
 
     async fn read_message<R: AsyncBufRead + Unpin>(reader: &mut R, sent: &Sent) -> Option<Value> {
@@ -2840,7 +3142,8 @@ mod client_tests {
                             json!({ "jsonrpc": "2.0", "id": id, "result": script.session_new_result() })
                         }
                     };
-                    write_message(&mut writer, &reply).await;
+                    write_reply_with_updates(&mut writer, &reply, &script.session_new_updates)
+                        .await;
                 }
                 "authenticate" => {
                     write_message(&mut writer, &json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
@@ -2856,10 +3159,15 @@ mod client_tests {
                             "error": { "code": -32602, "message": "unknown config option" }
                         }),
                     };
-                    write_message(&mut writer, &reply).await;
+                    write_reply_with_updates(&mut writer, &reply, &script.set_config_updates).await;
                 }
                 "session/set_model" => {
-                    write_message(&mut writer, &json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
+                    write_reply_with_updates(
+                        &mut writer,
+                        &json!({"jsonrpc":"2.0","id":id,"result":{}}),
+                        &script.set_config_updates,
+                    )
+                    .await;
                 }
                 "session/prompt" => {
                     if script.permission {
@@ -2924,7 +3232,7 @@ mod client_tests {
                                     if message.get("method").and_then(Value::as_str)
                                         == Some("session/cancel") =>
                                 {
-                                    break
+                                    break;
                                 }
                                 Some(_) => continue,
                                 None => return,
@@ -3305,6 +3613,130 @@ mod client_tests {
         assert!(client.discovered_models().is_empty());
         assert!(client.discovered_modes().is_empty());
         assert!(client.auth_methods().is_empty());
+    }
+
+    #[tokio::test]
+    async fn streamed_chunks_preserve_the_reported_model_at_notification_time() {
+        let models = [("model-first", "First"), ("model-second", "Second")];
+        let extra = json!({
+            "configOptions": [wire_model_selector("model-first", &models)]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let (mut client, _) = connect_to_scripted_agent(Script {
+            session_new_extra: extra,
+            updates: vec![
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "first" }
+                }),
+                json!({
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [wire_model_selector("model-second", &models)]
+                }),
+                json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": "second" }
+                }),
+                json!({
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": []
+                }),
+            ],
+            final_text: Some("unreported".into()),
+            ..Script::default()
+        })
+        .await;
+        let mut sink = ModelRecordingSink::default();
+
+        client
+            .prompt("do the thing", RunId::new(), &mut sink)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            sink.chunks,
+            vec![
+                ("first".into(), Some("model-first".into())),
+                ("second".into(), Some("model-second".into())),
+                ("unreported".into(), None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_chunks_use_the_model_returned_by_selection() {
+        let models = [("requested", "Requested"), ("reported", "Reported")];
+        let extra = json!({
+            "configOptions": [wire_model_selector("requested", &models)]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let (mut client, _) = connect_to_scripted_agent(Script {
+            session_new_extra: extra,
+            set_config_options: Some(json!([wire_model_selector("reported", &models)])),
+            ..Script::default()
+        })
+        .await;
+        client.set_model("requested").await.unwrap();
+        let mut sink = ModelRecordingSink::default();
+
+        client
+            .prompt("do the thing", RunId::new(), &mut sink)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            sink.chunks,
+            vec![("hi from agent".into(), Some("reported".into()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_chunks_keep_model_updates_received_immediately_after_responses() {
+        let models = [("old", "Old"), ("new", "New")];
+        let update = json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [wire_model_selector("new", &models)]
+        });
+        for (select, legacy) in [(false, false), (true, false), (true, true)] {
+            let extra = if legacy {
+                json!({"models": {
+                    "currentModelId": "old",
+                    "availableModels": [
+                        {"modelId": "old", "name": "Old"},
+                        {"modelId": "new", "name": "New"}
+                    ]
+                }})
+            } else {
+                json!({"configOptions": [wire_model_selector("old", &models)]})
+            };
+            let (mut client, _) = connect_to_scripted_agent(Script {
+                session_new_extra: extra.as_object().unwrap().clone(),
+                session_new_updates: if select { vec![] } else { vec![update.clone()] },
+                set_config_options: Some(json!([wire_model_selector("old", &models)])),
+                set_config_updates: vec![update.clone()],
+                ..Script::default()
+            })
+            .await;
+            if select {
+                client.set_model("old").await.unwrap();
+            }
+            let mut sink = ModelRecordingSink::default();
+
+            client
+                .prompt("do the thing", RunId::new(), &mut sink)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                sink.chunks,
+                vec![("hi from agent".into(), Some("new".into()))],
+                "select={select}, legacy={legacy}"
+            );
+        }
     }
 
     #[tokio::test]

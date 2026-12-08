@@ -41,6 +41,11 @@ struct DiscoveryBatch {
     family: Option<DiscoveredFamily>,
 }
 
+enum DiscoveryTask {
+    Provider(DiscoveryBatch),
+    Agents(Vec<AcpLaunchSpec>),
+}
+
 #[derive(Clone, Debug)]
 enum DiscoveredFamily {
     Agent {
@@ -62,7 +67,14 @@ struct CachedDiscovery {
     report: ModelDiscovery,
 }
 
-pub async fn discover_models(repository: Option<&Path>) -> anyhow::Result<ModelDiscovery> {
+pub async fn discover_models_with_progress<F, P>(
+    repository: Option<&Path>,
+    mut on_progress: F,
+) -> anyhow::Result<ModelDiscovery>
+where
+    F: FnMut(ModelDiscovery) -> P,
+    P: std::future::Future<Output = anyhow::Result<()>>,
+{
     let requested = Instant::now();
     let data_dir = super::data_dir()?;
     let mut cache = DISCOVERY_CACHE.lock().await;
@@ -74,7 +86,7 @@ pub async fn discover_models(repository: Option<&Path>) -> anyhow::Result<ModelD
             return Ok(previous.report.clone());
         }
     }
-    let report = discover_models_in(&data_dir, repository).await?;
+    let report = discover_models_in(&data_dir, repository, &mut on_progress).await?;
     *cache = Some(CachedDiscovery {
         completed: Instant::now(),
         data_dir,
@@ -84,10 +96,15 @@ pub async fn discover_models(repository: Option<&Path>) -> anyhow::Result<ModelD
     Ok(report)
 }
 
-async fn discover_models_in(
+async fn discover_models_in<F, P>(
     data_dir: &Path,
     repository: Option<&Path>,
-) -> anyhow::Result<ModelDiscovery> {
+    on_progress: &mut F,
+) -> anyhow::Result<ModelDiscovery>
+where
+    F: FnMut(ModelDiscovery) -> P,
+    P: std::future::Future<Output = anyhow::Result<()>>,
+{
     let catalog = Catalog::load_with_user_overrides(&super::providers_path(data_dir))?;
     let auth = AuthStore::load(data_dir)?;
     let models_path = super::models_path(data_dir);
@@ -106,20 +123,21 @@ async fn discover_models_in(
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let store = acp_registry::AcpRegistryStore::new(data_dir);
-    let specs = tokio::task::spawn_blocking(move || store.installed_agent_specs()).await?;
     let mut tasks = tokio::task::JoinSet::new();
-    let mut report = ModelDiscovery::default();
-    let mut candidates = Vec::new();
+    tasks.spawn(async move {
+        let specs = tokio::task::spawn_blocking(move || store.installed_agent_specs()).await?;
+        Ok(DiscoveryTask::Agents(specs))
+    });
     for provider in catalog.providers().filter(|provider| provider.local) {
         if provider.base_url.as_deref().is_some_and(loopback_endpoint)
             && super::provider_runtime_supported(provider)
             && !super::provider_requires_key(provider)
         {
-            tasks.spawn(discover_endpoint(provider.clone(), client.clone()));
+            spawn_provider(
+                &mut tasks,
+                discover_endpoint(provider.clone(), client.clone()),
+            );
         }
-    }
-    for spec in specs {
-        tasks.spawn(discover_agent(spec, repository.clone()));
     }
     for provider in catalog.providers().filter(|provider| {
         !provider.local
@@ -139,508 +157,89 @@ async fn discover_models_in(
                 super::provider_env_in_use(provider).and_then(|name| std::env::var(name).ok())
             });
         if let Some(key) = key {
-            tasks.spawn(discover_hosted(
-                provider.clone(),
-                hosted_client.clone(),
-                key,
-            ));
+            spawn_provider(
+                &mut tasks,
+                discover_hosted(provider.clone(), hosted_client.clone(), key),
+            );
         }
     }
+    collect_discovery(&models_path, &repository, tasks, on_progress).await
+}
+
+fn spawn_provider(
+    tasks: &mut tokio::task::JoinSet<anyhow::Result<DiscoveryTask>>,
+    task: impl std::future::Future<Output = DiscoveryBatch> + Send + 'static,
+) {
+    tasks.spawn(async move { Ok(DiscoveryTask::Provider(task.await)) });
+}
+
+async fn collect_discovery<F, P>(
+    models_path: &Path,
+    repository: &Path,
+    mut tasks: tokio::task::JoinSet<anyhow::Result<DiscoveryTask>>,
+    on_progress: &mut F,
+) -> anyhow::Result<ModelDiscovery>
+where
+    F: FnMut(ModelDiscovery) -> P,
+    P: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let mut report = ModelDiscovery::default();
+    let mut candidates = Vec::new();
     while let Some(result) = tasks.join_next().await {
         match result {
-            Ok(batch) => {
+            Ok(Ok(DiscoveryTask::Agents(specs))) => {
+                for spec in specs {
+                    spawn_provider(&mut tasks, discover_agent(spec, repository.to_path_buf()));
+                }
+            }
+            Ok(Ok(DiscoveryTask::Provider(batch))) => {
                 report.detected.push(batch.provider);
                 candidates.extend(batch.models);
                 report.families.extend(batch.family);
+                // A persist or default-apply failure must not abort the scan
+                // (the JoinSet would cancel every still-running provider) nor
+                // discard the fully-scanned report: both become warnings, and
+                // the next batch retries the whole candidate list. The persist
+                // takes an unbounded flock and fsyncs, so it runs off the
+                // reactor thread like every other models.toml writer.
+                if !candidates.is_empty() || models_path.exists() {
+                    let path = models_path.to_path_buf();
+                    let snapshot = candidates.clone();
+                    let families = report.families.clone();
+                    let persisted = tokio::task::spawn_blocking(move || {
+                        persist_candidates(&path, snapshot, &families)
+                    })
+                    .await;
+                    match persisted {
+                        Ok(Ok((added, default, available))) => {
+                            report.added.extend(added);
+                            report.default_model = default;
+                            report.available_default_profiles = available;
+                        }
+                        Ok(Err(error)) => report
+                            .warnings
+                            .push(format!("Persisting the discovered models failed: {error}")),
+                        Err(error) => report
+                            .warnings
+                            .push(format!("Persisting the discovered models failed: {error}")),
+                    }
+                }
+                if let Err(error) = on_progress(report.clone()).await {
+                    report
+                        .warnings
+                        .push(format!("Applying the discovery default failed: {error}"));
+                }
             }
+            Ok(Err(error)) => report
+                .warnings
+                .push(format!("A provider scan could not finish: {error}")),
             Err(error) => report
                 .warnings
                 .push(format!("A provider scan could not finish: {error}")),
         }
     }
-    candidates.sort_by_key(model_preference);
-    if !candidates.is_empty() || models_path.exists() {
-        (
-            report.added,
-            report.default_model,
-            report.available_default_profiles,
-        ) = persist_candidates(&models_path, candidates, &report.families)?;
-    }
     report.detected.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(report)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn metadata_deadlines_allow_known_slow_agents_without_delaying_other_families() {
-        for agent in [
-            "claude-acp",
-            "claude-code",
-            "claude",
-            "gemini",
-            "gemini-cli",
-        ] {
-            assert_eq!(agent_discovery_timeout(agent), Duration::from_secs(45));
-        }
-        for agent in ["codex-acp", "copilot", "opencode", "custom-claude-server"] {
-            assert_eq!(agent_discovery_timeout(agent), Duration::from_secs(8));
-        }
-    }
-
-    fn config(id: &str, model: &str) -> ModelConfig {
-        ModelConfig {
-            id: ModelId(id.into()),
-            provider: "openai-compatible".into(),
-            base_url: "http://localhost:11434/v1".into(),
-            model: model.into(),
-            api_key_env: "EXISTING_KEY".into(),
-            context_tokens: Some(32000),
-            provider_id: Some("ollama".into()),
-        }
-    }
-
-    #[test]
-    fn discovered_models_preserve_existing_names_credentials_and_other_settings() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("models.toml");
-        std::fs::write(&path, "# keep this\n[speech]\nvoice = 'my-voice'\n").unwrap();
-        let existing = config("my-model", "coder:latest");
-        codypendent_runtime::models_file::write_model_entries(&path, &[existing.clone()]).unwrap();
-        let candidates = vec![
-            config("ollama/coder", "coder:latest"),
-            config("new-model", "chat:latest"),
-            config("my-model", "different"),
-        ];
-        let (added, default, _) = persist_candidates(&path, candidates.clone(), &[]).unwrap();
-        assert_eq!(added, vec!["new-model"]);
-        assert_eq!(default.as_deref(), Some("my-model"));
-        let saved = load_models(&path).unwrap();
-        assert_eq!(saved[0], existing);
-        assert_eq!(saved.len(), 2);
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("# keep this"));
-        assert!(text.contains("voice = 'my-voice'"));
-        assert!(persist_candidates(&path, candidates, &[])
-            .unwrap()
-            .0
-            .is_empty());
-    }
-
-    #[test]
-    fn local_discovery_validates_loopback_and_omits_non_chat_models() {
-        for url in [
-            "http://localhost:1234/v1",
-            "http://127.0.0.1:8000/v1",
-            "http://[::1]:11434/v1",
-        ] {
-            assert!(loopback_endpoint(url), "{url}");
-        }
-        for url in [
-            "https://api.example.com/v1",
-            "http://localhost.example.com/v1",
-            "http://user:secret@localhost/v1",
-            "http://localhost/v1?key=secret",
-            "file:///tmp/models",
-        ] {
-            assert!(!loopback_endpoint(url), "{url}");
-        }
-        assert!(chat_model("qwen-coder:latest"));
-        for model in [
-            "nomic-embed-text",
-            "text-embedding-3-large",
-            "whisper-large-v3",
-            "gemini-tts-preview",
-            "invalid\nmodel",
-        ] {
-            assert!(!chat_model(model));
-        }
-    }
-
-    #[tokio::test]
-    async fn a_real_local_catalog_is_persisted_as_usable_profiles() {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let count = stream.read(&mut request).unwrap();
-            assert!(String::from_utf8_lossy(&request[..count]).starts_with("GET /v1/models "));
-            let body = r#"{"data":[{"id":"local-coder"},{"id":"nomic-embed-text"}]}"#;
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-        });
-        let provider: Provider = toml::from_str(&format!("id = 'local-test'\nname = 'Local test'\nprotocol = 'openai-chat'\nbase_url = 'http://{address}/v1'\nlocal = true\nauth = []")).unwrap();
-        let batch = discover_endpoint(provider, reqwest::Client::new()).await;
-        assert_eq!(batch.provider.state, "listed");
-        assert_eq!(batch.models.len(), 1);
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("models.toml");
-        let (added, default, _) = persist_candidates(&path, batch.models, &[]).unwrap();
-        assert_eq!(added, vec!["local-test/local-coder"]);
-        assert_eq!(default.as_deref(), Some("local-test/local-coder"));
-        assert_eq!(load_models(&path).unwrap()[0].model, "local-coder");
-        server.join().unwrap();
-    }
-
-    fn agent_config(id: &str, coordinate: &str) -> ModelConfig {
-        ModelConfig {
-            id: ModelId(id.into()),
-            provider: "acp".into(),
-            base_url: String::new(),
-            model: coordinate.into(),
-            api_key_env: String::new(),
-            provider_id: None,
-            context_tokens: Some(12345),
-        }
-    }
-
-    #[test]
-    fn installed_agent_defaults_refresh_old_versions_and_repair_only_disproved_selectors() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("models.toml");
-        let manual = agent_config("my-pinned-copilot", "copilot@1.0.98.#auto");
-        let current = vec![
-            agent_config("acp/copilot", "copilot@1.0.98."),
-            agent_config("acp/copilot#auto", "copilot@1.0.98.#auto"),
-            agent_config("acp/copilot#retired", "copilot@1.0.98.#retired"),
-            manual.clone(),
-        ];
-        codypendent_runtime::models_file::write_model_entries(&path, &current).unwrap();
-        let families = vec![DiscoveredFamily::Agent {
-            id: "copilot".into(),
-            selectors: Some(vec!["auto".into()]),
-        }];
-        let mut candidates = vec![
-            agent_config("acp/copilot#auto", "copilot#auto"),
-            agent_config("acp/copilot", "copilot"),
-        ];
-        candidates.sort_by_key(model_preference);
-        let (_, default_model, available_default_profiles) =
-            persist_candidates(&path, candidates, &families).unwrap();
-        let configured = load_models(&path).unwrap();
-        assert_eq!(default_model.as_deref(), Some("acp/copilot"));
-        assert_eq!(available_default_profiles, ["acp/copilot"]);
-        assert_eq!(
-            configured
-                .iter()
-                .find(|row| row.id.0 == "acp/copilot")
-                .unwrap()
-                .model,
-            "copilot"
-        );
-        assert_eq!(
-            configured
-                .iter()
-                .find(|row| row.id.0 == "acp/copilot")
-                .unwrap()
-                .context_tokens,
-            Some(12345)
-        );
-        assert!(!configured
-            .iter()
-            .any(|row| row.id.0 == "acp/copilot#retired"));
-        assert!(configured.contains(&manual));
-        let report = ModelDiscovery {
-            default_model,
-            available_default_profiles,
-            families,
-            ..Default::default()
-        };
-        assert_eq!(
-            reconcile_default(
-                &report,
-                Some(&ModelId("acp/copilot#retired".into())),
-                &configured
-            )
-            .as_deref(),
-            Some("acp/copilot")
-        );
-        assert_eq!(
-            reconcile_default(
-                &report,
-                Some(&ModelId("acp/copilot#auto".into())),
-                &configured
-            )
-            .as_deref(),
-            Some("acp/copilot#auto")
-        );
-        assert_eq!(
-            reconcile_default(&report, Some(&manual.id), &configured).as_deref(),
-            Some("my-pinned-copilot")
-        );
-    }
-
-    #[test]
-    fn a_slow_agent_keeps_the_selected_model_and_does_not_become_a_new_default() {
-        let current = agent_config("acp/claude-acp#opus", "claude-acp@0.66.0#opus");
-        let report = ModelDiscovery {
-            families: vec![DiscoveredFamily::Agent {
-                id: "claude-acp".into(),
-                selectors: None,
-            }],
-            ..Default::default()
-        };
-        assert_eq!(
-            reconcile_default(&report, Some(&current.id), &[current.clone()]).as_deref(),
-            Some("acp/claude-acp#opus")
-        );
-        assert_eq!(reconcile_default(&report, None, &[current]), None);
-    }
-
-    #[test]
-    fn an_installed_agent_timeout_adds_only_its_unverified_default_profile() {
-        let batch = agent_discovery_batch(
-            AcpLaunchSpec {
-                registry_id: "gemini".into(),
-                name: "Gemini CLI".into(),
-                version: "0.46.0".into(),
-                command: PathBuf::from("/installed/gemini"),
-                args: vec!["--acp".into()],
-                env: Default::default(),
-            },
-            Err(
-                codypendent_integrations::acp_client::AcpClientError::Handshake(
-                    "Automatic discovery timed out".into(),
-                ),
-            ),
-        );
-        assert_eq!(batch.provider.state, "unavailable");
-        assert!(batch.provider.detail.contains("timed out"));
-        assert_eq!(batch.models.len(), 1);
-        assert_eq!(batch.models[0].id.0, "acp/gemini");
-        assert_eq!(batch.models[0].model, "gemini");
-        assert_eq!(batch.models[0].context_tokens, None);
-        let families = vec![batch.family.unwrap()];
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("models.toml");
-        let (added, default_model, available) =
-            persist_candidates(&path, batch.models.clone(), &families).unwrap();
-        assert_eq!(added, ["acp/gemini"]);
-        assert_eq!(default_model, None);
-        assert!(available.is_empty());
-
-        let selected = agent_config("acp/gemini#existing-choice", "gemini#existing-choice");
-        codypendent_runtime::models_file::write_model_entries(&path, &[selected.clone()]).unwrap();
-        persist_candidates(&path, batch.models, &families).unwrap();
-        let configured = load_models(&path).unwrap();
-        assert!(configured.contains(&selected));
-        let report = ModelDiscovery {
-            families,
-            ..Default::default()
-        };
-        assert_eq!(
-            reconcile_default(&report, Some(&selected.id), &configured).as_deref(),
-            Some("acp/gemini#existing-choice")
-        );
-    }
-
-    #[test]
-    fn startup_chooses_a_connected_default_but_manual_scans_keep_the_selected_agent() {
-        let selected = agent_config("acp/claude-acp#opus", "claude-acp#opus");
-        let connected = agent_config("acp/codex-acp", "codex-acp");
-        let configured = [selected.clone(), connected.clone()];
-        let report = ModelDiscovery {
-            default_model: Some(connected.id.0.clone()),
-            available_default_profiles: vec![connected.id.0.clone()],
-            detected: vec![DetectedProvider {
-                id: "claude-acp".into(),
-                name: "Claude Code".into(),
-                kind: "agent".into(),
-                state: "unavailable".into(),
-                detail: "Timed out".into(),
-            }],
-            ..Default::default()
-        };
-        assert_eq!(
-            select_default(&report, Some(&selected.id), &configured, true).as_deref(),
-            Some("acp/codex-acp")
-        );
-        assert_eq!(
-            select_default(&report, Some(&selected.id), &configured, false).as_deref(),
-            Some("acp/claude-acp#opus")
-        );
-        assert_eq!(
-            select_default(
-                &ModelDiscovery::default(),
-                Some(&selected.id),
-                &configured,
-                true
-            )
-            .as_deref(),
-            Some("acp/claude-acp#opus")
-        );
-    }
-
-    #[test]
-    fn a_live_provider_list_repairs_a_retired_catalog_default() {
-        let old = config("hosted/retired", "retired");
-        let current = config("hosted/current", "current");
-        let report = ModelDiscovery {
-            default_model: Some(current.id.0.clone()),
-            available_default_profiles: vec![current.id.0.clone()],
-            families: vec![DiscoveredFamily::Endpoint {
-                provider_id: "ollama".into(),
-                endpoint: old.base_url.clone(),
-                models: vec!["current".into()],
-                complete: true,
-            }],
-            ..Default::default()
-        };
-        assert_eq!(
-            reconcile_default(&report, Some(&old.id), &[old.clone(), current]).as_deref(),
-            Some("hosted/current")
-        );
-        let no_metadata = ModelDiscovery::default();
-        assert_eq!(
-            reconcile_default(&no_metadata, Some(&old.id), &[old.clone()]).as_deref(),
-            Some("hosted/retired")
-        );
-    }
-
-    #[test]
-    fn only_a_complete_live_list_removes_retired_automatic_profiles() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("models.toml");
-        let retired = config("ollama/retired", "retired");
-        let manual = config("my-retired-model", "retired");
-        let current = config("ollama/current", "current");
-        codypendent_runtime::models_file::write_model_entries(
-            &path,
-            &[retired.clone(), manual.clone()],
-        )
-        .unwrap();
-        let family = |complete| DiscoveredFamily::Endpoint {
-            provider_id: "ollama".into(),
-            endpoint: current.base_url.clone(),
-            models: vec!["current".into()],
-            complete,
-        };
-        persist_candidates(&path, vec![current.clone()], &[family(false)]).unwrap();
-        assert!(load_models(&path).unwrap().contains(&retired));
-        let families = vec![family(true)];
-        let (_, default_model, available_default_profiles) =
-            persist_candidates(&path, vec![current], &families).unwrap();
-        let configured = load_models(&path).unwrap();
-        assert!(!configured.contains(&retired));
-        assert!(configured.contains(&manual));
-        let report = ModelDiscovery {
-            default_model,
-            available_default_profiles,
-            families,
-            ..Default::default()
-        };
-        assert_eq!(
-            reconcile_default(&report, Some(&retired.id), &configured).as_deref(),
-            Some("ollama/current")
-        );
-    }
-
-    #[tokio::test]
-    async fn hosted_discovery_uses_existing_auth_and_only_the_account_model_list() {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 4096];
-            let count = stream.read(&mut request).unwrap();
-            let request = String::from_utf8_lossy(&request[..count]).to_lowercase();
-            assert!(request.starts_with("get /v1/models "));
-            assert!(request.contains("authorization: bearer fixture-only-key"));
-            let body = r#"{"data":[{"id":"account-coder"},{"id":"text-embedding-3-large"}]}"#;
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-        });
-        let provider: Provider = toml::from_str(&format!("id = 'hosted-test'\nname = 'Hosted test'\nprotocol = 'openai-chat'\nbase_url = 'http://{address}/v1'\nlocal = false\nauth = [{{ kind = 'api_key', env = ['UNSET_DISCOVERY_TEST_KEY'] }}]")).unwrap();
-        let batch =
-            discover_hosted(provider, reqwest::Client::new(), "fixture-only-key".into()).await;
-        assert_eq!(batch.provider.state, "listed");
-        assert_eq!(batch.models.len(), 1);
-        assert_eq!(batch.models[0].model, "account-coder");
-        assert!(!serde_json::to_string(&batch.provider)
-            .unwrap()
-            .contains("fixture-only-key"));
-        server.join().unwrap();
-    }
-
-    #[tokio::test]
-    async fn ollama_metadata_omits_decision_and_gone_models_without_generating() {
-        use std::io::{BufRead, Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            for _ in 0..4 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = std::io::BufReader::new(&mut stream);
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                assert!(line.starts_with("POST /api/show "));
-                let mut length = 0;
-                loop {
-                    line.clear();
-                    reader.read_line(&mut line).unwrap();
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap();
-                    }
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                let (status, body) = match request["model"].as_str().unwrap() {
-                    "decision" => ("200 OK", r#"{"capabilities":["decision"]}"#),
-                    "gone" => ("410 Gone", "{}"),
-                    "chat" => ("200 OK", r#"{"capabilities":["completion","tools"]}"#),
-                    _ => ("200 OK", "{}"),
-                };
-                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-            }
-        });
-        let names = ["decision", "gone", "chat", "unknown"]
-            .map(str::to_string)
-            .to_vec();
-        let filtered = filter_ollama_chat_models(
-            &reqwest::Client::new(),
-            &format!("http://{address}/v1"),
-            names,
-        )
-        .await;
-        assert_eq!(filtered, ["chat", "unknown"]);
-        server.join().unwrap();
-    }
-
-    #[tokio::test]
-    #[ignore = "checks installed agents without submitting any prompts"]
-    async fn installed_agents_are_discovered_without_changing_user_configuration() {
-        let directory = tempfile::tempdir().unwrap();
-        let report = discover_models_in(directory.path(), None).await.unwrap();
-        for provider in &report.detected {
-            eprintln!(
-                "{}: {} ({})",
-                provider.name, provider.state, provider.detail
-            );
-        }
-        eprintln!(
-            "{} profiles; default {:?}",
-            report.added.len(),
-            report.default_model
-        );
-        assert!(
-            !report.added.is_empty(),
-            "this machine has installed ACP agents"
-        );
-        assert!(report.default_model.is_some());
-        assert!(
-            load_models(&directory.path().join("models.toml"))
-                .unwrap()
-                .len()
-                > 0
-        );
-    }
 }
 
 fn loopback_endpoint(endpoint: &str) -> bool {
@@ -680,29 +279,6 @@ fn chat_model(id: &str) -> bool {
         ]
         .iter()
         .any(|term| id.contains(term))
-}
-
-fn model_preference(model: &ModelConfig) -> (u8, u8, u8, String) {
-    let local = loopback_endpoint(&model.base_url);
-    let rank = if model.provider == "acp" {
-        0
-    } else if local {
-        1
-    } else {
-        2
-    };
-    let name = model.model.to_lowercase();
-    let coding = !["sonnet", "codex", "coder", "code", "flash", "mini"]
-        .iter()
-        .any(|term| name.contains(term));
-    let selected = model.provider == "acp"
-        && acp_registry::agent_model_from_coordinate(&model.model).is_some();
-    (
-        rank,
-        u8::from(selected),
-        u8::from(coding),
-        model.id.0.clone(),
-    )
 }
 
 fn same_model(a: &ModelConfig, b: &ModelConfig) -> bool {
@@ -1104,7 +680,10 @@ async fn discover_hosted(
     key: String,
 ) -> DiscoveryBatch {
     let endpoint = provider.base_url.as_deref().unwrap_or_default();
-    let mut request = client.get(format!("{}/models", endpoint.trim_end_matches('/')));
+    let mut request = client.get(codypendent_providers::model_list_url(
+        endpoint,
+        provider.protocol,
+    ));
     if let Some(codypendent_providers::AuthMethod::ApiKey { header, prefix, .. }) =
         provider.auth.first()
     {
@@ -1250,5 +829,640 @@ fn agent_discovery_batch(
         },
         models,
         family,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model_preference(model: &ModelConfig) -> (u8, u8, u8, String) {
+        let local = loopback_endpoint(&model.base_url);
+        let rank = if model.provider == "acp" {
+            0
+        } else if local {
+            1
+        } else {
+            2
+        };
+        let name = model.model.to_lowercase();
+        let coding = !["sonnet", "codex", "coder", "code", "flash", "mini"]
+            .iter()
+            .any(|term| name.contains(term));
+        let selected = model.provider == "acp"
+            && acp_registry::agent_model_from_coordinate(&model.model).is_some();
+        (
+            rank,
+            u8::from(selected),
+            u8::from(coding),
+            model.id.0.clone(),
+        )
+    }
+
+    fn endpoint_batch(id: &str) -> DiscoveryBatch {
+        let model = config(&format!("{id}/chat"), &format!("{id}-chat"));
+        DiscoveryBatch {
+            provider: DetectedProvider {
+                id: id.into(),
+                name: id.into(),
+                kind: "local".into(),
+                state: "listed".into(),
+                detail: "One test model".into(),
+            },
+            models: vec![model],
+            family: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_provider_is_persisted_before_slow_provider_finishes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.toml");
+        let slow_gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let slow = slow_gate.clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        spawn_provider(&mut tasks, async { endpoint_batch("fast") });
+        spawn_provider(&mut tasks, async move {
+            slow.notified().await;
+            endpoint_batch("slow")
+        });
+        let mut snapshots = Vec::new();
+        let report = collect_discovery(
+            &path,
+            directory.path(),
+            tasks,
+            &mut |report: ModelDiscovery| {
+                let saved = load_models(&path).unwrap();
+                snapshots.push(saved.iter().map(|row| row.id.0.clone()).collect::<Vec<_>>());
+                assert!(saved.iter().any(|row| row.id.0 == "fast/chat"));
+                assert_eq!(saved.len(), report.detected.len());
+                slow_gate.notify_one();
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshots[0], ["fast/chat"]);
+        assert_eq!(snapshots[1].len(), 2);
+        assert_eq!(report.added, ["fast/chat", "slow/chat"]);
+        assert_eq!(report.available_default_profiles.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn local_models_do_not_wait_for_installed_agent_enumeration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.toml");
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let enumeration = gate.clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            enumeration.notified().await;
+            Ok(DiscoveryTask::Agents(Vec::new()))
+        });
+        spawn_provider(&mut tasks, async { endpoint_batch("fast") });
+        let report = collect_discovery(&path, directory.path(), tasks, &mut |_| {
+            assert_eq!(load_models(&path).unwrap()[0].id.0, "fast/chat");
+            gate.notify_one();
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.added, ["fast/chat"]);
+    }
+
+    #[tokio::test]
+    async fn preference_update_failure_becomes_a_warning_and_keeps_scanning() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.toml");
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let slow = gate.clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        spawn_provider(&mut tasks, async { endpoint_batch("fast") });
+        spawn_provider(&mut tasks, async move {
+            slow.notified().await;
+            endpoint_batch("slow")
+        });
+        let mut callbacks = 0;
+        let report = collect_discovery(&path, directory.path(), tasks, &mut |_| {
+            callbacks += 1;
+            gate.notify_one();
+            async { anyhow::bail!("Could not save the default preference") }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            callbacks, 2,
+            "the scan continues after a default-apply failure"
+        );
+        assert_eq!(load_models(&path).unwrap().len(), 2);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("default preference")),
+            "the failure is surfaced as a warning: {:?}",
+            report.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn persistence_failure_becomes_a_warning_and_keeps_scanning() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        spawn_provider(&mut tasks, async { endpoint_batch("fast") });
+        let mut published = 0;
+        // `models.toml` is the DIRECTORY itself, so every persist fails.
+        let report = collect_discovery(directory.path(), directory.path(), tasks, &mut |_| {
+            published += 1;
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(published, 1, "progress still publishes with the warning");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Persisting the discovered models failed")),
+            "the persist failure is surfaced: {:?}",
+            report.warnings
+        );
+        assert!(!report.detected.is_empty(), "the scan result survives");
+    }
+
+    #[test]
+    fn metadata_deadlines_allow_known_slow_agents_without_delaying_other_families() {
+        for agent in [
+            "claude-acp",
+            "claude-code",
+            "claude",
+            "gemini",
+            "gemini-cli",
+        ] {
+            assert_eq!(agent_discovery_timeout(agent), Duration::from_secs(45));
+        }
+        for agent in ["codex-acp", "copilot", "opencode", "custom-claude-server"] {
+            assert_eq!(agent_discovery_timeout(agent), Duration::from_secs(8));
+        }
+    }
+
+    fn config(id: &str, model: &str) -> ModelConfig {
+        ModelConfig {
+            id: ModelId(id.into()),
+            provider: "openai-compatible".into(),
+            base_url: "http://localhost:11434/v1".into(),
+            model: model.into(),
+            api_key_env: "EXISTING_KEY".into(),
+            context_tokens: Some(32000),
+            provider_id: Some("ollama".into()),
+        }
+    }
+
+    #[test]
+    fn discovered_models_preserve_existing_names_credentials_and_other_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.toml");
+        std::fs::write(&path, "# keep this\n[speech]\nvoice = 'my-voice'\n").unwrap();
+        let existing = config("my-model", "coder:latest");
+        codypendent_runtime::models_file::write_model_entries(
+            &path,
+            std::slice::from_ref(&existing),
+        )
+        .unwrap();
+        let candidates = vec![
+            config("ollama/coder", "coder:latest"),
+            config("new-model", "chat:latest"),
+            config("my-model", "different"),
+        ];
+        let (added, default, _) = persist_candidates(&path, candidates.clone(), &[]).unwrap();
+        assert_eq!(added, vec!["new-model"]);
+        assert_eq!(default.as_deref(), Some("my-model"));
+        let saved = load_models(&path).unwrap();
+        assert_eq!(saved[0], existing);
+        assert_eq!(saved.len(), 2);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep this"));
+        assert!(text.contains("voice = 'my-voice'"));
+        assert!(persist_candidates(&path, candidates, &[])
+            .unwrap()
+            .0
+            .is_empty());
+    }
+
+    #[test]
+    fn local_discovery_validates_loopback_and_omits_non_chat_models() {
+        for url in [
+            "http://localhost:1234/v1",
+            "http://127.0.0.1:8000/v1",
+            "http://[::1]:11434/v1",
+        ] {
+            assert!(loopback_endpoint(url), "{url}");
+        }
+        for url in [
+            "https://api.example.com/v1",
+            "http://localhost.example.com/v1",
+            "http://user:secret@localhost/v1",
+            "http://localhost/v1?key=secret",
+            "file:///tmp/models",
+        ] {
+            assert!(!loopback_endpoint(url), "{url}");
+        }
+        assert!(chat_model("qwen-coder:latest"));
+        for model in [
+            "nomic-embed-text",
+            "text-embedding-3-large",
+            "whisper-large-v3",
+            "gemini-tts-preview",
+            "invalid\nmodel",
+        ] {
+            assert!(!chat_model(model));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_real_local_catalog_is_persisted_as_usable_profiles() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let count = stream.read(&mut request).unwrap();
+            assert!(String::from_utf8_lossy(&request[..count]).starts_with("GET /v1/models "));
+            let body = r#"{"data":[{"id":"local-coder"},{"id":"nomic-embed-text"}]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let provider: Provider = toml::from_str(&format!("id = 'local-test'\nname = 'Local test'\nprotocol = 'openai-chat'\nbase_url = 'http://{address}/v1'\nlocal = true\nauth = []")).unwrap();
+        let batch = discover_endpoint(provider, reqwest::Client::new()).await;
+        assert_eq!(batch.provider.state, "listed");
+        assert_eq!(batch.models.len(), 1);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.toml");
+        let (added, default, _) = persist_candidates(&path, batch.models, &[]).unwrap();
+        assert_eq!(added, vec!["local-test/local-coder"]);
+        assert_eq!(default.as_deref(), Some("local-test/local-coder"));
+        assert_eq!(load_models(&path).unwrap()[0].model, "local-coder");
+        server.join().unwrap();
+    }
+
+    fn agent_config(id: &str, coordinate: &str) -> ModelConfig {
+        ModelConfig {
+            id: ModelId(id.into()),
+            provider: "acp".into(),
+            base_url: String::new(),
+            model: coordinate.into(),
+            api_key_env: String::new(),
+            provider_id: None,
+            context_tokens: Some(12345),
+        }
+    }
+
+    #[test]
+    fn installed_agent_defaults_refresh_old_versions_and_repair_only_disproved_selectors() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.toml");
+        let manual = agent_config("my-pinned-copilot", "copilot@1.0.98.#auto");
+        let current = vec![
+            agent_config("acp/copilot", "copilot@1.0.98."),
+            agent_config("acp/copilot#auto", "copilot@1.0.98.#auto"),
+            agent_config("acp/copilot#retired", "copilot@1.0.98.#retired"),
+            manual.clone(),
+        ];
+        codypendent_runtime::models_file::write_model_entries(&path, &current).unwrap();
+        let families = vec![DiscoveredFamily::Agent {
+            id: "copilot".into(),
+            selectors: Some(vec!["auto".into()]),
+        }];
+        let mut candidates = vec![
+            agent_config("acp/copilot#auto", "copilot#auto"),
+            agent_config("acp/copilot", "copilot"),
+        ];
+        candidates.sort_by_key(model_preference);
+        let (_, default_model, available_default_profiles) =
+            persist_candidates(&path, candidates, &families).unwrap();
+        let configured = load_models(&path).unwrap();
+        assert_eq!(default_model.as_deref(), Some("acp/copilot"));
+        assert_eq!(available_default_profiles, ["acp/copilot"]);
+        assert_eq!(
+            configured
+                .iter()
+                .find(|row| row.id.0 == "acp/copilot")
+                .unwrap()
+                .model,
+            "copilot"
+        );
+        assert_eq!(
+            configured
+                .iter()
+                .find(|row| row.id.0 == "acp/copilot")
+                .unwrap()
+                .context_tokens,
+            Some(12345)
+        );
+        assert!(!configured
+            .iter()
+            .any(|row| row.id.0 == "acp/copilot#retired"));
+        assert!(configured.contains(&manual));
+        let report = ModelDiscovery {
+            default_model,
+            available_default_profiles,
+            families,
+            ..Default::default()
+        };
+        assert_eq!(
+            reconcile_default(
+                &report,
+                Some(&ModelId("acp/copilot#retired".into())),
+                &configured
+            )
+            .as_deref(),
+            Some("acp/copilot")
+        );
+        assert_eq!(
+            reconcile_default(
+                &report,
+                Some(&ModelId("acp/copilot#auto".into())),
+                &configured
+            )
+            .as_deref(),
+            Some("acp/copilot#auto")
+        );
+        assert_eq!(
+            reconcile_default(&report, Some(&manual.id), &configured).as_deref(),
+            Some("my-pinned-copilot")
+        );
+    }
+
+    #[test]
+    fn a_slow_agent_keeps_the_selected_model_and_does_not_become_a_new_default() {
+        let current = agent_config("acp/claude-acp#opus", "claude-acp@0.66.0#opus");
+        let report = ModelDiscovery {
+            families: vec![DiscoveredFamily::Agent {
+                id: "claude-acp".into(),
+                selectors: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            reconcile_default(&report, Some(&current.id), std::slice::from_ref(&current))
+                .as_deref(),
+            Some("acp/claude-acp#opus")
+        );
+        assert_eq!(reconcile_default(&report, None, &[current]), None);
+    }
+
+    #[test]
+    fn an_installed_agent_timeout_adds_only_its_unverified_default_profile() {
+        let batch = agent_discovery_batch(
+            AcpLaunchSpec {
+                registry_id: "gemini".into(),
+                name: "Gemini CLI".into(),
+                version: "0.46.0".into(),
+                command: PathBuf::from("/installed/gemini"),
+                args: vec!["--acp".into()],
+                env: Default::default(),
+            },
+            Err(
+                codypendent_integrations::acp_client::AcpClientError::Handshake(
+                    "Automatic discovery timed out".into(),
+                ),
+            ),
+        );
+        assert_eq!(batch.provider.state, "unavailable");
+        assert!(batch.provider.detail.contains("timed out"));
+        assert_eq!(batch.models.len(), 1);
+        assert_eq!(batch.models[0].id.0, "acp/gemini");
+        assert_eq!(batch.models[0].model, "gemini");
+        assert_eq!(batch.models[0].context_tokens, None);
+        let families = vec![batch.family.unwrap()];
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.toml");
+        let (added, default_model, available) =
+            persist_candidates(&path, batch.models.clone(), &families).unwrap();
+        assert_eq!(added, ["acp/gemini"]);
+        assert_eq!(default_model, None);
+        assert!(available.is_empty());
+
+        let selected = agent_config("acp/gemini#existing-choice", "gemini#existing-choice");
+        codypendent_runtime::models_file::write_model_entries(
+            &path,
+            std::slice::from_ref(&selected),
+        )
+        .unwrap();
+        persist_candidates(&path, batch.models, &families).unwrap();
+        let configured = load_models(&path).unwrap();
+        assert!(configured.contains(&selected));
+        let report = ModelDiscovery {
+            families,
+            ..Default::default()
+        };
+        assert_eq!(
+            reconcile_default(&report, Some(&selected.id), &configured).as_deref(),
+            Some("acp/gemini#existing-choice")
+        );
+    }
+
+    #[test]
+    fn startup_chooses_a_connected_default_but_manual_scans_keep_the_selected_agent() {
+        let selected = agent_config("acp/claude-acp#opus", "claude-acp#opus");
+        let connected = agent_config("acp/codex-acp", "codex-acp");
+        let configured = [selected.clone(), connected.clone()];
+        let report = ModelDiscovery {
+            default_model: Some(connected.id.0.clone()),
+            available_default_profiles: vec![connected.id.0.clone()],
+            detected: vec![DetectedProvider {
+                id: "claude-acp".into(),
+                name: "Claude Code".into(),
+                kind: "agent".into(),
+                state: "unavailable".into(),
+                detail: "Timed out".into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            select_default(&report, Some(&selected.id), &configured, true).as_deref(),
+            Some("acp/codex-acp")
+        );
+        assert_eq!(
+            select_default(&report, Some(&selected.id), &configured, false).as_deref(),
+            Some("acp/claude-acp#opus")
+        );
+        assert_eq!(
+            select_default(
+                &ModelDiscovery::default(),
+                Some(&selected.id),
+                &configured,
+                true
+            )
+            .as_deref(),
+            Some("acp/claude-acp#opus")
+        );
+    }
+
+    #[test]
+    fn a_live_provider_list_repairs_a_retired_catalog_default() {
+        let old = config("hosted/retired", "retired");
+        let current = config("hosted/current", "current");
+        let report = ModelDiscovery {
+            default_model: Some(current.id.0.clone()),
+            available_default_profiles: vec![current.id.0.clone()],
+            families: vec![DiscoveredFamily::Endpoint {
+                provider_id: "ollama".into(),
+                endpoint: old.base_url.clone(),
+                models: vec!["current".into()],
+                complete: true,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            reconcile_default(&report, Some(&old.id), &[old.clone(), current]).as_deref(),
+            Some("hosted/current")
+        );
+        let no_metadata = ModelDiscovery::default();
+        assert_eq!(
+            reconcile_default(&no_metadata, Some(&old.id), std::slice::from_ref(&old)).as_deref(),
+            Some("hosted/retired")
+        );
+    }
+
+    #[test]
+    fn only_a_complete_live_list_removes_retired_automatic_profiles() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.toml");
+        let retired = config("ollama/retired", "retired");
+        let manual = config("my-retired-model", "retired");
+        let current = config("ollama/current", "current");
+        codypendent_runtime::models_file::write_model_entries(
+            &path,
+            &[retired.clone(), manual.clone()],
+        )
+        .unwrap();
+        let family = |complete| DiscoveredFamily::Endpoint {
+            provider_id: "ollama".into(),
+            endpoint: current.base_url.clone(),
+            models: vec!["current".into()],
+            complete,
+        };
+        persist_candidates(&path, vec![current.clone()], &[family(false)]).unwrap();
+        assert!(load_models(&path).unwrap().contains(&retired));
+        let families = vec![family(true)];
+        let (_, default_model, available_default_profiles) =
+            persist_candidates(&path, vec![current], &families).unwrap();
+        let configured = load_models(&path).unwrap();
+        assert!(!configured.contains(&retired));
+        assert!(configured.contains(&manual));
+        let report = ModelDiscovery {
+            default_model,
+            available_default_profiles,
+            families,
+            ..Default::default()
+        };
+        assert_eq!(
+            reconcile_default(&report, Some(&retired.id), &configured).as_deref(),
+            Some("ollama/current")
+        );
+    }
+
+    #[tokio::test]
+    async fn hosted_discovery_uses_existing_auth_and_only_the_account_model_list() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 4096];
+            let count = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..count]).to_lowercase();
+            assert!(request.starts_with("get /v1/models "));
+            assert!(request.contains("authorization: bearer fixture-only-key"));
+            let body = r#"{"data":[{"id":"account-coder"},{"id":"text-embedding-3-large"}]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let provider: Provider = toml::from_str(&format!("id = 'hosted-test'\nname = 'Hosted test'\nprotocol = 'openai-chat'\nbase_url = 'http://{address}/v1'\nlocal = false\nauth = [{{ kind = 'api_key', env = ['UNSET_DISCOVERY_TEST_KEY'] }}]")).unwrap();
+        let batch =
+            discover_hosted(provider, reqwest::Client::new(), "fixture-only-key".into()).await;
+        assert_eq!(batch.provider.state, "listed");
+        assert_eq!(batch.models.len(), 1);
+        assert_eq!(batch.models[0].model, "account-coder");
+        assert!(!serde_json::to_string(&batch.provider)
+            .unwrap()
+            .contains("fixture-only-key"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ollama_metadata_omits_decision_and_gone_models_without_generating() {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /api/show "));
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let (status, body) = match request["model"].as_str().unwrap() {
+                    "decision" => ("200 OK", r#"{"capabilities":["decision"]}"#),
+                    "gone" => ("410 Gone", "{}"),
+                    "chat" => ("200 OK", r#"{"capabilities":["completion","tools"]}"#),
+                    _ => ("200 OK", "{}"),
+                };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let names = ["decision", "gone", "chat", "unknown"]
+            .map(str::to_string)
+            .to_vec();
+        let filtered = filter_ollama_chat_models(
+            &reqwest::Client::new(),
+            &format!("http://{address}/v1"),
+            names,
+        )
+        .await;
+        assert_eq!(filtered, ["chat", "unknown"]);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "checks installed agents without submitting any prompts"]
+    async fn installed_agents_are_discovered_without_changing_user_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let report = discover_models_in(directory.path(), None, &mut |_| async { Ok(()) })
+            .await
+            .unwrap();
+        for provider in &report.detected {
+            eprintln!(
+                "{}: {} ({})",
+                provider.name, provider.state, provider.detail
+            );
+        }
+        eprintln!(
+            "{} profiles; default {:?}",
+            report.added.len(),
+            report.default_model
+        );
+        assert!(
+            !report.added.is_empty(),
+            "this machine has installed ACP agents"
+        );
+        assert!(report.default_model.is_some());
+        assert!(!load_models(&directory.path().join("models.toml"))
+            .unwrap()
+            .is_empty());
     }
 }

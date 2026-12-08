@@ -21,7 +21,11 @@ pub(super) fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
-pub(super) fn module_paths(language: Language, path: &str, module: &str) -> Vec<String> {
+pub(in crate::codegraph) fn module_paths(
+    language: Language,
+    path: &str,
+    module: &str,
+) -> Vec<String> {
     match language {
         Language::Python => {
             let relative = module.chars().take_while(|c| *c == '.').count();
@@ -54,7 +58,7 @@ pub(super) fn module_paths(language: Language, path: &str, module: &str) -> Vec<
             if !module.starts_with('.') {
                 return Vec::new();
             }
-            let Some(base) = normalized(&format!("{}/{module}", parent(path))) else {
+            let Some(base) = normalized(&format!("./{}/{module}", parent(path))) else {
                 return Vec::new();
             };
             let extensions = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
@@ -85,7 +89,7 @@ pub(super) fn module_paths(language: Language, path: &str, module: &str) -> Vec<
 }
 
 /// Candidate (file, qualified-name) pairs for an explicit in-crate Rust path.
-pub(super) fn rust_targets(path: &str, written: &str) -> Vec<(String, String)> {
+pub(in crate::codegraph) fn rust_targets(path: &str, written: &str) -> Vec<(String, String)> {
     let root = if path.starts_with("src/") {
         "src"
     } else if let Some((prefix, _)) = path.rsplit_once("/src/") {

@@ -79,6 +79,9 @@ rand = { workspace = true }
 ignore = { workspace = true }
 nucleo-matcher = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 codypendent-test-support = { workspace = true }
 criterion = { workspace = true }

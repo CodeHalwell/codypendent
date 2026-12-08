@@ -302,6 +302,33 @@ base_url = "https://opencode.ai/zen/v1"
 kind = "api_key"
 env = ["OPENCODE_API_KEY"]
 
+[[provider]]
+id = "opencode-console"
+name = "OpenCode Console"
+protocol = "openai-chat"
+base_url = "https://opencode.ai/inference/openai/v1"
+[[provider.auth]]
+kind = "api_key"
+env = ["OPENCODE_API_KEY"]
+
+[[provider]]
+id = "opencode-console-claude"
+name = "OpenCode Console (Claude)"
+protocol = "anthropic"
+base_url = "https://opencode.ai/inference/anthropic"
+[[provider.auth]]
+kind = "api_key"
+env = ["OPENCODE_API_KEY"]
+
+[[provider]]
+id = "opencode-go"
+name = "OpenCode Go"
+protocol = "openai-chat"
+base_url = "https://opencode.ai/inference/go/openai/v1"
+[[provider.auth]]
+kind = "api_key"
+env = ["OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"]
+
 # --- Tier 2: local (no auth) ---
 [[provider]]
 id = "ollama"
@@ -1765,6 +1792,34 @@ provider_id = "opencode-zen"
 [[model]]
 id = "qwen3.6-plus"
 provider_id = "opencode-zen"
+
+[[model]]
+id = "kimi-k3"
+provider_id = "opencode-console"
+
+[[model]]
+id = "glm-5.3"
+provider_id = "opencode-console"
+
+[[model]]
+id = "claude-sonnet-5-5"
+provider_id = "opencode-console-claude"
+
+[[model]]
+id = "claude-haiku-5-5"
+provider_id = "opencode-console-claude"
+
+[[model]]
+id = "kimi-k3.1-pro"
+provider_id = "opencode-go"
+
+[[model]]
+id = "deepseek-v4.1-flash"
+provider_id = "opencode-go"
+
+[[model]]
+id = "claude-haiku-5-5"
+provider_id = "opencode-go"
 
 # --- Prefill completion pass: every remaining provider (2026-08-11) ---
 # Same sourcing rules as above; comments flag lower-confidence rows. Providers

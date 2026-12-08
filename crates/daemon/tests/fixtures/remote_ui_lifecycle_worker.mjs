@@ -25,7 +25,9 @@ function document(revision, message) {
           kind: "element",
           id: "gesture",
           type: "Text",
-          props: { value: message },
+          // Reserved handler declaration: the host forwards only events a node
+          // declares, and the test drives an `action` event at this node.
+          props: { value: message, eventHandlers: ["action"] },
           children: [],
         },
       ],
@@ -39,7 +41,10 @@ function handle(message) {
     send({
       type: "capabilities",
       messageId: "worker-capabilities",
-      capabilities: message.capabilities,
+      capabilities: {
+        ...message.capabilities,
+        capabilities: ["artifact-read", "context-read", "workflow-read", "command-invoke"],
+      },
     });
     return;
   }
@@ -112,8 +117,11 @@ function handle(message) {
     return;
   }
   if (message.type === "projection") {
-    projected = message.projection?.subscriptionId === "command-core-refresh"
-      && message.projection?.value?.enabled === true;
+    // Only the command projection gates the gesture: other subscriptions'
+    // projections can arrive after it and must not reset the gate.
+    if (message.projection?.subscriptionId === "command-core-refresh") {
+      projected = message.projection.value?.enabled === true;
+    }
     return;
   }
   if (message.type === "event" && projected) {

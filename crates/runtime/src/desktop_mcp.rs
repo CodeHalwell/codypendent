@@ -170,11 +170,10 @@ fn instructions(runtime: &FrameworkAgentRuntime, tools: &DesktopTools, run: &Run
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
     format!(
-        "{}\n\n{}\n\nRun scope: read and search {}. The durable repository identity is {}. Paths outside that read scope need their own explicit grant.\n\nTool names in this guide are canonical. Invoke the advertised MCP name whose description identifies that native tool; do not guess a server prefix.\n\n{}\n\n{}",
+        "{}\n\n{}\n\n{}\n\nTool names in this guide are canonical. Invoke the advertised MCP name whose description identifies that native tool; do not guess a server prefix.\n\n{}\n\n{}",
         crate::agent_guidance::SYSTEM_PROMPT,
         crate::agent_guidance::mode_guidance(run.mode),
-        run.read_root.display(),
-        run.repository_identity().display(),
+        run.scope_guidance(&names),
         crate::agent_guidance::for_tools(&names),
         tools.context_text(run.session_id).unwrap_or_default()
     )

@@ -1,0 +1,1 @@
+For repository questions, obtain worktree evidence before answering. Copy the exact implementation file from a resolved import and cite the importing file and line. Look up missing paths or report them as unresolved.

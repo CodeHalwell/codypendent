@@ -15,7 +15,7 @@
 //! "agent nodes actually execute, each in isolation."
 //!
 //! It reuses [`RuntimeExecutor`](crate::executor::RuntimeExecutor)'s run plumbing
-//! through the shared [`run_journal`] / [`artifact_sink`] / [`load_model_registry`]
+//! through the shared [`run_journal_with_processes`] / [`artifact_sink`] / [`load_model_registry`]
 //! free functions, and builds its model driver through a [`NodeModelDriverFactory`]
 //! seam. Production fills that seam with a `models.toml`-backed
 //! [`FrameworkModelDriver`]; the tests fill it with a `ScriptedDriver`, so the
@@ -111,7 +111,7 @@ use tracing::{info, warn};
 use crate::blackboard::{AssemblyBlackboardChannel, AssemblyTaskBoardChannel};
 use crate::executor::{
     artifact_sink, artifact_store, bind_run_worktree, load_model_registry, resolve_github_repo,
-    run_journal, run_writes_to_worktree, WorktreeReleaseGuard,
+    run_journal_with_processes, run_writes_to_worktree, WorktreeReleaseGuard,
 };
 use crate::routing::{estimate_input_tokens, RoutingCoordinator};
 use crate::workflows::AssemblyWorkflowQuery;
@@ -146,6 +146,8 @@ const WORKFLOW_APPROVAL_TTL_HOURS: i64 = 24;
 pub(crate) struct RepositoryTestRequest<'a> {
     /// The node's worktree — the command's `cwd` and the write/read root.
     pub worktree: &'a Path,
+    /// The scope used to inspect command overrides, manifests and tests.
+    pub read_scope: &'a PathScope,
     /// The write scope the command's `cwd` is confined to.
     pub write_scope: &'a PathScope,
     /// The command allow-list + wall-clock ceiling.
@@ -176,7 +178,7 @@ struct ShellRepositoryTestRunner;
 #[async_trait]
 impl RepositoryTestRunner for ShellRepositoryTestRunner {
     async fn run(&self, req: RepositoryTestRequest<'_>) -> Result<RepositoryTestOutcome, String> {
-        let command = RepositoryTest::detect_command(req.worktree).await?;
+        let command = RepositoryTest::detect_command_scoped(req.worktree, req.read_scope).await?;
         RepositoryTest::execute(
             &command,
             req.worktree,
@@ -976,6 +978,15 @@ impl AgentLoopNodeExecutor {
             }
         };
 
+        let policy = match self.configured_policy(&repository) {
+            Ok(policy) => policy,
+            Err(error) => {
+                let reason = error.to_string();
+                self.fail_run(run_id, session_id, &objective, &reason).await;
+                return NodeOutcome::failed(reason);
+            }
+        };
+
         // Bind the node's worktree, honoring its compiled `workspace.mode` AND the
         // resolved agent's write capability (T8): a read-only agent (e.g. a
         // `review`-mode reviewer) in `shared-worktree` mode keeps the repository
@@ -1024,6 +1035,7 @@ impl AgentLoopNodeExecutor {
                 run_id,
                 &objective,
                 mode,
+                &policy,
                 &repository,
                 &operating_tree,
                 ctx.workflow_run_id,
@@ -1050,7 +1062,8 @@ impl AgentLoopNodeExecutor {
             })
         ) && declares_proposed_patch(ctx.node)
         {
-            self.capture_proposed_patch(&operating_tree, run_id).await
+            self.capture_proposed_patch(&operating_tree, mode, &policy, run_id)
+                .await
         } else {
             None
         };
@@ -1395,28 +1408,7 @@ impl AgentLoopNodeExecutor {
         Ok(())
     }
 
-    /// Assemble the agent runtime (shared journal/sink/approvals/subscriptions, and
-    /// the GitHub client + policy when configured) and drive it to a terminal
-    /// disposition. The model registry is empty because `driver` is supplied
-    /// directly — the loop drives whatever driver it is handed.
-    ///
-    /// `worktree` is the tree the agent operates in; `repository` (`R`) is the
-    /// run's repository IDENTITY, used only to resolve the GitHub target. The two
-    /// are distinct concerns (T5), hence the argument count.
-    #[allow(clippy::too_many_arguments)]
-    async fn drive_agent(
-        &self,
-        session_id: SessionId,
-        run_id: RunId,
-        objective: &str,
-        mode: AgentMode,
-        repository: &Path,
-        worktree: &Path,
-        workflow_run_id: &str,
-        node_id: &str,
-        role: &str,
-        driver: &dyn ModelDriver,
-    ) -> anyhow::Result<RunOutcome> {
+    fn configured_policy(&self, repository: &Path) -> anyhow::Result<PolicyEngine> {
         // Admit the endpoints of every configured integration on the network
         // allow-list: GitHub when a client is wired (Phase 3), Tavily when a
         // search client is wired (PR C1) — mirroring the single-agent
@@ -1435,13 +1427,51 @@ impl AgentLoopNodeExecutor {
         if !admitted.is_empty() {
             policy = policy.admitting_network(admitted);
         }
+        Ok(policy)
+    }
+
+    /// Assemble the agent runtime (shared journal/sink/approvals/subscriptions, and
+    /// the GitHub client + policy when configured) and drive it to a terminal
+    /// disposition. The model registry is empty because `driver` is supplied
+    /// directly — the loop drives whatever driver it is handed.
+    ///
+    /// `worktree` is the tree the agent operates in; `repository` (`R`) is the
+    /// run's repository IDENTITY, used only to resolve the GitHub target. The two
+    /// are distinct concerns (T5), hence the argument count.
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_agent(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        objective: &str,
+        mode: AgentMode,
+        policy: &PolicyEngine,
+        repository: &Path,
+        worktree: &Path,
+        workflow_run_id: &str,
+        node_id: &str,
+        role: &str,
+        driver: &dyn ModelDriver,
+    ) -> anyhow::Result<RunOutcome> {
         let mut runtime = FrameworkAgentRuntime::new(
             ModelRegistry::default(),
-            policy,
+            policy.clone(),
             self.approvals.clone(),
             self.subscriptions.clone(),
-            run_journal(&self.pool, &self.approvals),
+            run_journal_with_processes(
+                &self.pool,
+                &self.approvals,
+                Some(self.unified_exec.clone()),
+            ),
             artifact_sink(&self.pool, artifact_store(&self.paths)),
+        )
+        .with_unified_exec(self.unified_exec.clone());
+        runtime = crate::artifact_access::attach(
+            runtime,
+            &self.pool,
+            artifact_store(&self.paths),
+            session_id,
+            run_id,
         );
         // Outcome 11: a workflow agent node's result feeds the routing table
         // too — otherwise only plain chat runs ever teach the router anything.
@@ -1591,24 +1621,23 @@ impl AgentLoopNodeExecutor {
     /// second diff mechanism. Returns `None` when the worktree has no change (the
     /// declared `proposed_patch` output then goes unmet and the node fails at
     /// harvest) or when the diff could not be produced (logged, treated as no patch).
-    async fn capture_proposed_patch(&self, worktree: &Path, run_id: RunId) -> Option<ArtifactRef> {
-        // Intent-to-add untracked files so the diff includes brand-new files (a
-        // repair often adds one). Best-effort: if this fails, the diff still carries
-        // every tracked edit, so the capture degrades rather than aborting.
-        if let Err(error) = git_add_intent_to_add(worktree).await {
-            warn!(%error, worktree = %worktree.display(), "could not intent-to-add untracked files before capturing the proposed patch");
-        }
-        let policy = PolicyEngine::with_defaults();
-        let eval_ctx =
-            EvalContext::new(worktree, worktree).with_mode(mode_overlay(AgentMode::Build));
+    async fn capture_proposed_patch(
+        &self,
+        worktree: &Path,
+        mode: AgentMode,
+        policy: &PolicyEngine,
+        run_id: RunId,
+    ) -> Option<ArtifactRef> {
+        let eval_ctx = EvalContext::new(worktree, worktree).with_mode(mode_overlay(mode));
         let write_scope = policy.file_write_scope(&eval_ctx);
         let command_scope = policy.command_scope();
         let sink = artifact_sink(&self.pool, artifact_store(&self.paths));
-        match GitDiff::execute(
+        match GitDiff::capture_workflow(
             &GitDiffInput {
                 cwd: worktree.to_path_buf(),
             },
             &write_scope,
+            &policy.file_read_scope(&eval_ctx),
             &command_scope,
             &*sink,
             run_id,
@@ -1995,6 +2024,7 @@ impl AgentLoopNodeExecutor {
             .tool_runner
             .run(RepositoryTestRequest {
                 worktree: &worktree,
+                read_scope: &policy.file_read_scope(&eval_ctx),
                 write_scope: &write_scope,
                 command_scope: &command_scope,
                 sink: &*sink,
@@ -2090,6 +2120,9 @@ impl AgentLoopNodeExecutor {
         }
 
         let repository = self.node_repository(ctx.workflow_run_id).await;
+        let policy = self
+            .configured_policy(&repository)
+            .map_err(|error| error.to_string())?;
         let manager = WorktreeManager::new();
         let binding = bind_run_worktree(
             &self.pool,
@@ -2110,7 +2143,6 @@ impl AgentLoopNodeExecutor {
             binding,
         );
 
-        let policy = PolicyEngine::with_defaults();
         let eval_ctx =
             EvalContext::new(&worktree, &worktree).with_mode(mode_overlay(AgentMode::Build));
         let write_scope = policy.file_write_scope(&eval_ctx);
@@ -2132,7 +2164,9 @@ impl AgentLoopNodeExecutor {
             applied.push(author.clone());
         }
 
-        let consolidated = self.capture_proposed_patch(&worktree, run_id).await;
+        let consolidated = self
+            .capture_proposed_patch(&worktree, AgentMode::Build, &policy, run_id)
+            .await;
         // Same rule as the agent-node path: the consolidated diff is a durable
         // artifact before the tree goes, so retaining the tree (and its branch)
         // would only keep a second copy of bytes that are already reachable. A
@@ -2826,51 +2860,6 @@ const PROPOSED_PATCH: &str = "proposed_patch";
 /// worktree diff before the worktree is released (T6b).
 fn declares_proposed_patch(node: &codypendent_workflow::CompiledNode) -> bool {
     node.outputs.iter().any(|output| output == PROPOSED_PATCH)
-}
-
-/// Stage untracked files as intent-to-add (`git add -N .`) so a subsequent
-/// `git diff` includes brand-new files in the captured `proposed_patch` (T6b): a
-/// repair often ADDS a file, and a plain `git diff` omits untracked paths. Runs
-/// `git` directly (a trusted, daemon-issued invocation against the run's own
-/// worktree, mirroring the `git.diff`/`git.apply_patch` tools) with the known
-/// config/exec interposition variables stripped, so a hostile repo config cannot
-/// turn staging into arbitrary program execution.
-async fn git_add_intent_to_add(worktree: &Path) -> std::io::Result<()> {
-    let mut command = tokio::process::Command::new("git");
-    command
-        .arg("-C")
-        .arg(worktree)
-        .args(["add", "--intent-to-add", "."])
-        .current_dir(worktree)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    for key in [
-        "GIT_EXTERNAL_DIFF",
-        "GIT_SSH_COMMAND",
-        "GIT_SSH",
-        "GIT_PROXY_COMMAND",
-        "GIT_PAGER",
-        "GIT_EDITOR",
-        "GIT_ASKPASS",
-        "GIT_CONFIG",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_SYSTEM",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-    ] {
-        command.env_remove(key);
-    }
-    command.env("GIT_TERMINAL_PROMPT", "0");
-    let status = command.status().await?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "git add --intent-to-add exited with {status}"
-        )))
-    }
 }
 
 /// A workflow agent node's resolved execution parameters (T8): the [`AgentMode`]
@@ -5477,6 +5466,7 @@ steps:
 
         let run_id = host
             .start(StartWorkflowRequest {
+                expected_definition_digest: None,
                 manifest: PUBLISH_ONLY_MANIFEST.to_owned(),
                 workflow_id: None,
                 inputs: json!({ "pull_request": 7 }),
@@ -5803,6 +5793,7 @@ steps:
             // The `/fix-ci` shape: no inline manifest — the daemon resolves the
             // built-in `repair-github-check` by id — plus the PR-number input and
             // the run's repository (Phase 5 T5).
+            expected_definition_digest: None,
             manifest: String::new(),
             workflow_id: Some(REPAIR_GITHUB_CHECK_ID.to_string()),
             inputs: json!({ "pull_request": 7 }),

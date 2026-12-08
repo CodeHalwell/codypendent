@@ -230,9 +230,7 @@ pub const ASSERTABLE_RELATIONS: &[(&str, CodeRelation)] = &[
 /// One edge the model asserts, as parsed off the call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssertedEdge {
-    /// The source symbol, named the way the model saw it in the source
-    /// (`decide`, `Router::decide`) — resolved by the same three-tier lookup
-    /// `graph.callers_of` uses, never by an internal id.
+    /// Source node ID from graph.find_symbols or a unique source symbol name.
     pub from: String,
     /// The target symbol, named the same way.
     pub to: String,
@@ -579,8 +577,7 @@ pub fn render_edge_assertions(edges: &[AssertedEdge], outcomes: &[EdgeAssertionO
                 suggestion(candidates)
             ),
             EdgeAssertionOutcome::Ambiguous { symbol, candidates } => format!(
-                "  NOT recorded: {triple} — `{symbol}` matches several symbols and this tool will \
-                 not guess which you meant. Name it more fully.{}",
+                "  NOT recorded: {triple} — `{symbol}` matches several symbols. Use graph.find_symbols with the source path and retry with the returned node ID.{}",
                 suggestion(candidates)
             ),
         };

@@ -13,6 +13,8 @@
 //!   that is not a repository (or is `$HOME`) can never reach the indexer.
 
 #[cfg(feature = "app")]
+mod approval_settings;
+#[cfg(feature = "app")]
 mod artifacts;
 #[cfg(feature = "app")]
 pub mod bridge;
@@ -22,6 +24,8 @@ pub mod daemon;
 pub mod desktop_tools;
 #[cfg(feature = "app")]
 pub mod environment;
+#[cfg(feature = "app")]
+mod model_context;
 #[cfg(feature = "app")]
 mod native_menu;
 #[cfg(feature = "app")]
@@ -40,6 +44,7 @@ pub mod repo_anchor;
 // under the data dir. Not protocol — there is no wire command for any of them,
 // so the shell reads and writes the files the CLI and TUI read and write.
 pub mod models;
+mod runtime_paths;
 
 pub use daemon::{ConnectionInfo, DaemonClient, DaemonFrame, FrameSink, RunHandle, SessionRow};
 pub use repository::RepositorySelection;

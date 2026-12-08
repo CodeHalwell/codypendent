@@ -17,7 +17,6 @@ pub(crate) enum MatchStage {
     UnicodeNormalized,
     TrimmedBoundary,
     ContextAware,
-    MultiOccurrence,
 }
 
 /// The accepted match: a byte range of `content` plus the stage that found it.
@@ -45,9 +44,25 @@ pub(crate) enum MatchFailure {
 const SIMILARITY_THRESHOLD: f64 = 0.65;
 
 pub(crate) fn find_unique_span(content: &str, search: &str) -> Result<MatchResult, MatchFailure> {
+    if search.is_empty() {
+        return Err(MatchFailure::NotFound);
+    }
+    let mut exact = content.match_indices(search);
+    if let Some((start, _)) = exact.next() {
+        // match_indices skips overlapping occurrences, e.g. "aba" in "ababa".
+        if content.rfind(search) != Some(start) {
+            return Err(MatchFailure::Ambiguous {
+                count: (1 + exact.count()).max(2),
+            });
+        }
+        return Ok(MatchResult {
+            start,
+            len: search.len(),
+            stage: MatchStage::Exact,
+        });
+    }
     type Replacer = fn(&str, &str) -> Vec<String>;
     const CASCADE: &[(MatchStage, Replacer)] = &[
-        (MatchStage::Exact, simple),
         (MatchStage::LineTrimmed, line_trimmed),
         (MatchStage::BlockAnchor, block_anchor),
         (MatchStage::WhitespaceNormalized, whitespace_normalized),
@@ -56,11 +71,8 @@ pub(crate) fn find_unique_span(content: &str, search: &str) -> Result<MatchResul
         (MatchStage::UnicodeNormalized, unicode_normalized),
         (MatchStage::TrimmedBoundary, trimmed_boundary),
         (MatchStage::ContextAware, context_aware),
-        (MatchStage::MultiOccurrence, multi_occurrence),
     ];
 
-    let mut found_any = false;
-    let mut first_ambiguous: Option<usize> = None;
     for (stage, replacer) in CASCADE {
         let candidates = replacer(content, search);
         // A normalizing stage answers "where does the search match under THIS
@@ -75,19 +87,19 @@ pub(crate) fn find_unique_span(content: &str, search: &str) -> Result<MatchResul
         // more than one location is ambiguous — refused exactly as a search that
         // occurs twice verbatim already was.
         let locations = distinct_locations(content, &candidates);
-        for candidate in &candidates {
-            let Some(start) = content.find(candidate.as_str()) else {
-                continue;
-            };
-            found_any = true;
+        if locations > 1 {
+            return Err(MatchFailure::Ambiguous { count: locations });
+        }
+        if let Some((candidate, start)) = candidates
+            .iter()
+            .filter(|s| !s.is_empty())
+            .find_map(|s| content.find(s.as_str()).map(|start| (s, start)))
+        {
+            if content.rfind(candidate.as_str()) != Some(start) {
+                return Err(MatchFailure::Ambiguous { count: 2 });
+            }
             if is_disproportionate(candidate, search) {
                 return Err(MatchFailure::Disproportionate);
-            }
-            if locations != 1 {
-                if first_ambiguous.is_none() {
-                    first_ambiguous = Some(locations);
-                }
-                break;
             }
             return Ok(MatchResult {
                 start,
@@ -96,13 +108,7 @@ pub(crate) fn find_unique_span(content: &str, search: &str) -> Result<MatchResul
             });
         }
     }
-    if !found_any {
-        Err(MatchFailure::NotFound)
-    } else {
-        Err(MatchFailure::Ambiguous {
-            count: first_ambiguous.unwrap_or(2),
-        })
-    }
+    Err(MatchFailure::NotFound)
 }
 
 /// How many distinct places in `content` a stage's candidate set covers.
@@ -143,11 +149,6 @@ fn distinct_locations(content: &str, candidates: &[String]) -> usize {
         end = end.max(next_end);
     }
     locations
-}
-
-/// Stage 1: the search string itself.
-fn simple(_content: &str, search: &str) -> Vec<String> {
-    vec![search.to_string()]
 }
 
 /// Collects lines and their byte offsets in content: `Vec<(start_offset, end_offset, line_str)>`.
@@ -254,36 +255,14 @@ fn block_anchor(content: &str, search: &str) -> Vec<String> {
         }
     }
 
-    if scored_candidates.is_empty() {
-        Vec::new()
-    } else if scored_candidates.len() == 1 {
-        if scored_candidates[0].0 >= SIMILARITY_THRESHOLD {
-            vec![scored_candidates.remove(0).1]
-        } else {
-            Vec::new()
-        }
-    } else {
-        // Multiple candidates: pick the best
-        let mut best: Option<(f64, String)> = None;
-        for (sim, cand) in scored_candidates {
-            if let Some((best_sim, _)) = &best {
-                if sim > *best_sim {
-                    best = Some((sim, cand));
-                }
-            } else {
-                best = Some((sim, cand));
-            }
-        }
-        if let Some((best_sim, best_cand)) = best {
-            if best_sim >= SIMILARITY_THRESHOLD {
-                vec![best_cand]
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        }
-    }
+    let best = scored_candidates
+        .iter()
+        .map(|(score, _)| *score)
+        .fold(SIMILARITY_THRESHOLD, f64::max);
+    scored_candidates
+        .into_iter()
+        .filter_map(|(score, candidate)| (score == best).then_some(candidate))
+        .collect()
 }
 
 /// Classic Levenshtein over chars; either side empty returns the other's
@@ -625,7 +604,7 @@ fn trimmed_boundary(content: &str, search: &str) -> Vec<String> {
 
 /// Stage 8: anchors as stage 3 but the block must have EXACTLY the search's
 /// line count and >= 50% of non-empty trimmed middle pairs must be equal
-/// (zero comparable pairs accepts); first hit only.
+/// (zero comparable pairs accepts); all qualifying blocks go to the uniqueness check.
 fn context_aware(content: &str, search: &str) -> Vec<String> {
     let mut search_lines: Vec<&str> = search.split('\n').collect();
     if search_lines.last() == Some(&"") && search_lines.len() > 1 {
@@ -643,6 +622,7 @@ fn context_aware(content: &str, search: &str) -> Vec<String> {
         return Vec::new();
     }
 
+    let mut candidates = Vec::new();
     for i in 0..=spans.len() - k {
         let j = i + k - 1;
         if spans[i].2.trim() == first_anchor && spans[j].2.trim() == last_anchor {
@@ -661,17 +641,11 @@ fn context_aware(content: &str, search: &str) -> Vec<String> {
             if total_non_empty == 0 || (matching as f64 / total_non_empty as f64) >= 0.5 {
                 let start = spans[i].0;
                 let end = spans[j].1;
-                return vec![content[start..end].to_string()];
+                candidates.push(content[start..end].to_string());
             }
         }
     }
-    Vec::new()
-}
-
-/// Stage 9: one candidate per exact occurrence.
-fn multi_occurrence(content: &str, search: &str) -> Vec<String> {
-    let count = content.matches(search).count();
-    vec![search.to_string(); count]
+    candidates
 }
 
 /// The reference's isDisproportionateMatch, verbatim thresholds:
@@ -703,6 +677,34 @@ mod tests {
         let res = find_unique_span(content, search).expect("match");
         assert_eq!(res.stage, MatchStage::Exact);
         assert_eq!(&content[res.start..res.start + res.len], search);
+    }
+
+    #[test]
+    fn a_looser_stage_cannot_choose_between_identical_exact_matches() {
+        let source = "    run();\nif ready { run(); }\n";
+        assert_eq!(
+            find_unique_span(source, "run();"),
+            Err(MatchFailure::Ambiguous { count: 2 })
+        );
+    }
+
+    #[test]
+    fn overlapping_exact_and_trimmed_matches_are_ambiguous() {
+        for search in ["αβα", "  αβα  "] {
+            assert_eq!(
+                find_unique_span("αβαβα", search),
+                Err(MatchFailure::Ambiguous { count: 2 })
+            );
+        }
+    }
+
+    #[test]
+    fn equally_good_fuzzy_blocks_require_more_context() {
+        let source = "start\nvalue = 11\nend\ngap\nstart\nvalue = 12\nend";
+        assert_eq!(
+            find_unique_span(source, "start\nvalue = 10\nend"),
+            Err(MatchFailure::Ambiguous { count: 2 })
+        );
     }
 
     #[test]

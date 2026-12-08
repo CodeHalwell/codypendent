@@ -62,6 +62,34 @@ pub fn update_model_entries<R>(
     path: &Path,
     edit: impl FnOnce(&mut Vec<ModelConfig>) -> anyhow::Result<R>,
 ) -> anyhow::Result<R> {
+    let lock = hold_models_file(path)?;
+    let mut configs = if path.exists() {
+        load_models(path).with_context(|| format!("reading {}", path.display()))?
+    } else {
+        Vec::new()
+    };
+    let result = edit(&mut configs)?;
+    write_model_entries_locked(path, &configs)?;
+    FileExt::unlock(&lock).with_context(|| format!("unlocking {}", path.display()))?;
+    Ok(result)
+}
+
+/// Edit individual model fields without replacing their surrounding comments.
+/// Uses the same lock and atomic installer as model discovery and list updates.
+pub(crate) fn update_model_document<R>(
+    path: &Path,
+    edit: impl FnOnce(&mut toml_edit::DocumentMut, &[ModelConfig]) -> anyhow::Result<R>,
+) -> anyhow::Result<R> {
+    let lock = hold_models_file(path)?;
+    let configs = load_models(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut document = read_model_document(path)?;
+    let result = edit(&mut document, &configs)?;
+    write_model_document_locked(path, &document)?;
+    FileExt::unlock(&lock).with_context(|| format!("unlocking {}", path.display()))?;
+    Ok(result)
+}
+
+fn hold_models_file(path: &Path) -> anyhow::Result<File> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("{}: has no parent directory", path.display()))?;
@@ -83,15 +111,7 @@ pub fn update_model_entries<R>(
     lock.lock_exclusive()
         .with_context(|| format!("locking {}", lock_path.display()))?;
 
-    let mut configs = if path.exists() {
-        load_models(path).with_context(|| format!("reading {}", path.display()))?
-    } else {
-        Vec::new()
-    };
-    let result = edit(&mut configs)?;
-    write_model_entries_locked(path, &configs)?;
-    FileExt::unlock(&lock).with_context(|| format!("unlocking {}", lock_path.display()))?;
-    Ok(result)
+    Ok(lock)
 }
 
 /// The `[[model]]` array alone, rendered so it can be lifted into an existing
@@ -139,14 +159,7 @@ fn write_model_entries_locked(path: &Path, configs: &[ModelConfig]) -> anyhow::R
     // tables, top-level comments, blank lines, key order — survives byte for
     // byte. The `[[model]]` array itself is replaced, because replacing it is the
     // operation.
-    let mut document = if path.exists() {
-        let raw =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        raw.parse::<toml_edit::DocumentMut>()
-            .with_context(|| format!("parsing {}", path.display()))?
-    } else {
-        toml_edit::DocumentMut::new()
-    };
+    let mut document = read_model_document(path)?;
     // A file whose root is not a table is a user's file this code does not
     // understand; `DocumentMut` always parses to a table root, so the check that
     // used to live here is now structural.
@@ -178,6 +191,23 @@ fn write_model_entries_locked(path: &Path, configs: &[ModelConfig]) -> anyhow::R
             document.remove("model");
         }
     }
+    write_model_document_locked(path, &document)
+}
+
+fn read_model_document(path: &Path) -> anyhow::Result<toml_edit::DocumentMut> {
+    if !path.exists() {
+        return Ok(toml_edit::DocumentMut::new());
+    }
+    let raw =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    raw.parse::<toml_edit::DocumentMut>()
+        .with_context(|| format!("parsing {}", path.display()))
+}
+
+fn write_model_document_locked(
+    path: &Path,
+    document: &toml_edit::DocumentMut,
+) -> anyhow::Result<()> {
     let rendered = document.to_string();
 
     let parent = path
@@ -192,7 +222,18 @@ fn write_model_entries_locked(path: &Path, configs: &[ModelConfig]) -> anyhow::R
     //
     static WRITE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ticket = WRITE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp = parent.join(format!(".models-{}-{ticket}.tmp", std::process::id()));
+    // Nanoseconds make the name survive pid reuse: a writer that crashed
+    // between create_new and rename leaves `.models-<pid>-<n>.tmp` behind, and
+    // a later process reusing that pid would otherwise fail its FIRST write
+    // with AlreadyExists and look like corruption.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp = parent.join(format!(
+        ".models-{}-{ticket}-{nanos}.tmp",
+        std::process::id()
+    ));
     let mut temp_file = OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -320,7 +361,15 @@ pub fn remove_model(data_dir: &Path, model_id: &str) -> anyhow::Result<()> {
     // exactly the hazard `models_file::update_model_entries` documents.
     static REMOVE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ticket = REMOVE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".models-{}-{ticket}.toml.tmp", std::process::id()));
+    // Nanoseconds again: the same pid-reuse hazard as the write path.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".models-{}-{ticket}-{nanos}.toml.tmp",
+        std::process::id()
+    ));
     let write_tmp = || -> std::io::Result<()> {
         #[cfg(unix)]
         {
