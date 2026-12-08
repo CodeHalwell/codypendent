@@ -3,7 +3,7 @@ import type { EventBody } from "@codypendent/protocol";
 import type { ModelDiscovery, ModelsView } from "./components/localConfig.js";
 import { subscribeToFrames } from "./frameBus.js";
 import type { DaemonFrame } from "./transport.js";
-import { modelLabel } from "./modelPresentation.js";
+import { isHostedRunMode, modelLabel } from "./modelPresentation.js";
 
 export type RecoverySnapshot = {
   connected: boolean; epoch: number; sessionId: string | null; attached: boolean;
@@ -58,6 +58,7 @@ export class ModelRecovery {
   async submit(objective: string): Promise<boolean> {
     this.stop();
     const scope = { ...this.options.snapshot() };
+    if (isHostedRunMode(scope.model)) return this.options.submit(objective);
     const chain: Chain = { objective, scope, session: scope.sessionId, run: null, accepted: null, failure: null,
       effects: false, recovering: false, attempts: 0, tried: new Set(scope.model ? [scope.model] : []), seen: new Set(), retriedRuns: new Set() };
     if (scope.connected && !scope.attaching && scope.view === "sessions") this.chain = chain;
@@ -146,6 +147,7 @@ export class ModelRecovery {
     this.options.status("Trying another available model…");
     try {
       const before = await this.options.models();
+      if (isHostedRunMode(before.pinned)) return;
       if (before.pinned) chain.tried.add(before.pinned);
       if (!this.valid(chain)) return;
       const discovered = await this.options.discover();

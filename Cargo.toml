@@ -32,7 +32,7 @@ members = [
 # the product's dependency graph. Excluded here so a root `cargo` command never
 # tries to fold it into this workspace.
 # The SSTable backport is a third-party dependency, not a workspace member.
-exclude = ["benches/crdt-bench", "third_party/tantivy-sstable"]
+exclude = ["benches/crdt-bench", "third_party/tantivy-sstable", "third_party/sqlx-sqlite"]
 
 [workspace.package]
 version = "0.14.0"
@@ -97,8 +97,8 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # field but the signature), so a signature can't be replayed against any altered
 # field (capabilities, runtime command, resource caps, scopes, …); `base64`
 # decodes the signature and publisher key carried as text in `plugin.toml`'s
-# `[security]`. Pinned to a version that builds on the workspace's rust-version (1.82).
-ed25519-dalek = "=2.2.0"
+# `[security]`. This release accepts the patched curve25519-dalek 5.1 line.
+ed25519-dalek = "=3.0.0"
 base64 = "0.22"
 
 # GitHub & IDE integrations (Phase 3). `reqwest` is the typed GitHub client's
@@ -125,7 +125,7 @@ serde_yaml = "0.9"
 # Async runtime and serialization
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "signal", "time", "process", "fs", "sync", "test-util"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 # Stream combinators. `StreamExt::next` drives the framework `ChatStream`
 # (`ChatClient::get_streaming_response`) in the runtime's live model driver;
 # pulled in only with the runtime's `provider-openai` feature.
@@ -136,7 +136,7 @@ uuid = { version = "1", features = ["v7", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 croner = "2.1"
 chrono-tz = "0.10"
-url = "2"
+url = "2.5.9"
 
 # Errors and logging
 thiserror = "2"
@@ -171,7 +171,7 @@ loro = "1.13"
 # Rich TUI output formatting (client-only, Phase 6). pulldown-cmark: the
 # CommonMark + GFM-tables parser behind rustdoc/mdBook (MIT). default-features
 # off drops its getopts CLI path; the pull-parser (Parser/Event/Tag) is core.
-pulldown-cmark = { version = "0.13.5", default-features = false }
+pulldown-cmark = { version = "0.13.6", default-features = false }
 
 # synoptic: pure-Rust, asset-free, per-language syntax highlighter (MIT). Its
 # heavy deps (regex 1.x, unicode-width) are already in the tree; it emits token
@@ -188,7 +188,7 @@ tempfile = "3"
 # `process` is what makes a real `killpg(2)` reachable without `unsafe`
 # (workspace lints deny it) and without shelling out to a `/bin/kill` that
 # minimal images do not ship — see `codypendent_sandbox::executor`.
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 # Unified exec PTY (adoption 09)
 portable-pty = "0.9.0"
@@ -308,3 +308,4 @@ debug = 0
 # Preserve the existing Tantivy index format while patching its compression backend.
 [patch.crates-io]
 tantivy-sstable = { path = "third_party/tantivy-sstable" }
+sqlx-sqlite = { path = "third_party/sqlx-sqlite" }

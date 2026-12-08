@@ -10,7 +10,7 @@ it("discovers every real page and distinguishes tool recipes from user controls"
   expect(catalog.pages.every((page) => page.description && page.userControls)).toBe(true);
   expect(catalog.pages.find(({ view }) => view === "keys")?.tools).toEqual([]);
   expect(catalog.pages.find(({ view }) => view === "backtrack")?.tools).toEqual([]);
-  expect(catalog.pages.find(({ view }) => view === "edges")?.tools).toContain("graph.callers_of");
+  expect(catalog.pages.find(({ view }) => view === "edges")?.tools).toEqual(expect.arrayContaining(["graph.project", "graph.callers_of"]));
   expect(catalog.availability).toContain("not a permission grant");
   expect(catalog.generatedTools.recipe).toContain("Monty");
 });

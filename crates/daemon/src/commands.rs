@@ -3023,6 +3023,7 @@ impl CommandProcessor {
         };
 
         // Step 6: publish only after the commit (persist before publish).
+        self.approvals.wake_resolutions(&persisted).await;
         for event in persisted {
             self.subscriptions.publish(event_session, event);
         }
@@ -3217,6 +3218,12 @@ impl CommandProcessor {
                         None => run_not_found(run_id),
                     };
                     return Err(RunTransitionRejected(rejection).into());
+                }
+                if projections::is_terminal(state) {
+                    persisted.extend(
+                        crate::approvals::expire_run_in_tx(&mut tx, event_session, run_id, now)
+                            .await?,
+                    );
                 }
                 changed_run = Some(run_id);
             }
@@ -4167,6 +4174,9 @@ fn map_approval_error(err: ApprovalError) -> CodypendentError {
         }
         ApprovalError::UnsupportedDecision | ApprovalError::UnsupportedScope => {
             CodypendentError::new("protocol.unsupported-payload", err.to_string(), false)
+        }
+        ApprovalError::RunTerminated { .. } => {
+            CodypendentError::new("approval.run-terminated", err.to_string(), false)
         }
         ApprovalError::PatternUnavailable => {
             CodypendentError::new("approval.pattern-unavailable", err.to_string(), false)

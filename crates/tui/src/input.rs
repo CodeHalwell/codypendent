@@ -595,6 +595,7 @@ fn map_palette_key(key: &KeyEvent) -> Action {
         KeyCode::Char('t') if ctrl(key) => Action::VerifyApiKey,
         KeyCode::Char('r') if ctrl(key) => Action::RefreshProviderModels,
         KeyCode::Char('d') if ctrl(key) => Action::RemoveSelected,
+        KeyCode::Char('e') if ctrl(key) => Action::EditModelContext,
         // The same kill keys the composer and prompts honour: clearing a
         // mistyped filter word-by-word (or wholesale) beats holding Backspace.
         KeyCode::Char('w') if ctrl(key) => Action::DeleteWordBack,

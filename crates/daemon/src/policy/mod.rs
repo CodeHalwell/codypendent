@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use arity::{command_pattern, command_prefix, pattern_matches, UNLEARNABLE_PROGRAMS};
-pub use config::{ApprovalAction, MergedPolicy, PolicyLoadError};
+pub use config::{ApprovalAction, ApprovalMode, ApprovalSettings, MergedPolicy, PolicyLoadError};
 pub(crate) use scope::canonicalize_lenient;
 pub use scope::{Capability, CommandScope, NetworkDefault, NetworkScope, PathScope, ScopeVerdict};
 
@@ -217,6 +217,9 @@ pub struct PolicyEngine {
 }
 
 impl PolicyEngine {
+    pub fn approval_settings(&self) -> ApprovalSettings {
+        self.merged.approvals.clone()
+    }
     /// An engine over the built-in defaults (no policy files).
     pub fn with_defaults() -> Self {
         Self::from_merged(MergedPolicy::builtin_defaults())

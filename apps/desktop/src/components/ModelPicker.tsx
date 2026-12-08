@@ -30,7 +30,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useLoadOnMount } from "../useLoadOnMount.js";
 import { useFocusTrap } from "../useFocusTrap.js";
 import { ModelDiscoveryPanel } from "./ModelDiscoveryPanel.js";
-import { modelLabel, modelProviderLabel, modelVersionLabel, providerLabel } from "../modelPresentation.js";
+import { ModelContextDialog } from "./ModelContextDialog.js";
+import { HOSTED_AUTO_DESCRIPTION, HOSTED_AUTO_MODEL_ID, HOSTED_CRITIQUE_DESCRIPTION, HOSTED_CRITIQUE_MODEL_ID, modelLabel, modelProviderLabel, modelVersionLabel, providerLabel } from "../modelPresentation.js";
 import "./ModelPicker.css";
 
 import {
@@ -52,6 +53,7 @@ import {
 
 export interface ModelPickerProps {
   client?: LocalConfigClient;
+  catalogRevision?: number;
   /** Told the pinned model after the shell accepted it, for a status line. */
   onModelPinned?: (modelId: string | null) => void;
   /**
@@ -107,15 +109,24 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
   onModelPinned,
   initialProvider,
   onInitialProviderUsed,
+  catalogRevision = 0,
 }) => {
   const api = client ?? localConfigClient;
   const [view, setView] = useState<ModelsView | null>(null);
+  const readGeneration = useRef(0);
+  const lastCatalogRevision = useRef(catalogRevision);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; readGeneration.current++; };
+  }, [api]);
   const [unavailable, setUnavailable] = useState<string | null>(
     shellAvailable() || client ? null : NO_SHELL,
   );
   const [query, setQuery] = useState("");
   const [notice, setNotice] = useState<Notice | null>(null);
   const [removing, setRemoving] = useState<ModelRow | null>(null);
+  const [contextModel, setContextModel] = useState<ModelRow | null>(null);
   const [adding, setAdding] = useState(Boolean(initialProvider));
   // The removal confirmation takes focus (on Cancel, never on Remove) and
   // owns Escape: after clicking Remove, focus used to stay on that button so
@@ -201,24 +212,32 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
   };
 
   const load = useCallback(async () => {
+    const generation = ++readGeneration.current;
     if (!shellAvailable() && !client) {
       setUnavailable(NO_SHELL);
       return;
     }
     try {
-      setView(await api.listModels());
+      const models = await api.listModels();
+      if (!mounted.current || generation !== readGeneration.current) return;
+      setView(models);
       setUnavailable(null);
       // Badges fill in after the list draws; a slow local endpoint must not
       // hold the whole page.
       void loadReadiness();
     } catch (error) {
+      if (!mounted.current || generation !== readGeneration.current) return;
       // Not an empty list: `models.toml` could not be read.
-      setView(null);
       setUnavailable(describeError(error));
     }
   }, [api, client, loadReadiness]);
 
   useLoadOnMount(load);
+  useEffect(() => {
+    if (lastCatalogRevision.current === catalogRevision) return;
+    lastCatalogRevision.current = catalogRevision;
+    void load();
+  }, [catalogRevision, load]);
 
   const matches = useMemo(() => {
     const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -274,7 +293,10 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
 
       {(shellAvailable() || client) && <ModelDiscoveryPanel client={api} onDiscovered={() => { void load(); }} />}
 
-      {unavailable ? (
+      {unavailable && view !== null && <p role="alert" style={{ padding: "4px 24px", color: "var(--cody-warning)" }}>
+        Could not refresh models: {unavailable}. Showing the last loaded models.
+      </p>}
+      {unavailable && view === null ? (
         <div
           role="status"
           data-testid="model-picker-unavailable"
@@ -307,6 +329,16 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
             <button type="button" style={BUTTON} onClick={() => setAdding(true)}>
               Add model
             </button>
+            <button type="button" style={BUTTON} title={HOSTED_AUTO_DESCRIPTION}
+              aria-pressed={view.pinned === HOSTED_AUTO_MODEL_ID} onClick={() => void pin(HOSTED_AUTO_MODEL_ID)}>
+              Hosted Auto
+            </button>
+            {view.hosted_critique && <button type="button" style={BUTTON}
+              disabled={view.hosted_critique.state !== "ready" && view.hosted_critique.state !== "unverified"}
+              title={view.hosted_critique.state === "unavailable" ? view.hosted_critique.detail : HOSTED_CRITIQUE_DESCRIPTION}
+              aria-pressed={view.pinned === HOSTED_CRITIQUE_MODEL_ID} onClick={() => void pin(HOSTED_CRITIQUE_MODEL_ID)}>
+              Hosted Critique
+            </button>}
             {view.pinned && (
               <button type="button" style={BUTTON} onClick={() => void pin(null)}>
                 Use automatic selection
@@ -394,6 +426,10 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
                           </dl>
                         </details>
                       </div>
+                      {row.context_editable && api.setModelContext && (
+                        <button type="button" style={BUTTON} aria-label={`Context length for ${modelLabel(row.id)}`}
+                          onClick={() => { setRemoving(null); setContextModel(row); }}>Context length</button>
+                      )}
                       {api.modelReadiness && (
                         <button
                           type="button"
@@ -424,6 +460,8 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
         </>
       )}
 
+      {contextModel && <ModelContextDialog key={contextModel.id} model={contextModel} client={api}
+        onSaved={load} onClose={() => setContextModel(null)} />}
       {removing && (
         <div
           ref={removeDialogRef}

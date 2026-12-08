@@ -58,40 +58,74 @@ macro_rules! string_newtype {
     };
 }
 
-string_newtype!(/// Stable identifier of a remote UI document.
-    UiDocumentId);
-string_newtype!(/// Stable identifier of a node within one document revision stream.
-    UiNodeId);
-string_newtype!(/// Stable identifier of an action declared by a component.
-    UiActionId);
-string_newtype!(/// Idempotency identifier of a UI event or action invocation.
-    UiEventId);
-string_newtype!(/// Open-ended semantic node category (`text`, `element`, or a future kind).
-    UiNodeKind);
-string_newtype!(/// Open-ended primitive or namespaced custom component name.
-    UiPrimitive);
-string_newtype!(/// Open-ended remote UI capability name.
-    UiCapability);
-string_newtype!(/// Rendering client kind (`terminal`, `web`, `vscode`, desktop, test, ...).
-    UiClientKind);
-string_newtype!(/// Media presentation capability (`image`, `audio`, `video`, ...).
-    UiMediaCapability);
-string_newtype!(/// Color model (`monochrome`, `ansi16`, `ansi256`, `trueColor`, ...).
-    UiColorDepth);
-string_newtype!(/// Open-ended patch operation name.
-    UiPatchOperation);
-string_newtype!(/// Open-ended semantic event name.
-    UiEventType);
-string_newtype!(/// Open-ended semantic role name.
-    UiSemanticRole);
-string_newtype!(/// Open-ended contribution point name.
-    UiContributionPoint);
-string_newtype!(/// Named, host-owned contribution slot.
-    UiSlotId);
-string_newtype!(/// Stable identifier of a contributed surface.
-    UiContributionId);
-string_newtype!(/// Package or built-in producer identifier.
-    UiExtensionId);
+string_newtype!(
+    /// Stable identifier of a remote UI document.
+    UiDocumentId
+);
+string_newtype!(
+    /// Stable identifier of a node within one document revision stream.
+    UiNodeId
+);
+string_newtype!(
+    /// Stable identifier of an action declared by a component.
+    UiActionId
+);
+string_newtype!(
+    /// Idempotency identifier of a UI event or action invocation.
+    UiEventId
+);
+string_newtype!(
+    /// Open-ended semantic node category (`text`, `element`, or a future kind).
+    UiNodeKind
+);
+string_newtype!(
+    /// Open-ended primitive or namespaced custom component name.
+    UiPrimitive
+);
+string_newtype!(
+    /// Open-ended remote UI capability name.
+    UiCapability
+);
+string_newtype!(
+    /// Rendering client kind (`terminal`, `web`, `vscode`, desktop, test, ...).
+    UiClientKind
+);
+string_newtype!(
+    /// Media presentation capability (`image`, `audio`, `video`, ...).
+    UiMediaCapability
+);
+string_newtype!(
+    /// Color model (`monochrome`, `ansi16`, `ansi256`, `trueColor`, ...).
+    UiColorDepth
+);
+string_newtype!(
+    /// Open-ended patch operation name.
+    UiPatchOperation
+);
+string_newtype!(
+    /// Open-ended semantic event name.
+    UiEventType
+);
+string_newtype!(
+    /// Open-ended semantic role name.
+    UiSemanticRole
+);
+string_newtype!(
+    /// Open-ended contribution point name.
+    UiContributionPoint
+);
+string_newtype!(
+    /// Named, host-owned contribution slot.
+    UiSlotId
+);
+string_newtype!(
+    /// Stable identifier of a contributed surface.
+    UiContributionId
+);
+string_newtype!(
+    /// Package or built-in producer identifier.
+    UiExtensionId
+);
 
 /// Version of the remote UI contract, negotiated independently of the daemon
 /// envelope protocol so renderers can evolve at their own pace.

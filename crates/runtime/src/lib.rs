@@ -8,6 +8,8 @@
 pub mod agent;
 pub mod agent_guidance;
 pub mod auth;
+pub mod auto_review;
+mod background_skills;
 pub mod bench;
 pub mod blackboard;
 // The real embedding model behind `codypendent_knowledge`'s `SemanticEmbedder`
@@ -24,10 +26,21 @@ pub mod embedding;
 pub mod acp_setup;
 #[cfg(feature = "provider-openai")]
 pub mod extractor;
+pub mod harness_profile;
+pub mod hosted_critique;
+#[cfg(feature = "provider-openai")]
+pub mod hosted_patch_critic;
+mod hosted_test_preservation;
+mod hosted_verification;
 pub mod instructions;
+pub mod model_context;
+pub mod model_feedback;
 pub mod models;
 pub mod models_file;
+#[cfg(feature = "provider-openai")]
+mod ollama;
 pub mod prompt_templates;
+mod tool_inspection;
 mod tool_names;
 pub mod tool_retrieval;
 pub mod tools;

@@ -13,6 +13,8 @@
 //!   that is not a repository (or is `$HOME`) can never reach the indexer.
 
 #[cfg(feature = "app")]
+mod approval_settings;
+#[cfg(feature = "app")]
 mod artifacts;
 #[cfg(feature = "app")]
 pub mod bridge;
@@ -22,6 +24,8 @@ pub mod daemon;
 pub mod desktop_tools;
 #[cfg(feature = "app")]
 pub mod environment;
+#[cfg(feature = "app")]
+mod model_context;
 #[cfg(feature = "app")]
 mod native_menu;
 #[cfg(feature = "app")]
