@@ -28,20 +28,28 @@
 
 pub mod accessible;
 pub mod action;
+mod approval;
+#[cfg(test)]
+mod approval_mode_tests;
 pub mod dag;
+mod failure;
 pub mod input;
 pub mod markdown;
+mod model_context;
 pub mod palette;
 pub mod reduce;
 pub mod remote_ui;
 pub mod remote_ui_host;
 pub mod render;
+mod splash;
 pub mod state;
 pub mod streaming;
 pub mod table_detect;
 pub mod terminal;
 pub mod theme;
 pub mod theme_pack;
+mod tool_output;
+pub mod usage;
 #[cfg(feature = "vt100-tests")]
 pub mod vt100_backend;
 
@@ -63,11 +71,11 @@ pub use remote_ui_host::{
 };
 pub use render::{render, render_splash};
 pub use state::{
-    AddModelRow, AppState, BlackboardItemCard, CouncilBuilderState, CouncilBuilderStep,
-    CouncilCard, CouncilMemberDraft, CouncilMemberSummary, CouncilProgressPhase,
-    CouncilRoundSummary, CouncilRunSummary, DocBlockView, DocCard, DocEdit, DocFocus,
-    DocLeaseState, DocPublishTargetKind, DocSuggestionView, GraphEdgeCard, InputMode, KanbanCard,
-    KeyStatus, LayoutMode, LearningCard, MemoryCard, ModelCard, ModelListOrigin,
+    AddModelRow, AppState, ApprovalMode, BlackboardItemCard, CouncilBuilderState,
+    CouncilBuilderStep, CouncilCard, CouncilMemberDraft, CouncilMemberSummary,
+    CouncilProgressPhase, CouncilRoundSummary, CouncilRunSummary, DocBlockView, DocCard, DocEdit,
+    DocFocus, DocLeaseState, DocPublishTargetKind, DocSuggestionView, GraphEdgeCard, InputMode,
+    KanbanCard, KeyStatus, LayoutMode, LearningCard, MemoryCard, ModelCard, ModelListOrigin,
     ModelLocationLabel, ModelReadiness, Overlay, Pane, PatchSummary, PendingApproval, ProviderCard,
     RunView, SkillCard, StatusProjection, ThemeChoice, ToolCard, ToolStatus, TranscriptEntry,
     UnslothQuantCard, UnslothRepoCard, VoiceKeyRow, WorkflowNodeCard, DOC_PUBLISH_TARGETS,

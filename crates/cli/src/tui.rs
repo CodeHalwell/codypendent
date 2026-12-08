@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context};
+use anyhow::{anyhow, bail, ensure, Context};
 use base64::Engine as _;
 use codypendent_integrations::unsloth::HfCatalogApi;
 use codypendent_knowledge::client_views::{block_view, evidence_source, suggestion_view};
@@ -46,7 +46,7 @@ use codypendent_protocol::{
     read_envelope, write_envelope, BlackboardItemDraft, BlackboardScope, Catchup, ClientId,
     ClientRole, Command, CommandBody, CommandId, DocumentEditLease, DocumentId, DocumentSync,
     Envelope, LearningId, ModelId, Payload, RepositoryId, SessionEvent, SessionId, Subscription,
-    UserId, WorkspaceId,
+    UserId, WorkspaceId, HOSTED_CRITIQUE_MODEL_ID,
 };
 use codypendent_runtime::models::{
     load_audio_models, provider_auth_id, MAX_PLAUSIBLE_CONTEXT_TOKENS,
@@ -67,6 +67,11 @@ use sqlx::Row;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, watch};
 use tokio::{io::AsyncBufReadExt, task::JoinHandle};
+
+mod approval_mode;
+mod model_context;
+mod provider_catalog;
+mod tool_output;
 
 use crate::commands;
 use crate::connection::Connection;
@@ -703,7 +708,7 @@ impl Presentation for InteractivePresentation<'_> {
         } else {
             "codypendent".to_string()
         };
-        let _ = codypendent_tui::terminal::set_terminal_title(&title);
+        let _ = self.guard.set_title(&title);
 
         self.guard
             .terminal_mut()
@@ -1190,11 +1195,10 @@ async fn boot_phase(
     state.blackboard = projections.blackboard;
     // MP1: seed the model-picker projection (models.toml + any measured
     // profile from `model_profiles`), exactly like the projections above.
-    state.models = load_model_cards(paths, &mut loader_warnings).await;
-    refresh_runnable_models(state, None);
-    // Task 8: seed the provider-catalog picker projection (the built-in
-    // catalog + any user `providers.toml`), exactly like `load_model_cards`.
-    state.providers = load_provider_cards(paths, &mut loader_warnings).await;
+    (state.models, state.hosted_critique) = load_model_cards(paths, &mut loader_warnings).await;
+    refresh_runnable_models(state, paths, None);
+    // Installed-agent version checks run after the composer opens.
+    reduce(state, Action::ProviderCatalogLoading);
     // P12: which local model servers are answering right now, so first-run
     // setup can say "Ollama is answering on localhost:11434" instead of
     // listing three servers as if any might be running. Loopback, a TCP
@@ -1592,6 +1596,17 @@ async fn event_loop<P: Presentation>(
     // that is still attached.
     let mut history_generation = 0_u64;
     let mut session_transitions = SessionTransitionCoordinator::default();
+    // A missing/stale ACP cache must never hold the welcome screen behind a
+    // network timeout. The cached and locally installed rows are already live;
+    // refresh independently, surviving session switches and aborting on detach.
+    let mut catalog_refresh = tokio::task::JoinSet::new();
+    spawn_agent_catalog_refresh(&mut catalog_refresh, paths, false);
+    let mut catalog_refresh_requested = false;
+    let mut provider_catalog = provider_catalog::ProviderCatalogLoader::default();
+    provider_catalog.request(state, paths);
+    let mut approval_mode = approval_mode::ApprovalModeLoader::default();
+    approval_mode.request(state, paths, session_id, None);
+    let mut context_writer = model_context::ContextWriter::default();
 
     loop {
         // A CRDT sync needs an async merge (+ a suggestion re-read) that cannot run
@@ -1750,9 +1765,19 @@ async fn event_loop<P: Presentation>(
                     quant,
                     result,
                 },
-                Some(ReaderSignal::ModelKeyVerified { model_id, result }) => match result {
-                    Ok(()) => Action::ModelKeyVerified { model_id, ok: true, reason: String::new() },
-                    Err(reason) => Action::ModelKeyVerified { model_id, ok: false, reason },
+                Some(ReaderSignal::ModelKeyVerified { model_id, result }) => {
+                    let (ok, reason) = match result {
+                        Ok(verdict) => {
+                            let ok = match verdict {
+                                codypendent_protocol::ModelReadiness::Ready { .. } => Some(true),
+                                codypendent_protocol::ModelReadiness::Unavailable { .. } => Some(false),
+                                _ => None,
+                            };
+                            (ok, verdict.detail().to_owned())
+                        }
+                        Err(reason) => (None, reason),
+                    };
+                    Action::ModelKeyVerified { model_id, ok, reason }
                 },
                 Some(ReaderSignal::AcpConnected { display_id, provider_id, request_id, result }) => {
                     if provider_requests.is_current(&provider_id, request_id) {
@@ -1953,6 +1978,23 @@ async fn event_loop<P: Presentation>(
                         }
                     }
                     None => Action::NoOp,
+                },
+                Some(ReaderSignal::ToolOutputPreview { session, run_id, artifact, request_id, result }) => {
+                    if session == session_id {
+                        Action::ToolOutputPreviewReceived { run_id, artifact, request_id, result }
+                    } else {
+                        Action::NoOp
+                    }
+                },
+                Some(ReaderSignal::EditorOpened { session: opened_session, result }) => {
+                    if opened_session == session_id {
+                        match result {
+                            Ok(message) => Action::Notice(message),
+                            Err(message) => Action::Issue(format!("Could not open reviewed source: {message}")),
+                        }
+                    } else {
+                        Action::NoOp
+                    }
                 },
                 Some(ReaderSignal::FileSearchResults {
                     query,
@@ -2204,6 +2246,43 @@ async fn event_loop<P: Presentation>(
                 }
                 None => return Ok(()), // input bridge ended
             },
+            result = context_writer.next(), if context_writer.is_pending() => {
+                PendingActions::One(result)
+            },
+            result = approval_mode.next(), if approval_mode.is_pending() => {
+                PendingActions::One(result)
+            },
+            projection = provider_catalog.next(), if provider_catalog.is_pending() => {
+                if let Some(result) = projection {
+                    provider_catalog::apply(state, result);
+                }
+                PendingActions::One(Action::NoOp)
+            },
+            refreshed = catalog_refresh.join_next(), if !catalog_refresh.is_empty() => {
+                PendingActions::One(match refreshed {
+                    // A manual request must bypass the cache even if it
+                    // arrived during the passive startup refresh. In that
+                    // case run a forced refresh next: passive success may
+                    // only mean that an offline stale cache was usable.
+                    Some(Ok((false, _))) if catalog_refresh_requested => {
+                        spawn_agent_catalog_refresh(&mut catalog_refresh, paths, true);
+                        Action::NoOp
+                    }
+                    Some(Ok((_, Ok(())))) => {
+                        provider_catalog.request(state, paths);
+                        if std::mem::take(&mut catalog_refresh_requested) {
+                            reduce(state, Action::Notice("agent catalogue updated".to_owned()));
+                        }
+                        Action::NoOp
+                    }
+                    Some(Ok((_, Err(error)))) => {
+                        catalog_refresh_requested = false;
+                        Action::Issue(format!("agent catalogue refresh failed: {error}; /refresh-agents to retry"))
+                    }
+                    Some(Err(error)) => Action::Issue(format!("agent catalogue refresh failed: {error}")),
+                    None => Action::NoOp,
+                })
+            },
             _ = ticker.tick() => PendingActions::One({
                 // FP-2b: a repair whose catch-up reply never arrived (the
                 // daemon's fan-out drops spans under lag) must not wedge the
@@ -2389,6 +2468,8 @@ async fn event_loop<P: Presentation>(
                         let old_live = std::mem::replace(live, next_live);
                         old_live.shutdown();
                         session_id = next_session_id;
+                        approval_mode.request(state, paths, session_id, None);
+                        reduce(state, Action::ResetToolOutputPreviews);
                         subscriptions = next_subscriptions;
                         tracker = GapTracker::new(watermark);
                         replicas.clear();
@@ -2556,9 +2637,10 @@ async fn event_loop<P: Presentation>(
                     {
                         Ok(()) => {
                             let mut warnings = Vec::new();
-                            state.models = load_model_cards(paths, &mut warnings).await;
-                            refresh_runnable_models(state, Some(model_id));
-                            state.providers = load_provider_cards(paths, &mut warnings).await;
+                            (state.models, state.hosted_critique) =
+                                load_model_cards(paths, &mut warnings).await;
+                            refresh_runnable_models(state, paths, Some(model_id));
+                            provider_catalog.request(state, paths);
                             state.local_endpoints =
                                 crate::local_endpoints::probe_catalog_defaults(paths).await;
                             for warning in warnings {
@@ -2625,7 +2707,7 @@ async fn event_loop<P: Presentation>(
         // keep-alive for notice expiry and the periodic projection refresh.
         let redraw = !tick_action
             || state.notice != notice_before
-            || state.is_animating()
+            || (state.terminal_focused && state.is_animating())
             || state.tick.is_multiple_of(25)
             || presentation.wants_periodic_draw();
 
@@ -2707,6 +2789,70 @@ async fn event_loop<P: Presentation>(
                         ),
                     );
                 }
+                continue;
+            }
+            if matches!(intent, Intent::RefreshAgentCatalog) {
+                if catalog_refresh.is_empty() {
+                    spawn_agent_catalog_refresh(&mut catalog_refresh, paths, true);
+                }
+                catalog_refresh_requested = true;
+                reduce(
+                    state,
+                    Action::Notice("refreshing agent catalogue…".to_owned()),
+                );
+                continue;
+            }
+            if let Intent::LoadToolOutputPreview {
+                run_id,
+                artifact,
+                request_id,
+            } = &intent
+            {
+                if !codypendent_tui::state::pending_tool_output_preview(
+                    state,
+                    *run_id,
+                    artifact,
+                    *request_id,
+                ) {
+                    continue;
+                }
+                tool_output::spawn(
+                    paths.clone(),
+                    session_id,
+                    *run_id,
+                    artifact.clone(),
+                    *request_id,
+                    live.query_tx.clone(),
+                );
+                continue;
+            }
+            if let Intent::OpenReviewedSource { run_id, file, line } = &intent {
+                let (run_id, file, line) = (*run_id, file.clone(), *line);
+                let paths = paths.clone();
+                let repository = PathBuf::from(repository);
+                let tx = live.query_tx.clone();
+                tokio::spawn(async move {
+                    let result = crate::editor_handoff::open_reviewed_source(
+                        &paths,
+                        session_id,
+                        run_id,
+                        &repository,
+                        &file,
+                        line,
+                    )
+                    .await
+                    .map_err(|error| format!("{error:#}"));
+                    let _ = tx
+                        .send(ReaderSignal::EditorOpened {
+                            session: session_id,
+                            result,
+                        })
+                        .await;
+                });
+                reduce(
+                    state,
+                    Action::Notice("Opening reviewed source in the IDE…".to_owned()),
+                );
                 continue;
             }
             if let Intent::LoadCouncilResults { selector } = &intent {
@@ -2797,6 +2943,10 @@ async fn event_loop<P: Presentation>(
             // reloaded immediately after the atomic models.toml edit.
             if let Intent::RemoveModel { model_id } = &intent {
                 apply_remove_model(state, paths, model_id).await;
+                continue;
+            }
+            if let Intent::SetModelContext { model_id, tokens } = &intent {
+                context_writer.request(paths, model_id.clone(), *tokens);
                 continue;
             }
             // `QueryProviderModels` is the other client-only intent (model
@@ -3108,17 +3258,13 @@ async fn event_loop<P: Presentation>(
                 });
                 continue;
             }
-            // `VerifyApiKey` (`/keys`, `Ctrl-T`) is client-only for the same
-            // reason `SetApiKey` is: the key stays on this machine. One
-            // `/models` call through the real registry — the same credential
-            // precedence and headers a run would use — answered back as
-            // `Action::ModelKeyVerified`.
+            // Verification is an explicit daemon probe; no credential leaves its owner.
             if let Intent::VerifyApiKey { model_id } = &intent {
                 let model_id = model_id.clone();
-                let data_dir = paths.data_dir.clone();
+                let paths = paths.clone();
                 let tx = live.query_tx.clone();
                 tokio::spawn(async move {
-                    let result = verify_model_key(&data_dir, &model_id).await;
+                    let result = verify_model_key(&paths, &model_id).await;
                     let _ = tx
                         .send(ReaderSignal::ModelKeyVerified { model_id, result })
                         .await;
@@ -3142,6 +3288,10 @@ async fn event_loop<P: Presentation>(
             // switch already happened (the renderer draws in the picked theme),
             // so all that remains is to remember it for the next launch.
             // `theme_select` reads it back below `--theme`/`CODYPENDENT_THEME`.
+            if let Intent::SetApprovalMode { mode } = &intent {
+                approval_mode.request(state, paths, session_id, Some(*mode));
+                continue;
+            }
             if let Intent::SetTheme { id } = &intent {
                 store.theme = Some(id.clone());
                 store.save(paths);
@@ -3473,6 +3623,38 @@ async fn event_loop<P: Presentation>(
                 });
                 continue;
             }
+            let knowledge_section = match &intent {
+                Intent::MutateLearning { .. } => {
+                    Some(codypendent_protocol::knowledge::KnowledgeSection::Learnings)
+                }
+                Intent::CreateDocument { .. } => {
+                    Some(codypendent_protocol::knowledge::KnowledgeSection::Documents)
+                }
+                _ => doc_intent_target(&intent)
+                    .map(|_| codypendent_protocol::knowledge::KnowledgeSection::Documents),
+            };
+            let knowledge = if let Some(section) = knowledge_section {
+                match load_wire_knowledge(&paths.socket_path, session_id, section).await {
+                    Ok(page) => Some(page),
+                    Err(error) => {
+                        reduce(
+                            state,
+                            Action::Issue(format!("knowledge action unavailable: {error}")),
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let knowledge_repository = match validate_knowledge_intent(&intent, knowledge.as_ref())
+            {
+                Ok(repository) => repository,
+                Err(error) => {
+                    reduce(state, Action::Issue(error.to_string()));
+                    continue;
+                }
+            };
             if let Intent::MutateLearning {
                 id,
                 revision,
@@ -3745,9 +3927,14 @@ async fn event_loop<P: Presentation>(
             };
             let intent_starts_run = matches!(&intent, Intent::StartRun { .. });
             let pending_ui_plugin = PendingUiPluginCommand::from_intent(&intent);
+            let command_repository = if matches!(intent, Intent::CreateDocument { .. }) {
+                knowledge_repository.context("validated knowledge repository is missing")?
+            } else {
+                repository
+            };
             let mut envelope = command_envelope(
                 live.client_id,
-                intent_to_command(intent, session_id, repository),
+                intent_to_command(intent, session_id, command_repository),
             );
             // Session-bound intercepted commands (notably document publish)
             // need the caller's attached session so durable approvals land on
@@ -4168,6 +4355,18 @@ fn apply_projection(state: &mut AppState, projection: ProjectionLoad) {
 
 /// What the reader task forwards to the loop.
 enum ReaderSignal {
+    ToolOutputPreview {
+        session: SessionId,
+        run_id: codypendent_protocol::RunId,
+        artifact: codypendent_protocol::ArtifactRef,
+        request_id: u64,
+        result: Result<codypendent_tui::state::ToolOutputPreviewData, String>,
+    },
+    /// Local editor launcher completion; never a daemon mutation.
+    EditorOpened {
+        session: SessionId,
+        result: Result<String, String>,
+    },
     /// A validated Remote UI frame for the reducer-owned host session.
     RemoteUi(Box<codypendent_protocol::UiWireMessage>),
     /// Host-owned lifecycle projection for `/plugins`.
@@ -4247,7 +4446,7 @@ enum ReaderSignal {
     /// with a key-free reason otherwise.
     ModelKeyVerified {
         model_id: String,
-        result: Result<(), String>,
+        result: Result<codypendent_protocol::ModelReadiness, String>,
     },
     /// Completion of an off-UI-thread ACP install + handshake + typed profile
     /// write. The loop refreshes model/key projections after success.
@@ -5092,6 +5291,7 @@ fn intent_to_command(intent: Intent, session_id: SessionId, repository: &str) ->
             workflow_id,
             inputs,
         } => CommandBody::StartWorkflow {
+            expected_definition_digest: None,
             manifest: String::new(),
             workflow_id: Some(workflow_id),
             inputs,
@@ -5181,6 +5381,13 @@ fn intent_to_command(intent: Intent, session_id: SessionId, repository: &str) ->
         Intent::QueryProviderModels { .. } => unreachable!(
             "QueryProviderModels is applied locally by the harness (background GET), never sent to the daemon"
         ),
+        Intent::RefreshAgentCatalog => unreachable!(
+            "RefreshAgentCatalog is handled by the client background registry task"
+        ),
+        Intent::LoadToolOutputPreview { .. } => unreachable!("stored output previews use a separate bounded read"),
+        Intent::OpenReviewedSource { .. } => unreachable!(
+            "OpenReviewedSource is a local editor handoff, never a daemon command"
+        ),
         Intent::ProbeLocalEndpoints => unreachable!(
             "ProbeLocalEndpoints is a local TCP probe performed by the harness, never sent to the daemon"
         ),
@@ -5191,11 +5398,13 @@ fn intent_to_command(intent: Intent, session_id: SessionId, repository: &str) ->
             "SetApiKey/RemoveApiKey are applied locally by the harness (write_api_key), never sent to the daemon"
         ),
         Intent::VerifyApiKey { .. } => unreachable!(
-            "VerifyApiKey is probed locally by the harness (verify_model_key), never sent to the daemon"
+            "VerifyApiKey is dispatched as an auxiliary daemon probe by the harness"
         ),
         Intent::SetTheme { .. } => unreachable!(
             "SetTheme is a local display preference persisted by the harness, never sent to the daemon"
         ),
+        Intent::SetApprovalMode { .. } => unreachable!("approval settings are persisted locally"),
+        Intent::SetModelContext { .. } => unreachable!("model context settings are persisted locally"),
         Intent::SetOnboardComplete | Intent::SetOnboardSkipped => unreachable!(
             "onboarding preferences are persisted locally by the harness, never sent to the daemon"
         ),
@@ -5482,27 +5691,19 @@ fn provider_has_resolvable_key(
     resolve_provider_api_key(provider_id, auth, env_names).is_some()
 }
 
-/// One-shot verification of a configured model's credentials (`/keys`,
-/// `Ctrl-T`): run the real [`ModelRegistry::check_model`], which resolves the
-/// key through the same precedence a run uses and sends the same
-/// catalog-declared headers, so an "ok" here means the run would authenticate.
-/// The returned reason is the registry's own error text, which never contains
-/// key material.
-async fn verify_model_key(data_dir: &Path, model_id: &str) -> Result<(), String> {
-    use codypendent_runtime::models::{load_models, ModelRegistry};
-
-    let models_path = data_dir.join("models.toml");
-    let configs = load_models(&models_path).map_err(|error| error.to_string())?;
-    let auth = codypendent_runtime::auth::AuthStore::load(data_dir).unwrap_or_default();
-    let catalog =
-        codypendent_providers::Catalog::load_with_user_overrides(&data_dir.join("providers.toml"))
-            .unwrap_or_else(|_| codypendent_providers::Catalog::builtin());
-    ModelRegistry::new(configs)
-        .with_auth(auth)
-        .with_catalog(catalog)
-        .check_model(&ModelId(model_id.to_owned()))
+/// Explicit verification runs at the daemon; credentials never cross the socket.
+async fn verify_model_key(
+    paths: &RuntimePaths,
+    model_id: &str,
+) -> Result<codypendent_protocol::ModelReadiness, String> {
+    let probes = crate::commands::probe_models(paths, Some(ModelId(model_id.to_owned())), true)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    probes
+        .into_iter()
+        .find(|probe| probe.id.0 == model_id)
+        .map(|probe| probe.readiness)
+        .ok_or_else(|| "The daemon returned no readiness for this model".to_owned())
 }
 
 /// Whether `provider_id` names an agent from the official ACP registry (rather
@@ -5537,56 +5738,9 @@ async fn probe_acp_agent(
     paths: &RuntimePaths,
     provider_id: &str,
     repository: &Path,
-) -> anyhow::Result<AcpProbe> {
-    let store = codypendent_integrations::acp_registry::AcpRegistryStore::new(&paths.data_dir);
-    let spec = store.install(provider_id, false).await?;
-    let command = spec.command.to_string_lossy().into_owned();
-    let client = codypendent_integrations::acp_client::AcpClient::spawn(
-        &command,
-        &spec.args,
-        &spec.env,
-        repository.to_string_lossy().as_ref(),
-    )
-    .await
-    .with_context(|| format!("ACP handshake with `{provider_id}` failed"))?;
-    let models = client
-        .discovered_models()
-        .into_iter()
-        .map(|model| model.id)
-        .collect();
-    drop(client);
-    Ok(AcpProbe {
-        registry_id: spec.registry_id,
-        version: spec.version,
-        models,
-    })
-}
-
-/// What a live handshake with an ACP agent taught the TUI.
-struct AcpProbe {
-    registry_id: String,
-    version: String,
-    /// The agent's own model ids, in the agent's order. Empty when it exposes
-    /// no model selector — its default model then applies, as before.
-    models: Vec<String>,
-}
-
-impl AcpProbe {
-    /// The coordinate a profile stores: `id@version`, or `id@version#model`
-    /// when the user picked one of the agent's own models.
-    fn coordinate(&self, model: Option<&str>) -> String {
-        match model {
-            Some(model) => codypendent_integrations::acp_registry::agent_coordinate_with_model(
-                &self.registry_id,
-                &self.version,
-                model,
-            ),
-            None => codypendent_integrations::acp_registry::agent_coordinate(
-                &self.registry_id,
-                &self.version,
-            ),
-        }
-    }
+) -> anyhow::Result<codypendent_runtime::acp_setup::AcpProbe> {
+    codypendent_runtime::acp_setup::probe_agent(&paths.data_dir, provider_id, repository, true)
+        .await
 }
 
 /// Install, handshake, and resolve the coordinate one ACP profile stores. The
@@ -5634,8 +5788,8 @@ async fn apply_add_model(
         Ok(()) => {
             // Re-seed the model picker so the new model shows immediately.
             let mut warnings = Vec::new();
-            state.models = load_model_cards(paths, &mut warnings).await;
-            refresh_runnable_models(state, Some(ModelId(display_id.to_owned())));
+            (state.models, state.hosted_critique) = load_model_cards(paths, &mut warnings).await;
+            refresh_runnable_models(state, paths, Some(ModelId(display_id.to_owned())));
             for warning in warnings {
                 reduce(state, Action::Issue(warning));
             }
@@ -5658,159 +5812,9 @@ async fn apply_add_model(
     }
 }
 
-/// Remove one exact `[[model]]` entry without reserializing the surrounding
-/// document. `models.toml` also contains voice, speech, embedding, retrieval,
-/// and user-defined future tables; `toml_edit` preserves all of them — plus
-/// comments and formatting — while only the matching array-of-tables row is
-/// removed.
-///
-/// The model-specific `auth.json` credential is removed as part of the same
-/// operation. Provider-wide credentials remain because other models from that
-/// provider may still use them. Both inputs are fully parsed before either is
-/// changed, so malformed configuration cannot cause a partial deletion.
+/// Remove through the same configuration transaction as the desktop.
 fn write_remove_model(paths: &RuntimePaths, model_id: &str) -> anyhow::Result<()> {
-    use codypendent_runtime::auth::AuthStore;
-
-    let model_id = model_id.trim();
-    if model_id.is_empty() {
-        bail!("model id must not be blank");
-    }
-    let models_path = paths.data_dir.join("models.toml");
-
-    // Held across the WHOLE two-file transaction below, load included: this
-    // writes `auth.json` and `models.toml` together and undoes one half when
-    // the other fails, so another writer landing between those steps would see
-    // — or overwrite — a half-committed pair. Released when this returns.
-    let _auth_hold = codypendent_runtime::auth::hold(&paths.data_dir)
-        .with_context(|| format!("locking {}", paths.data_dir.join("auth.json").display()))?;
-
-    // Validate the key store before touching models.toml. A corrupt auth.json
-    // must never be silently overwritten or leave the operator unsure which
-    // half of the requested cleanup happened.
-    let mut auth = AuthStore::load(&paths.data_dir)
-        .with_context(|| format!("reading {}", paths.data_dir.join("auth.json").display()))?;
-    let original_auth = auth.clone();
-    let removed_key = auth.remove(model_id);
-
-    let parent = models_path
-        .parent()
-        .ok_or_else(|| anyhow!("{}: has no parent directory", models_path.display()))?;
-    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let lock_path = parent.join(".models.toml.lock");
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .with_context(|| format!("opening {}", lock_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("securing {}", lock_path.display()))?;
-    }
-    fs4::FileExt::lock_exclusive(&lock)
-        .with_context(|| format!("locking {}", lock_path.display()))?;
-
-    let raw = std::fs::read_to_string(&models_path)
-        .with_context(|| format!("reading {}", models_path.display()))?;
-    let mut doc: toml_edit::DocumentMut = raw
-        .parse()
-        .with_context(|| format!("parsing {}", models_path.display()))?;
-
-    // Remove EVERY entry carrying this id, not just the first: a hand-edited
-    // `models.toml` can list the same id twice, and `auth.remove` above is
-    // unconditional — leaving one copy behind would leave a listed model with
-    // no credential.
-    let emptied = {
-        let Some(item) = doc.get_mut("model") else {
-            bail!("model `{model_id}` is not configured");
-        };
-        let Some(array) = item.as_array_of_tables_mut() else {
-            bail!(
-                "`model` entry in {} is not an array of tables",
-                models_path.display()
-            );
-        };
-        let matching: Vec<usize> = array
-            .iter()
-            .enumerate()
-            .filter_map(|(index, table)| {
-                (table.get("id").and_then(toml_edit::Item::as_str) == Some(model_id))
-                    .then_some(index)
-            })
-            .collect();
-        if matching.is_empty() {
-            bail!("model `{model_id}` is not configured");
-        }
-        for index in matching.into_iter().rev() {
-            array.remove(index);
-        }
-        array.is_empty()
-    };
-    if emptied {
-        doc.remove("model");
-    }
-
-    // Unique per write, not per process: two removals inside one process
-    // (the TUI's own and a background reload) collided on a pid-only name,
-    // exactly the hazard `models_file::update_model_entries` documents.
-    static REMOVE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let ticket = REMOVE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".models-{}-{ticket}.toml.tmp", std::process::id()));
-    let write_tmp = || -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp_path)?;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            file.write_all(doc.to_string().as_bytes())?;
-            file.sync_all()?;
-        }
-        #[cfg(not(unix))]
-        std::fs::write(&tmp_path, doc.to_string())?;
-        Ok(())
-    };
-    if let Err(error) = write_tmp() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(error).with_context(|| format!("writing {}", tmp_path.display()));
-    }
-
-    // Commit the secret cleanup first, then make the already-written model temp
-    // visible. Either half can still fail, so each failure path undoes the
-    // other half: a failed `auth.save` leaves models.toml untouched (the temp is
-    // discarded, never renamed), and a failed rename restores the original key
-    // store. The operation is all-or-nothing in both directions.
-    if removed_key {
-        if let Err(error) = auth.save(&paths.data_dir) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(error).with_context(|| {
-                format!("writing {}", paths.data_dir.join("auth.json").display())
-            });
-        }
-    }
-    if let Err(error) = std::fs::rename(&tmp_path, &models_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        if removed_key {
-            original_auth.save(&paths.data_dir).with_context(|| {
-                format!(
-                    "restoring {} after models.toml replacement failed",
-                    paths.data_dir.join("auth.json").display()
-                )
-            })?;
-        }
-        return Err(error).with_context(|| format!("replacing {}", models_path.display()));
-    }
-    let _ = fs4::FileExt::unlock(&lock);
-
-    Ok(())
+    codypendent_runtime::models_file::remove_model(&paths.data_dir, model_id)
 }
 
 /// Apply the model-removal intent and keep the open picker coherent. A removed
@@ -5827,32 +5831,13 @@ async fn apply_remove_model(state: &mut AppState, paths: &RuntimePaths, model_id
                 state.pending_model = None;
             }
             let mut warnings = Vec::new();
-            state.models = load_model_cards(paths, &mut warnings).await;
-            refresh_runnable_models(state, None);
+            (state.models, state.hosted_critique) = load_model_cards(paths, &mut warnings).await;
+            refresh_runnable_models(state, paths, None);
             for warning in warnings {
                 reduce(state, Action::Issue(warning));
             }
             reload_key_statuses(state, paths);
-            if let codypendent_tui::Overlay::ModelPicker { query, selected } = &mut state.overlay {
-                let needle = query.to_ascii_lowercase();
-                let matches: Vec<usize> = state
-                    .models
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, card)| {
-                        (needle.is_empty()
-                            || card.id.0.to_ascii_lowercase().contains(&needle)
-                            || card.provider.to_ascii_lowercase().contains(&needle))
-                        .then_some(index)
-                    })
-                    .collect();
-                *selected = (*selected).min(matches.len().saturating_sub(1));
-                state.selected_model = matches.get(*selected).copied().unwrap_or(0);
-            } else {
-                state.selected_model = state
-                    .selected_model
-                    .min(state.models.len().saturating_sub(1));
-            }
+            state.clamp_model_picker_selection();
             reduce(state, Action::Notice(format!("removed model {model_id}")));
         }
         Err(error) => reduce(
@@ -6219,12 +6204,8 @@ fn reload_key_statuses(state: &mut AppState, paths: &RuntimePaths) {
     }
 }
 
-/// The provider's OpenAI-compatible model-list URL: `<base_url>/models`. The
-/// catalog `base_url` already carries its version segment (`…/v1`, `…/v4`, …),
-/// so the list route is its sibling `/models` — never `/v1/models` (which would
-/// double the version). A trailing slash is trimmed so the join is exact.
 fn models_url(base_url: &str) -> String {
-    format!("{}/models", base_url.trim_end_matches('/'))
+    codypendent_providers::model_list_url(base_url, codypendent_providers::Protocol::OpenAiChat)
 }
 
 /// One entry of a provider's `/models` response, keeping the OPTIONAL metadata
@@ -6580,6 +6561,42 @@ fn doc_intent_target(intent: &Intent) -> Option<DocumentId> {
         | Intent::WatchDocument { document_id } => Some(*document_id),
         _ => None,
     }
+}
+
+fn validate_knowledge_intent<'a>(
+    intent: &Intent,
+    page: Option<&'a codypendent_protocol::knowledge::KnowledgePage>,
+) -> anyhow::Result<Option<&'a str>> {
+    if matches!(intent, Intent::CreateDocument { .. }) {
+        return Ok(Some(
+            page.context("knowledge scope is unavailable")?
+                .repository
+                .as_deref()
+                .context("the selected session has no repository for this document")?,
+        ));
+    }
+    if let Intent::MutateLearning { id, revision, .. } = intent {
+        let card = page
+            .context("knowledge scope is unavailable")?
+            .learnings
+            .iter()
+            .find(|card| card.id == *id)
+            .context("learning is not visible in the selected session; refresh Journey")?;
+        ensure!(
+            card.revision == *revision,
+            "learning changed; refresh Journey before editing"
+        );
+    }
+    if let Some(document_id) = doc_intent_target(intent) {
+        ensure!(
+            page.context("knowledge scope is unavailable")?
+                .documents
+                .iter()
+                .any(|card| card.document_id == document_id),
+            "document is not visible in the selected session; refresh Docs"
+        );
+    }
+    Ok(None)
 }
 
 /// Seed a document's client replica from its current persisted CRDT snapshot — the
@@ -7582,6 +7599,8 @@ async fn read_wire_knowledge(
     use codypendent_protocol::knowledge::KnowledgePage;
     let mut result = KnowledgePage {
         section,
+        workspace_id: None,
+        repository: None,
         skills: vec![],
         memories: vec![],
         learnings: vec![],
@@ -7610,6 +7629,15 @@ async fn read_wire_knowledge(
                 ))
             }
         };
+        if offset == 0 {
+            result.workspace_id = page.workspace_id;
+            result.repository = page.repository.clone();
+        } else {
+            ensure!(
+                result.workspace_id == page.workspace_id && result.repository == page.repository,
+                "knowledge scope changed while loading; refresh the selected session"
+            );
+        }
         result.skills.extend(page.skills);
         result.memories.extend(page.memories);
         result.learnings.extend(page.learnings);
@@ -7659,7 +7687,10 @@ async fn load_wire_knowledge(
 /// profile-list failure degrades every model to its **id-only fallback**
 /// (every badge absent) since profiles are best-effort enrichment, not the
 /// selectable list itself.
-async fn load_model_cards(paths: &RuntimePaths, warnings: &mut Vec<String>) -> Vec<ModelCard> {
+async fn load_model_cards(
+    paths: &RuntimePaths,
+    warnings: &mut Vec<String>,
+) -> (Vec<ModelCard>, Option<codypendent_protocol::ModelReadiness>) {
     use codypendent_daemon::model_profiles::ModelProfileStore;
     use codypendent_runtime::models::load_models;
 
@@ -7671,11 +7702,11 @@ async fn load_model_cards(paths: &RuntimePaths, warnings: &mut Vec<String>) -> V
                 "model picker unavailable (reading {}: {error})",
                 models_path.display()
             ));
-            return Vec::new();
+            return (Vec::new(), None);
         }
     };
     if configs.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
 
     let database_path = paths.data_dir.join("codypendent.db");
@@ -7712,49 +7743,30 @@ async fn load_model_cards(paths: &RuntimePaths, warnings: &mut Vec<String>) -> V
         pool.close().await;
     }
 
-    let auth = codypendent_runtime::auth::AuthStore::load(&paths.data_dir).unwrap_or_default();
-    let catalog = codypendent_providers::Catalog::load_with_user_overrides(
-        &paths.data_dir.join("providers.toml"),
-    )
-    .unwrap_or_else(|error| {
-        warnings.push(format!(
-            "model auth catalog fell back to built-ins ({error})"
-        ));
-        codypendent_providers::Catalog::builtin()
-    });
-    let registry = codypendent_runtime::models::ModelRegistry::new(configs.clone())
-        .with_auth(auth)
-        .with_catalog(catalog);
-    let acp_store = codypendent_integrations::acp_registry::AcpRegistryStore::new(&paths.data_dir);
+    let mut probes = match crate::commands::probe_models(paths, None, false).await {
+        Ok(probes) => probes
+            .into_iter()
+            .map(|probe| (probe.id, probe.readiness))
+            .collect::<HashMap<_, _>>(),
+        Err(error) => {
+            warnings.push(format!("model readiness is unknown: {error}"));
+            HashMap::new()
+        }
+    };
+    let critique = probes.remove(&ModelId(HOSTED_CRITIQUE_MODEL_ID.into()));
     let mut cards = Vec::with_capacity(configs.len());
     for config in configs {
         let local = local_model_endpoint(&config.base_url);
-        let readiness = if config.provider == "acp" {
-            match acp_store.launch_spec(&config.model) {
-                Ok(_) => ModelReadiness::Ready,
-                Err(error) => ModelReadiness::Unavailable(error.to_string()),
+        let readiness = match probes.get(&config.id) {
+            Some(codypendent_protocol::ModelReadiness::Ready { .. }) => ModelReadiness::Ready,
+            Some(codypendent_protocol::ModelReadiness::Unavailable { detail, .. }) => {
+                ModelReadiness::Unavailable(detail.clone())
             }
-        } else if config.base_url.trim().is_empty() {
-            ModelReadiness::Unavailable("base URL is missing".to_owned())
-        } else if local {
-            match registry.check_model(&config.id).await {
-                Ok(()) => ModelReadiness::Ready,
-                Err(error) => ModelReadiness::Unavailable(error.to_string()),
-            }
-        } else {
-            // Hosted models are not probed during boot, but their auth and
-            // protocol must resolve exactly as a real StartRun would. This
-            // makes `Unverified` mean runnable-but-not-network-verified;
-            // `Unavailable` is therefore an authoritative zero-runnable gate.
-            match registry.credentials_resolvable(&config.id).await {
-                Ok(true) => ModelReadiness::Unverified,
-                Ok(false) => ModelReadiness::Unavailable("API key is not configured".to_owned()),
-                Err(error) => ModelReadiness::Unavailable(error.to_string()),
-            }
+            _ => ModelReadiness::Unverified,
         };
         cards.push(model_card(config, &profiles, readiness, local));
     }
-    cards
+    (cards, critique)
 }
 
 /// The authoritative non-secret runnable projection emitted after boot and
@@ -7772,7 +7784,21 @@ fn runnable_model_ids(cards: &[ModelCard]) -> Vec<ModelId> {
 /// Fold the current authoritative harness projection into reducer state. The
 /// optional id correlates an add/ACP attempt; background/boot/removal refreshes
 /// update the set without completing any onboarding attempt.
-fn refresh_runnable_models(state: &mut AppState, onboard_attempt: Option<ModelId>) {
+fn refresh_runnable_models(
+    state: &mut AppState,
+    paths: &RuntimePaths,
+    onboard_attempt: Option<ModelId>,
+) {
+    state.local_context_models = match model_context::local_models(paths) {
+        Ok(models) => models,
+        Err(error) => {
+            reduce(
+                state,
+                Action::Issue(format!("local context settings unavailable: {error}")),
+            );
+            Vec::new()
+        }
+    };
     let model_ids = runnable_model_ids(&state.models);
     reduce(
         state,
@@ -7784,10 +7810,7 @@ fn refresh_runnable_models(state: &mut AppState, onboard_attempt: Option<ModelId
 }
 
 fn local_model_endpoint(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    ["localhost", "127.0.0.1", "0.0.0.0", "[::1]", "::1"]
-        .iter()
-        .any(|host| lower.contains(host))
+    codypendent_runtime::models::is_local_base_url(url)
 }
 
 /// Seed (and re-seed after create/run/delete) the `/council` browser's
@@ -8025,13 +8048,9 @@ fn model_card(
             },
         )),
         cost_per_1k_usd: profile.map(|profile| profile.performance.cost_per_1k_tokens_usd),
-        // A measured profile is the freshest source, but an explicit
-        // `models.toml` value is authoritative when no profile exists. The old
-        // projection discarded that configured value and showed `—` even while
-        // the runtime was correctly using it.
-        context_tokens: profile
-            .and_then(|profile| profile.capabilities.context_tokens)
-            .or(configured_context),
+        // Explicit configuration is the user's budget; profiles advertise model capacity.
+        context_tokens: configured_context
+            .or_else(|| profile.and_then(|profile| profile.capabilities.context_tokens)),
     }
 }
 
@@ -8044,11 +8063,24 @@ fn model_card(
 /// Never fails the TUI: a missing user `providers.toml` is fine (the loader
 /// treats it as absent and returns the built-ins); a *malformed* one degrades
 /// to the built-ins alone, with a diagnostic in `warnings`.
-async fn load_provider_cards(
+fn spawn_agent_catalog_refresh(
+    tasks: &mut tokio::task::JoinSet<(bool, Result<(), String>)>,
     paths: &RuntimePaths,
-    warnings: &mut Vec<String>,
-) -> Vec<ProviderCard> {
-    use codypendent_integrations::acp_registry::AcpRegistryStore;
+    force: bool,
+) {
+    let store = codypendent_integrations::acp_registry::AcpRegistryStore::new(&paths.data_dir);
+    tasks.spawn(async move {
+        let result = if force {
+            store.refresh().await
+        } else {
+            store.load_or_refresh().await
+        };
+        (force, result.map(|_| ()).map_err(|error| error.to_string()))
+    });
+}
+
+fn load_provider_cards(paths: &RuntimePaths, warnings: &mut Vec<String>) -> Vec<ProviderCard> {
+    use codypendent_integrations::acp_registry::{AcpRegistryError, AcpRegistryStore};
     use codypendent_providers::{AuthMethod, Catalog};
 
     let providers_path = paths.data_dir.join("providers.toml");
@@ -8126,8 +8158,11 @@ async fn load_provider_cards(
         })
         .collect();
     let acp_store = AcpRegistryStore::new(&paths.data_dir);
-    let acp_registry = match acp_store.load_or_refresh().await {
+    let acp_registry = match acp_store.load_cached() {
         Ok(registry) => Some(registry),
+        Err(AcpRegistryError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            None
+        }
         Err(error) => {
             warnings.push(format!("official ACP registry unavailable ({error})"));
             None
@@ -8199,12 +8234,9 @@ async fn load_provider_cards(
             has_key: false,
         });
     }
-    // Google does not currently ship a native Antigravity ACP server. The
-    // community bridge is actionable only on platforms for which Codypendent
-    // carries an immutable URL+SHA-256 descriptor. The pure reducer presents a
-    // host-owned risk confirmation before this can reach the install/probe
-    // intent; nothing is downloaded merely by opening the catalog.
-    let community = codypendent_integrations::acp_registry::community_acp_agent("antigravity-acp");
+    // Keep the legacy community bridge separate from the official Google server.
+    let community =
+        codypendent_integrations::acp_registry::community_acp_agent("antigravity-community");
     let installable = community.as_ref().is_some_and(|agent| {
         agent
             .distribution
@@ -8212,9 +8244,9 @@ async fn load_provider_cards(
             .get(codypendent_integrations::acp_registry::current_platform())
             .is_some_and(|binary| binary.sha256.is_some())
     });
-    let ready = acp_store.launch_spec("antigravity-acp").is_ok();
+    let ready = acp_store.launch_spec("antigravity-community").is_ok();
     let antigravity = ProviderCard {
-        id: "antigravity-acp".to_string(),
+        id: "antigravity-community".to_string(),
         name: "Google Antigravity (community bridge)".to_string(),
         protocol: "acp".to_string(),
         auth: if ready {
@@ -8231,7 +8263,10 @@ async fn load_provider_cards(
         catalog_models: 0,
         has_key: false,
     };
-    if let Some(card) = cards.iter_mut().find(|card| card.id == "antigravity-acp") {
+    if let Some(card) = cards
+        .iter_mut()
+        .find(|card| card.id == "antigravity-community")
+    {
         // Keep this host-owned warning even if an upstream catalog later
         // publishes a row with the same id. It must not be possible for a
         // remote registry update to bypass the explicit community-risk gate.
@@ -9154,12 +9189,89 @@ fn apply_onboard_preference(store: &mut SessionStore, intent: &Intent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knowledge_creation_uses_the_selected_session_repository_and_refuses_unbound_scope() {
+        let mut page: codypendent_protocol::knowledge::KnowledgePage = serde_json::from_value(
+            serde_json::json!({ "section": { "type": "Documents" }, "repository": "/selected/session" }),
+        ).unwrap();
+        let intent = Intent::CreateDocument {
+            title: "A note".to_owned(),
+        };
+        assert_eq!(
+            validate_knowledge_intent(&intent, Some(&page)).unwrap(),
+            Some("/selected/session")
+        );
+        page.repository = None;
+        assert!(validate_knowledge_intent(&intent, Some(&page)).is_err());
+    }
+
+    #[test]
+    fn stale_document_cards_cannot_seed_or_mutate_another_sessions_document() {
+        let document = DocumentId::new();
+        let page: codypendent_protocol::knowledge::KnowledgePage = serde_json::from_value(
+            serde_json::json!({ "section": { "type": "Documents" }, "documents": [{
+                "document_id": document, "title": "Selected note", "scope": "repository", "status": "draft", "mode": "edit", "revision": "r1", "blocks": [], "suggestions": []
+            }] }),
+        ).unwrap();
+        assert!(validate_knowledge_intent(
+            &Intent::WatchDocument {
+                document_id: document
+            },
+            Some(&page)
+        )
+        .is_ok());
+        assert!(validate_knowledge_intent(
+            &Intent::WatchDocument {
+                document_id: DocumentId::new()
+            },
+            Some(&page)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn learning_mutation_requires_visibility_and_the_current_revision() {
+        let page: codypendent_protocol::knowledge::KnowledgePage = serde_json::from_value(
+            serde_json::json!({ "section": { "type": "Learnings" }, "learnings": [{
+                "id": "learning-a", "statement": "Scoped note", "kind": "fact", "state": "active", "scope": "repository", "provenance": "user-confirmed", "confidence": 1.0, "pinned": false, "revision": 3
+            }] }),
+        ).unwrap();
+        for (id, revision, allowed) in [
+            ("learning-a", 3, true),
+            ("learning-a", 2, false),
+            ("learning-b", 3, false),
+        ] {
+            let intent = Intent::MutateLearning {
+                id: id.to_owned(),
+                revision,
+                mutation: LearningMutation::Delete,
+            };
+            assert_eq!(
+                validate_knowledge_intent(&intent, Some(&page)).is_ok(),
+                allowed
+            );
+        }
+    }
     use codypendent_protocol::{
         AgentMode, ApprovalDecision, ApprovalId, ApprovalScope, ModelId, RunId,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn provider_catalogue_starts_offline_without_a_registry_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::from_data_dir(dir.path().to_path_buf());
+        let mut warnings = Vec::new();
+        let cards = load_provider_cards(&paths, &mut warnings);
+        assert!(cards
+            .iter()
+            .any(|card| card.id == "ollama" && card.available));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!paths.data_dir.join("acp/registry.json").exists());
+    }
 
     /// A snapshot catch-up needs its transcript paged in; an event one does not.
     ///
@@ -12250,57 +12362,96 @@ api_key_env = "{api_key_env}"
     }
 
     #[tokio::test]
-    async fn hosted_model_projection_is_unavailable_until_catalog_env_resolves() {
-        const ENV: &str = "CODYPENDENT_TEST_RUNNABLE_MODEL_KEY_846f";
-        std::env::remove_var(ENV);
+    async fn model_projection_uses_daemon_verdicts_instead_of_local_credentials() {
+        use codypendent_protocol::{
+            read_envelope, write_envelope, DaemonInstanceId, ModelProbe, ServerHello,
+        };
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = RuntimePaths::from_data_dir(dir.path().to_path_buf());
-        std::fs::write(
-            paths.data_dir.join("providers.toml"),
-            format!(
-                r#"
-[[provider]]
-id = "runnable-test"
-name = "Runnable test"
-protocol = "openai-chat"
-base_url = "https://example.invalid/v1"
-[[provider.auth]]
-kind = "api_key"
-env = ["{ENV}"]
-header = "Authorization"
-prefix = "Bearer "
-"#
-            ),
-        )
-        .expect("provider config");
+        paths.ensure_directories().unwrap();
         std::fs::write(
             paths.data_dir.join("models.toml"),
             r#"
 [[model]]
-id = "runnable-test/model"
+id = "daemon/model"
 provider = "openai-compatible"
-provider_id = "runnable-test"
 base_url = "https://example.invalid/v1"
 model = "model"
-api_key_env = ""
+api_key_env = "CODYPENDENT_TEST_NOT_CONFIGURED"
 "#,
         )
-        .expect("model config");
-
+        .unwrap();
+        let listener = tokio::net::UnixListener::bind(&paths.socket_path).unwrap();
+        let server = tokio::spawn(async move {
+            for readiness in [
+                codypendent_protocol::ModelReadiness::Unavailable {
+                    detail: "daemon reports missing credential".into(),
+                    error: None,
+                },
+                codypendent_protocol::ModelReadiness::Unverified {
+                    detail: "daemon credential resolves".into(),
+                },
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let hello = read_envelope(&mut socket).await.unwrap().unwrap();
+                write_envelope(
+                    &mut socket,
+                    &Envelope::reply_to(
+                        &hello,
+                        Payload::ServerHello(ServerHello {
+                            selected_protocol: codypendent_protocol::PROTOCOL_V1,
+                            daemon_version: "test".into(),
+                            daemon_instance: DaemonInstanceId::new(),
+                            heartbeat_interval_ms: 15_000,
+                            resume_token: None,
+                            build_id: "test".into(),
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+                let request = read_envelope(&mut socket).await.unwrap().unwrap();
+                let Payload::Command(command) = &request.payload else {
+                    panic!("expected probe")
+                };
+                assert!(matches!(
+                    command.body,
+                    CommandBody::ProbeModel {
+                        model: None,
+                        network: false
+                    }
+                ));
+                write_envelope(
+                    &mut socket,
+                    &Envelope::reply_to(
+                        &request,
+                        Payload::ModelProbes {
+                            command_id: command.command_id,
+                            models: vec![ModelProbe {
+                                id: ModelId("daemon/model".into()),
+                                readiness,
+                                probed: false,
+                            }],
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            }
+        });
         let mut warnings = Vec::new();
-        let cards = load_model_cards(&paths, &mut warnings).await;
-        assert_eq!(cards.len(), 1);
-        assert!(matches!(cards[0].readiness, ModelReadiness::Unavailable(_)));
+        let (cards, _) = load_model_cards(&paths, &mut warnings).await;
+        assert!(
+            matches!(&cards[0].readiness, ModelReadiness::Unavailable(reason) if reason.contains("daemon reports"))
+        );
         assert!(runnable_model_ids(&cards).is_empty());
-
-        std::env::set_var(ENV, "resolved-secret");
-        let cards = load_model_cards(&paths, &mut warnings).await;
+        let (cards, _) = load_model_cards(&paths, &mut warnings).await;
         assert_eq!(cards[0].readiness, ModelReadiness::Unverified);
         assert_eq!(
             runnable_model_ids(&cards),
-            vec![ModelId("runnable-test/model".to_owned())]
+            vec![ModelId("daemon/model".into())]
         );
-        std::env::remove_var(ENV);
+        server.await.unwrap();
     }
 
     // -- provider_can_list_models (model-discovery gate) ----------------------
@@ -12522,7 +12673,7 @@ api_key_env = ""
 
     #[test]
     fn an_acp_probe_pins_only_a_model_that_was_asked_for() {
-        let probe = AcpProbe {
+        let probe = codypendent_runtime::acp_setup::AcpProbe {
             registry_id: "demo-acp".to_string(),
             version: "1.2.3".to_string(),
             models: vec!["agent-model-1".to_string()],

@@ -60,7 +60,7 @@ pub use catchup::{Catchup, PendingApprovalProjection, SessionProjection};
 pub use codegraph::{
     CodeGraphEdgeAssertion, CodeGraphEdgeView, CodeGraphGrammar, CodeGraphLanguageCount,
     CodeGraphNodeView, CodeGraphPage, CodeGraphQuery, CodeGraphScanReport,
-    CodeGraphSkippedExtension, CodeGraphStatusView, CodeGraphTally,
+    CodeGraphSkippedExtension, CodeGraphSourceLocation, CodeGraphStatusView, CodeGraphTally,
 };
 pub use command::{
     CanaryMetrics, Command, CommandBody, DaemonStore, FileMatchWire, NamedResource,
@@ -72,7 +72,7 @@ pub use document::{
 };
 pub use envelope::{DaemonStatus, Envelope, Payload, ProtocolError};
 pub use error::{CodypendentError, UserAction};
-pub use events::{Actor, EventBody, SessionEvent};
+pub use events::{Actor, EventBody, SessionEvent, UsageCoverage};
 pub use federated_graph::*;
 pub use framing::{read_envelope, write_envelope, FrameError, MAX_FRAME_BYTES};
 pub use handshake::{ClientHello, ClientRole, ResumeToken, ServerHello, Subscription};
@@ -91,7 +91,7 @@ pub use input::{
 };
 pub use marketplace::*;
 pub use memory::{MemoryEvidence, MemoryScope, MemoryScopeTier, MemoryView};
-pub use model::{ModelProbe, ModelReadiness};
+pub use model::{ModelProbe, ModelReadiness, HOSTED_AUTO_MODEL_ID, HOSTED_CRITIQUE_MODEL_ID};
 pub use question::{QuestionOption, QuestionOutcome, QuestionPrompt};
 pub use remote_ui::*;
 pub use run::{
@@ -100,9 +100,13 @@ pub use run::{
 };
 pub use secrets::*;
 pub use session::*;
-pub use version::{ProtocolVersion, PROBE_MODEL_MIN_MINOR, PROTOCOL_V1};
+pub use version::{
+    ProtocolVersion, PROBE_MODEL_MIN_MINOR, PROTOCOL_V1, WORKFLOW_CATALOG_MIN_MINOR,
+};
 pub use workflow::{
-    WorkflowEvent, WorkflowNodeState, WorkflowNodeView, WorkflowRunPhase, WorkflowRunSnapshot,
+    WorkflowCatalog, WorkflowCatalogDiagnostic, WorkflowCatalogEntry, WorkflowCatalogInput,
+    WorkflowCatalogSource, WorkflowEvent, WorkflowNodeState, WorkflowNodeView, WorkflowRunPhase,
+    WorkflowRunSnapshot,
 };
 
 /// A per-build identifier, computed by `build.rs` and identical across the

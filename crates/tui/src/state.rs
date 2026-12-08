@@ -11,6 +11,10 @@ use chrono::{DateTime, Utc};
 
 use ratatui::layout::Rect;
 
+pub use crate::tool_output::{
+    pending_tool_output_preview, supports_tool_output_preview, ToolOutputPreview,
+    ToolOutputPreviewData, MAX_TOOL_OUTPUT_PREVIEW_BYTES,
+};
 use codypendent_protocol::{
     AgentMode, ApprovalId, ArtifactRef, BudgetDimension, ChangeSetId, CheckpointId, DocumentId,
     DocumentMutation, ModelId, ProposedAction, QuestionId, QuestionPrompt, Risk, RunDisposition,
@@ -25,6 +29,21 @@ use crate::theme::{Theme, ThemeVariant};
 /// reducer paging logic, and the CLI's SQLite query so range labels and page
 /// boundaries cannot drift.
 pub const EDGE_PAGE_SIZE: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalMode {
+    Auto,
+    Ask,
+}
+
+impl ApprovalMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Ask => "Ask",
+        }
+    }
+}
 
 /// Which pane currently has keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +97,7 @@ impl LayoutMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
     /// A navigable overlay (Skills / Memory / Docs / Edges / Workflow /
-    /// Blackboard / Help) is live: the arrow/command key table drives it.
+    /// Blackboard) is live: the arrow/command key table drives it.
     Normal,
     /// A text prompt is capturing printable keys.
     Editing,
@@ -87,6 +106,8 @@ pub enum InputMode {
     /// The command palette is capturing a filter query while staying navigable
     /// (printable keys filter; arrows move the selection; Enter runs it).
     Palette,
+    /// Searchable shortcut reference; typing filters and arrows scroll.
+    Help,
     /// The base conversation view: the persistent composer captures typed text;
     /// `/` (on an empty composer) opens the palette; Enter sends; PgUp/PgDn
     /// scroll the transcript; Ctrl-↑/↓ switch runs.
@@ -235,7 +256,9 @@ pub enum Overlay {
     None,
     /// First-run setup shell. It owns only triage, skip confirmation, and the
     /// short validation wait; provider/model discovery reuses existing flows.
-    Onboard { step: OnboardStep },
+    Onboard {
+        step: OnboardStep,
+    },
     /// Provider picker scoped to exactly one onboarding class. This is separate
     /// from `/provider` so the triage choice cannot silently dissolve into an
     /// unfiltered catalog, and so Esc has an unambiguous return destination.
@@ -253,7 +276,10 @@ pub enum Overlay {
     /// The new-run objective prompt (buffer inline).
     NewRun(String),
     /// Session/resume picker overlay (Adoption 11 S1).
-    SessionPicker { query: String, selected: usize },
+    SessionPicker {
+        query: String,
+        selected: usize,
+    },
     /// The Session Library: DAEMON-ranked global search over every session this
     /// principal owns, plus the lifecycle verbs (rename / pin / archive /
     /// restore / delete / export). Distinct from [`Overlay::SessionPicker`],
@@ -290,8 +316,10 @@ pub enum Overlay {
     },
     /// The steering-text prompt (buffer inline).
     Steering(String),
-    /// A "cancel this run?" confirmation.
-    ConfirmCancel,
+    /// A cancellation confirmation pinned to the run the operator reviewed.
+    ConfirmCancel {
+        run_id: RunId,
+    },
     /// The Skill Studio browser (STEP 2.6): the [`AppState::skills`] list plus a
     /// detail panel that shows the selected skill's description, risk, and its
     /// requested permissions **verbatim** ("skill permissions are visible").
@@ -301,7 +329,9 @@ pub enum Overlay {
     /// been revealed by the "open source" affordance — the TUI does no I/O, so
     /// opening surfaces the full source string in place; a real file-open is the
     /// CLI's job later ("every retrieved memory opens its source").
-    Memory { source_open: bool },
+    Memory {
+        source_open: bool,
+    },
     /// Curated, governed learnings only. Unlike legacy Memory this excludes
     /// transcript-like episodic capture and never carries raw source material.
     Journey,
@@ -363,7 +393,10 @@ pub enum Overlay {
         permission_diff: String,
     },
     /// Reject the exact pending update receipt.
-    ConfirmUiPluginReject { plugin_id: String, receipt: String },
+    ConfirmUiPluginReject {
+        plugin_id: String,
+        receipt: String,
+    },
     /// Confirm enabling an installed plugin at the requested scope. Enabling is
     /// a trust transition, so the browser key opens this host-owned prompt and
     /// only confirmation emits the enable intent.
@@ -373,14 +406,23 @@ pub enum Overlay {
         permission_summary: String,
     },
     /// Revoke the selected plugin and tear down its workers.
-    ConfirmUiPluginRevoke { plugin_id: String },
+    ConfirmUiPluginRevoke {
+        plugin_id: String,
+    },
     /// Confirm cancellation of a durable workflow run.
-    ConfirmWorkflowCancel { workflow_run_id: String },
+    ConfirmWorkflowCancel {
+        workflow_run_id: String,
+    },
     /// JSON inputs for a new durable workflow run. Blank means `{}`.
-    WorkflowInputs { workflow_id: String, buffer: String },
+    WorkflowInputs {
+        workflow_id: String,
+        buffer: String,
+    },
     /// Create a repository Kanban card. Submit posts a typed `task` artifact to
     /// the repository board; Esc returns to the board without writing.
-    KanbanNew { buffer: String },
+    KanbanNew {
+        buffer: String,
+    },
     /// Post an operator-authored open question to one workflow run's
     /// Blackboard. Questions deliberately carry no unverified factual claim.
     BlackboardPost {
@@ -391,7 +433,10 @@ pub enum Overlay {
     /// so the growing feature set stays reachable without consuming a single-key
     /// binding each. `query` is the live filter; `selected` indexes the filtered
     /// results (reset to 0 whenever the query changes). Opened with `/`.
-    Palette { query: String, selected: usize },
+    Palette {
+        query: String,
+        selected: usize,
+    },
     /// Host-owned council creation wizard. It selects only configured model
     /// profiles; persistence and final validation happen in the CLI harness.
     CouncilBuilder(CouncilBuilderState),
@@ -410,10 +455,15 @@ pub enum Overlay {
     /// buffer for what the focused council should deliberate. Submitting
     /// emits `Intent::RunCouncil` and returns to the browser, which shows
     /// progress as it streams back until the host-driven run completes.
-    CouncilRunObjective { name: String, buffer: String },
+    CouncilRunObjective {
+        name: String,
+        buffer: String,
+    },
     /// Confirm removal of a council definition (`d` from the browser). Its
     /// prior saved run reports remain on disk — only the definition goes.
-    ConfirmCouncilDelete { name: String },
+    ConfirmCouncilDelete {
+        name: String,
+    },
     /// The Docs Studio block-edit prompt (Phase 4 STEP 4.3 client wiring): a
     /// single-line buffer for the text to insert into the focused block. On submit
     /// the reducer acquires the block's edit lease and, once granted, sends the
@@ -435,13 +485,21 @@ pub enum Overlay {
     /// The Docs Studio new-document prompt: a single-line title buffer. Submit
     /// sends `CreateDocument` (rubric #4 — before this the Docs Studio browsed a
     /// set nothing could populate).
-    DocNew { buffer: String },
+    DocNew {
+        buffer: String,
+    },
     /// The Docs Studio new-block prompt: text for a paragraph inserted directly
     /// below the focused block (or at the top of an empty document).
-    DocInsert { index: u32, buffer: String },
+    DocInsert {
+        index: u32,
+        buffer: String,
+    },
     /// Confirm deleting the focused block. Destructive and un-undoable from the
     /// TUI, so it never fires straight off a keypress.
-    DocDeleteConfirm { block_id: String, label: String },
+    DocDeleteConfirm {
+        block_id: String,
+        label: String,
+    },
     /// Step 1 of publishing the focused document: which of the three publish
     /// targets it is heading for (outcome 18 F10). `selected` indexes
     /// [`DOC_PUBLISH_TARGETS`]. The daemon has always supported all three and
@@ -483,7 +541,11 @@ pub enum Overlay {
     /// Marks the model serving the active run as current; `Enter` stages the
     /// focused row on [`AppState::pending_model`] (advisory only this task —
     /// MP2 wires it to actually pin the next run's model).
-    ModelPicker { query: String, selected: usize },
+    ModelPicker {
+        query: String,
+        selected: usize,
+    },
+    ModelContextEdit(ModelContextEdit),
     /// Host-owned confirmation for removing one configured model. The picker
     /// filter/cursor travel with the prompt so `n`/`Esc`, success, and failure
     /// all return to the same browsing context.
@@ -500,7 +562,10 @@ pub enum Overlay {
     /// (reset to 0 whenever the query changes) — the same shape as
     /// [`Overlay::ModelPicker`]. `Enter` (or `Tab`) begins the add-model flow
     /// for the focused provider (model-discovery).
-    ProviderPicker { query: String, selected: usize },
+    ProviderPicker {
+        query: String,
+        selected: usize,
+    },
     /// Explicit consent for Codypendent's pinned Antigravity community bridge.
     /// Google does not provide this ACP server and the bridge project warns of
     /// possible Terms/account risk. The originating picker state is retained so
@@ -519,14 +584,20 @@ pub enum Overlay {
     /// the query changes) — the same shape as [`Overlay::ModelPicker`].
     /// `Enter` sets [`AppState::default_mode`]; the current default is marked
     /// in the list.
-    ModePicker { query: String, selected: usize },
+    ModePicker {
+        query: String,
+        selected: usize,
+    },
     /// The theme picker, opened from the command palette's `/theme` entry: the
     /// seven built-in variants plus any data-only packs the CLI loaded at boot
     /// ([`AppState::themes`]). The same filter/selection shape as
     /// [`Overlay::ModePicker`]; moving the cursor previews the focused theme
     /// across the WHOLE shell (see [`AppState::effective_theme`]), and `Enter`
     /// keeps it and asks the harness to persist it.
-    ThemePicker { query: String, selected: usize },
+    ThemePicker {
+        query: String,
+        selected: usize,
+    },
     /// Add-model flow, free-text fallback (step 2): the provider-side model name,
     /// for the catalog provider chosen in step 1 (`provider_id`). `requires_key`
     /// was read from that provider's card. `api_key`:
@@ -595,7 +666,10 @@ pub enum Overlay {
     /// the query changes) — the same shape as [`Overlay::ModePicker`]. `Enter`
     /// opens the masked set/replace prompt; `Delete` on a row with a stored key
     /// opens the remove confirm.
-    ApiKeys { query: String, selected: usize },
+    ApiKeys {
+        query: String,
+        selected: usize,
+    },
     /// The `/keys` set/replace prompt (D1): a masked single-line buffer for the
     /// key being saved against `target`. `buffer` is the redacting [`SecretKey`]
     /// newtype (masked in render, redacted in `Debug`). On submit, emits
@@ -608,7 +682,9 @@ pub enum Overlay {
     /// The `/keys` remove confirmation (D1): `y`/`Enter` emits
     /// [`Intent::RemoveApiKey`]; `n`/`Esc` dismisses. Opened by `Delete` on a row
     /// whose status is [`KeyStatus::Stored`].
-    ApiKeyRemoveConfirm { target: KeyTarget },
+    ApiKeyRemoveConfirm {
+        target: KeyTarget,
+    },
 
     /// Local models: browse the Unsloth GGUF catalog, step 1 of 4 — a
     /// fuzzy-filterable list of repos fetched from the Hugging Face Hub,
@@ -716,7 +792,7 @@ pub struct ToolCard {
     /// The approval this proposal is gated on, if any.
     pub approval_id: Option<ApprovalId>,
     /// Inline output preview text for completed tools (Action 3).
-    pub output_preview: Option<String>,
+    pub output_preview: Option<ToolOutputPreview>,
     /// Whether the card is expanded to show detail.
     pub expanded: bool,
 }
@@ -732,6 +808,181 @@ pub struct PatchSummary {
     pub preview: String,
     pub preview_truncated: bool,
     pub expanded: bool,
+    /// Client-only section of the bounded preview being reviewed.
+    pub review: Option<PatchReview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchReview {
+    pub start: usize,
+    pub end: usize,
+    pub label: String,
+}
+
+impl PatchSummary {
+    /// Exact source location within the currently selected preview section.
+    /// Read only diff metadata, never paths or line-like text in hunk content.
+    pub fn reviewed_source(&self) -> Result<(String, u32), &'static str> {
+        let lines: Vec<_> = self.preview.lines().collect();
+        let selected = self.review.as_ref().map_or(0, |review| review.start);
+        let start = lines
+            .iter()
+            .enumerate()
+            .take(selected.saturating_add(1))
+            .filter(|(_, line)| line.starts_with("diff --git "))
+            .map(|(index, _)| index)
+            .next_back()
+            .unwrap_or(0);
+        let end = lines
+            .iter()
+            .enumerate()
+            .skip(start.saturating_add(1))
+            .find(|(_, line)| line.starts_with("diff --git "))
+            .map_or(lines.len(), |(index, _)| index);
+        let section = lines
+            .get(start..end)
+            .ok_or("Choose a patch file or hunk first")?;
+        let metadata: Vec<_> = section
+            .iter()
+            .copied()
+            .take_while(|line| !line.starts_with("@@ "))
+            .collect();
+        let path = metadata.iter().find_map(|line| line.strip_prefix("+++ "));
+        if path == Some("/dev/null")
+            || metadata
+                .iter()
+                .any(|line| line.starts_with("deleted file mode "))
+        {
+            return Err("This file was deleted; there is no current source file to open");
+        }
+        let raw = path.or_else(|| {
+            metadata
+                .iter()
+                .find_map(|line| line.strip_prefix("rename to "))
+        });
+        let file = if let Some(raw) = raw {
+            // Unified diff uses TAB to separate a path from a timestamp; Git
+            // also leaves that separator after an unquoted name with spaces.
+            let raw = raw.split('\t').next().unwrap_or(raw);
+            // Git quotes unusual names. JSON handles common escapes; octal
+            // names are refused rather than opening a different source file.
+            let decoded = if raw.starts_with('"') {
+                serde_json::from_str::<String>(raw).map_err(|_| {
+                    "This quoted diff path cannot be opened; use the IDE file browser"
+                })?
+            } else {
+                raw.to_owned()
+            };
+            if path.is_some() {
+                decoded.strip_prefix("b/").unwrap_or(&decoded).to_owned()
+            } else {
+                decoded
+            }
+        } else {
+            // Binary/mode-only entries lack +++ metadata. Match the complete
+            // canonical diff header against the daemon's changed-file list.
+            let header = section.first().copied().unwrap_or("");
+            self.files
+                .iter()
+                .find(|file| header == format!("diff --git a/{file} b/{file}"))
+                .cloned()
+                .ok_or("This patch preview has no source location to open")?
+        };
+        if file.is_empty()
+            || file.contains('\\')
+            || file.chars().any(char::is_control)
+            || std::path::Path::new(&file)
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err("The patch path must stay inside the reviewed checkout");
+        }
+        let hunk = if lines
+            .get(selected)
+            .is_some_and(|line| line.starts_with("@@ "))
+        {
+            lines.get(selected).copied()
+        } else {
+            section.iter().copied().find(|line| line.starts_with("@@ "))
+        };
+        let line = match hunk {
+            Some(hunk) => hunk
+                .split_whitespace()
+                .nth(2)
+                .and_then(|range| range.strip_prefix('+'))
+                .and_then(|range| range.split(',').next())
+                .and_then(|line| line.parse::<u32>().ok())
+                .map(|line| line.max(1))
+                .ok_or("The selected hunk has no valid source line")?,
+            None => 1,
+        };
+        Ok((file, line))
+    }
+
+    /// Scan the existing preview only on a navigation key, never the artifact.
+    pub fn navigate(&mut self, forward: bool, files: bool) {
+        let lines: Vec<_> = self.preview.lines().collect();
+        let file_starts: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| line.starts_with("diff --git ").then_some(i))
+            .collect();
+        let starts: Vec<_> = if files {
+            if file_starts.is_empty() && !lines.is_empty() {
+                vec![0]
+            } else {
+                file_starts.clone()
+            }
+        } else {
+            lines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, line)| line.starts_with("@@ ").then_some(i))
+                .collect()
+        };
+        let Some(&first) = starts.first() else {
+            return;
+        };
+        let start = match self.review.as_ref().map(|review| review.start) {
+            None => first,
+            Some(current) if forward => starts
+                .iter()
+                .copied()
+                .find(|&i| i > current)
+                .unwrap_or(*starts.last().unwrap()),
+            Some(current) => starts
+                .iter()
+                .copied()
+                .rev()
+                .find(|&i| i < current)
+                .unwrap_or(first),
+        };
+        let end = starts
+            .iter()
+            .chain(file_starts.iter())
+            .copied()
+            .filter(|&i| i > start)
+            .min()
+            .unwrap_or(lines.len());
+        let file = file_starts
+            .iter()
+            .copied()
+            .rev()
+            .find(|&i| i <= start)
+            .and_then(|i| lines[i].strip_prefix("diff --git "))
+            .unwrap_or_else(|| self.files.first().map(String::as_str).unwrap_or("patch"));
+        let index = starts.iter().position(|&i| i == start).unwrap_or(0) + 1;
+        self.review = Some(PatchReview {
+            start,
+            end,
+            label: format!(
+                "{} {index}/{} · {file}",
+                if files { "File" } else { "Hunk" },
+                starts.len()
+            ),
+        });
+        self.expanded = true;
+    }
 }
 
 /// One entry in a run's transcript. Streaming model text is coalesced into a
@@ -746,6 +997,7 @@ pub enum TranscriptEntry {
     Model {
         text: String,
         rendered: Option<Vec<crate::markdown::RichLine>>,
+        model: Option<ModelId>,
     },
     /// A tool card (boxed: it is by far the largest variant).
     Tool(Box<ToolCard>),
@@ -775,7 +1027,11 @@ pub enum TranscriptEntry {
     /// the answer. Kept in transcript position rather than swept into
     /// [`Self::Backstage`], so it is visible WHERE the model thought — one dim
     /// foldable line — instead of being pooled at the top of the run.
-    Reasoning { text: String, expanded: bool },
+    Reasoning {
+        text: String,
+        expanded: bool,
+        model: Option<ModelId>,
+    },
     /// A note appended to the session. Long/multiline notes fold by default,
     /// mirroring [`ToolCard`]/[`PatchSummary`]; `expanded` is client-only view
     /// state — it is never part of the `NoteAppended` wire event.
@@ -811,6 +1067,14 @@ pub enum TranscriptEntry {
 pub(crate) const NOTE_INLINE_LINE_THRESHOLD: usize = 2;
 
 impl TranscriptEntry {
+    #[must_use]
+    pub fn response_model(&self) -> Option<&ModelId> {
+        match self {
+            Self::Model { model, .. } | Self::Reasoning { model, .. } => model.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Whether this entry renders a collapsible head — a tool card, a patch
     /// diff, the backstage fold, a long note, or a failed run's raw error
     /// chain. The single source of truth for RULE 3 parity here: the renderer
@@ -833,226 +1097,7 @@ impl TranscriptEntry {
     }
 }
 
-/// Remove terminal-control payloads and credential-shaped values from an
-/// untrusted provider/agent error before it is rendered, announced, or copied.
-/// The original event remains in the durable daemon ledger; the client surface
-/// deliberately projects only this bounded, safe explanation.
-#[must_use]
-/// Quotes that actually terminate a JSON string value.
-///
-/// A `\"` is PART of the value, not its end. Counting raw quotes stopped
-/// redaction at the first escaped one, so a compact
-/// `{"Authorization":"Digest username=\"u\", realm=\"r\", response=\"secret\""}`
-/// kept its realm and response on screen.
-fn unescaped_quotes(text: &str) -> usize {
-    let mut count = 0;
-    let mut backslashes = 0_usize;
-    for character in text.chars() {
-        match character {
-            '\\' => {
-                backslashes += 1;
-                continue;
-            }
-            '"' if backslashes.is_multiple_of(2) => count += 1,
-            _ => {}
-        }
-        backslashes = 0;
-    }
-    count
-}
-
-/// Whether `text` holds a quote that ends a JSON string value.
-fn has_unescaped_quote(text: &str) -> bool {
-    unescaped_quotes(text) > 0
-}
-
-pub(crate) fn sanitize_failure_text(raw: &str) -> String {
-    const MAX_CHARS: usize = 2_048;
-    let cleaned: String = raw
-        .chars()
-        .filter(|character| {
-            matches!(character, '\n' | '\t')
-                || (!character.is_control()
-                    && !matches!(
-                        character,
-                        '\u{061c}'
-                            | '\u{200e}'
-                            | '\u{200f}'
-                            | '\u{202a}'..='\u{202e}'
-                            | '\u{2066}'..='\u{2069}'
-                    ))
-        })
-        .take(MAX_CHARS)
-        .collect();
-    /// Header names whose value is a credential, for the compact `Name:value`
-    /// form where the value shares the name's word.
-    const CREDENTIAL_HEADER_NAMES: [&str; 6] = [
-        "api-key", "apikey", "api_key", "token", "password", "secret",
-    ];
-
-    let mut words = Vec::new();
-    for line in cleaned.split('\n') {
-        // Per LINE, because a credential header's value ends at the newline:
-        // nothing is owed across one. `Authorization: Bearer <token>` owes two
-        // fields, `password: <value>` owes one, an open JSON value owes until
-        // its closing quote, and an `Authorization` key owes the whole rest of
-        // the line — a multi-parameter value spent a fixed budget on the scheme
-        // and the first parameter, leaving the nonce and response on screen.
-        let mut redact_following = 0_usize;
-        let mut redacting_value = false;
-        let mut redact_rest_of_line = false;
-        for word in line.split_whitespace() {
-            let lower = word.to_ascii_lowercase();
-            let credential_label = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            if redact_rest_of_line {
-                words.push("[REDACTED]".to_owned());
-                continue;
-            }
-            if redacting_value {
-                words.push("[REDACTED]".to_owned());
-                // The closing quote ends the value, and the word carrying it is
-                // the last that can hold any of the credential. Until then EVERY
-                // word is part of it: a word budget here let a long Digest value
-                // (nine parameters, more than the eight allowed) print its
-                // response. Nothing else is needed to bound this — the loop is
-                // per LINE and the input is capped at MAX_CHARS, so an
-                // unterminated value costs one line, not the message.
-                if has_unescaped_quote(word) {
-                    redacting_value = false;
-                }
-                continue;
-            }
-            if redact_following > 0 {
-                words.push("[REDACTED]".to_owned());
-                redact_following -= 1;
-                continue;
-            }
-            // The header name is the part of the label before its FIRST colon.
-            // RFC 9110's whitespace after that colon is optional, so
-            // `Authorization:Basic` is one word and comparing the whole label
-            // misses it — leaving the credential in the next word in full. A
-            // JSON key keeps its quote there (`authorization":"bearer`), so it
-            // stays with the keyword rules below and costs one word rather than
-            // the rest of the line.
-            if credential_label == "authorization"
-                || lower.ends_with("authorization:")
-                || credential_label
-                    .split_once(':')
-                    .is_some_and(|(name, _)| name.ends_with("authorization"))
-            {
-                words.push(word.to_owned());
-                redact_rest_of_line = true;
-                continue;
-            }
-            // A header written without RFC 9110's optional whitespace keeps its
-            // value in the SAME word: `X-API-Key:secret`. Every rule below
-            // redacts a FOLLOWING word, so nothing ever saw that value. The
-            // name is the part before the first colon — kept, because it is
-            // context — and everything after it goes. A JSON key holds its
-            // quote there (`"x-api-key":"abc`) and is left to the JSON rules,
-            // which redact the whole word.
-            if let Some((name, value)) = credential_label.split_once(':') {
-                if !value.is_empty()
-                    && CREDENTIAL_HEADER_NAMES
-                        .iter()
-                        .any(|keyword| name.ends_with(keyword))
-                {
-                    let cut = word.find(':').unwrap_or(word.len());
-                    words.push(format!("{}:[REDACTED]", &word[..cut]));
-                    continue;
-                }
-            }
-            if matches!(
-            credential_label,
-            "bearer" | "token" | "api_key" | "apikey" | "password" | "secret"
-        ) || lower.ends_with("api-key:")
-            // A JSON value carries spaces (`"Authorization":"Bearer abc123"`),
-            // so the word naming the key holds only the START of it and the
-            // credential is the NEXT word. Matching the label's TAIL catches
-            // that: `{"authorization":"bearer` ends with `bearer`. Redaction
-            // errs safe, so an over-eager match costs a word of context.
-            // `secret` is deliberately NOT in this tail match, only in the
-            // whole-label one above: `token=super-secret` ends with it, and
-            // that value belongs to the inline rule, which redacts it in place
-            // rather than redacting the word after it.
-            || ["bearer", "token", "api_key", "apikey", "password"]
-                .iter()
-                .any(|keyword| credential_label.ends_with(keyword))
-            {
-                words.push(word.to_owned());
-                // A passphrase is WORDS. `bearer`, `token` and the api-key
-                // spellings carry a single token by specification, so one word
-                // is the whole value and the rest of the line stays as context;
-                // `password` and `secret` label something the grammar does not
-                // bound, and redacting one word of it printed the others.
-                if ["password", "secret"]
-                    .iter()
-                    .any(|keyword| credential_label.ends_with(keyword))
-                {
-                    redact_rest_of_line = true;
-                } else {
-                    redact_following = 1;
-                }
-                continue;
-            }
-            // Tested against the LABEL as well as the raw word: a provider
-            // quoting the credential back (`invalid API key "sk-live-abcdef"`)
-            // puts a quote in front of the prefix, and nothing introduces the
-            // value, so the raw test alone printed it in full.
-            let secret_prefix = ["sk-", "ghp_", "github_pat_", "xoxb-", "xoxp-", "tvly-"]
-                .iter()
-                .any(|prefix| lower.starts_with(prefix) || credential_label.starts_with(prefix));
-            let inline_secret = ["token=", "api_key=", "apikey=", "password=", "bearer="]
-                .iter()
-                .find_map(|needle| lower.find(needle).map(|index| (needle, index)));
-            // A compact JSON body is ONE whitespace-delimited word, so the
-            // key-then-value rules above never see the value:
-            // `{"Authorization":"Bearer secret"}` has no space to split on, does
-            // not start with a known prefix, and the whole word must therefore be
-            // redacted on the key alone. `authorization` is the one that carries a
-            // live credential most often and was missing.
-            let json_secret = [
-                "\"authorization\":",
-                "\"token\":",
-                "\"access_token\":",
-                "\"refresh_token\":",
-                "\"api_key\":",
-                "\"apikey\":",
-                "\"x-api-key\":",
-                "\"secret\":",
-                "\"password\":",
-            ]
-            .iter()
-            .find_map(|needle| lower.find(needle).map(|index| index + needle.len()));
-            if secret_prefix || json_secret.is_some() {
-                words.push("[REDACTED]".to_owned());
-                if let Some(value_start) = json_secret {
-                    // An opening and a closing quote mean the value ended inside
-                    // this word. Fewer means it runs on into the next ones.
-                    if unescaped_quotes(&lower[value_start..]) < 2 {
-                        redacting_value = true;
-                    }
-                }
-            } else if let Some((needle, index)) = inline_secret {
-                let keep = index + needle.len();
-                words.push(format!("{}[REDACTED]", &word[..keep]));
-            } else {
-                words.push(word.to_owned());
-            }
-        }
-    }
-    let mut safe = words.join(" ");
-    if safe.chars().count() > MAX_CHARS {
-        safe = safe.chars().take(MAX_CHARS).collect();
-    }
-    if raw.chars().count() > MAX_CHARS {
-        if safe.chars().count() == MAX_CHARS {
-            safe.pop();
-        }
-        safe.push('…');
-    }
-    safe
-}
+pub use crate::failure::sanitize_failure_text;
 
 /// Provider/model/phase metadata projected from an ACP model id plus its
 /// sanitized error chain. Kept in state so graphical, cooked, and clipboard
@@ -1269,6 +1314,8 @@ pub struct ContextBreakdown {
     pub transcript_tokens: u64,
 }
 
+pub(crate) use crate::usage::coverage_label as usage_coverage_label;
+
 /// Everything known about one run, and its transcript.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunView {
@@ -1302,6 +1349,7 @@ pub struct RunView {
     pub completion_tokens: Option<u64>,
     /// Measured cost in USD millionths.
     pub cost_micros: Option<u64>,
+    pub usage_coverage: Option<codypendent_protocol::UsageCoverage>,
     pub disposition: Option<RunDisposition>,
     /// The launch checkpoint recorded for this run (ordinal 1, Adoption 04).
     pub launch_checkpoint: Option<CheckpointId>,
@@ -1349,6 +1397,7 @@ impl RunView {
             prompt_tokens: None,
             completion_tokens: None,
             cost_micros: None,
+            usage_coverage: None,
             disposition: None,
             launch_checkpoint: None,
             transcript: Vec::new(),
@@ -1777,6 +1826,24 @@ pub enum ModelReadiness {
     Unavailable(String),
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ProviderCatalogStatus {
+    #[default]
+    Idle,
+    Loading,
+    Failed(String),
+}
+
+impl ProviderCatalogStatus {
+    pub fn message(&self) -> Option<&'static str> {
+        match self {
+            Self::Idle => None,
+            Self::Loading => Some("Discovering installed providers…"),
+            Self::Failed(_) => Some("Provider discovery failed; /refresh-agents to retry"),
+        }
+    }
+}
+
 /// A model-picker card (MP1): one selectable model from `models.toml`,
 /// enriched with its measured profile from the `model_profiles` table when one
 /// exists. Self-contained — the TUI never depends on `codypendent-routing`;
@@ -1804,6 +1871,18 @@ pub struct ModelCard {
     /// The model's declared context window, in tokens, when a profile
     /// exists.
     pub context_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelContextEdit {
+    pub model_id: ModelId,
+    pub current: Option<u64>,
+    pub buffer: String,
+    pub cursor: usize,
+    pub query: String,
+    pub selected: usize,
+    pub return_to_picker: bool,
+    pub error: Option<String>,
 }
 
 impl ModelCard {
@@ -1845,6 +1924,38 @@ pub(crate) fn filter_models(models: &[ModelCard], query: &str) -> Vec<usize> {
         })
         .map(|(idx, _)| idx)
         .collect()
+}
+
+pub(crate) const HOSTED_AUTO_ROW: usize = usize::MAX;
+pub(crate) const HOSTED_AUTO_LABEL: &str = "Hosted Auto";
+pub(crate) const HOSTED_AUTO_DESCRIPTION: &str =
+    "Route by task difficulty. Primary attempts can retry on the stronger tier.";
+pub(crate) const HOSTED_CRITIQUE_ROW: usize = usize::MAX - 1;
+pub(crate) const HOSTED_CRITIQUE_LABEL: &str = "Hosted Critique";
+pub(crate) const HOSTED_CRITIQUE_DESCRIPTION: &str =
+    "GPT-6.2 Sol implements the task, then a different hosted model reviews the patch.";
+
+pub(crate) fn filter_run_models(
+    models: &[ModelCard],
+    query: &str,
+    mode: AgentMode,
+    hosted_critique_configured: bool,
+) -> Vec<usize> {
+    let mut matches = filter_models(models, query);
+    let needle = query.trim().to_ascii_lowercase();
+    if "hosted auto".contains(&needle)
+        || codypendent_protocol::HOSTED_AUTO_MODEL_ID.contains(&needle)
+    {
+        matches.push(HOSTED_AUTO_ROW);
+    }
+    if mode == AgentMode::Build
+        && hosted_critique_configured
+        && ("hosted critique".contains(&needle)
+            || codypendent_protocol::HOSTED_CRITIQUE_MODEL_ID.contains(&needle))
+    {
+        matches.push(HOSTED_CRITIQUE_ROW);
+    }
+    matches
 }
 
 /// Configured model rows matching a council-picker query, excluding profiles
@@ -2174,6 +2285,16 @@ impl ProviderCard {
 }
 
 impl AppState {
+    pub fn approval_mode_label(&self) -> &'static str {
+        if self.approval_mode_pending {
+            "updating"
+        } else {
+            self.approval_mode
+                .map(ApprovalMode::label)
+                .unwrap_or("unavailable")
+        }
+    }
+
     /// The probe result for a provider, when it was probed.
     #[must_use]
     pub fn local_endpoint(&self, provider_id: &str) -> Option<&LocalEndpoint> {
@@ -2473,6 +2594,7 @@ pub struct StatusProjection {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub cost_micros: Option<u64>,
+    pub usage_coverage: Option<codypendent_protocol::UsageCoverage>,
     pub worktree: Option<String>,
     pub pending_approvals: usize,
 }
@@ -2619,6 +2741,7 @@ pub struct AppState {
     pub runs: Vec<RunView>,
     /// Index into `runs` of the selected run.
     pub selected_run: usize,
+    pub tool_output_request_id: u64,
     /// A locally-issued first `StartRun` whose durable `RunStarted` has not yet
     /// folded back. While present, another empty-session submit remains
     /// editable instead of launching a duplicate run. It is cleared by a
@@ -2728,6 +2851,7 @@ pub struct AppState {
     /// normal terminal — without this the tail was simply not drawn, so the
     /// keys a user most needs to discover were the ones they could not see.
     pub help_scroll: u16,
+    pub help_query: String,
     /// Render->input geometry cache for the Help overlay (mirrors
     /// [`Self::transcript_max_scroll`]): the largest offset that still leaves
     /// the modal full, so paging cannot run off the end into blank space.
@@ -2777,6 +2901,8 @@ pub struct AppState {
     /// [`ModelCard`] by the CLI harness. Populated once at attach; the
     /// [`Overlay::ModelPicker`] browser reads it.
     pub models: Vec<ModelCard>,
+    /// Daemon-owned passive readiness for the optional Hosted Critique picker row.
+    pub hosted_critique: Option<codypendent_protocol::ModelReadiness>,
     /// Index into `models` of the focused card — kept resolved to the
     /// picker's live filtered selection by the reducer, so
     /// [`AppState::focused_model`] reads uniformly with every other
@@ -2809,6 +2935,11 @@ pub struct AppState {
     /// CLI harness. Populated once at attach; the [`Overlay::ProviderPicker`]
     /// browser reads it.
     pub providers: Vec<ProviderCard>,
+    pub provider_catalog_status: ProviderCatalogStatus,
+    pub local_context_models: Vec<(ModelId, Option<u64>)>,
+    pub model_context_saving: Option<ModelId>,
+    pub approval_mode: Option<ApprovalMode>,
+    pub approval_mode_pending: bool,
     /// Which local model servers answered a TCP probe (P12), by provider id.
     /// Empty until the harness has probed — and empty in a client that never
     /// probes — so first-run setup can say "Ollama is answering on
@@ -3032,6 +3163,7 @@ impl AppState {
             session_closed: false,
             runs: Vec::new(),
             selected_run: 0,
+            tool_output_request_id: 0,
             pending_run_start: None,
             pending_approvals: Vec::new(),
             selected_approval: 0,
@@ -3069,6 +3201,7 @@ impl AppState {
             council_result_scroll: 0,
             council_result_max_scroll: Cell::new(0),
             help_scroll: 0,
+            help_query: String::new(),
             help_max_scroll: Cell::new(0),
             approval_scroll: 0,
             approval_max_scroll: Cell::new(0),
@@ -3080,6 +3213,7 @@ impl AppState {
             kanban: Vec::new(),
             selected_card: 0,
             models: Vec::new(),
+            hosted_critique: None,
             selected_model: 0,
             pending_model: None,
             runnable_models: Vec::new(),
@@ -3087,6 +3221,11 @@ impl AppState {
             onboard_validating_since: None,
             link: Link::Connected,
             providers: Vec::new(),
+            provider_catalog_status: ProviderCatalogStatus::Idle,
+            local_context_models: Vec::new(),
+            model_context_saving: None,
+            approval_mode: None,
+            approval_mode_pending: false,
             local_endpoints: Vec::new(),
             selected_provider: 0,
             key_status: Vec::new(),
@@ -3201,11 +3340,12 @@ impl AppState {
             | Overlay::LearningEdit { .. }
             | Overlay::SessionRename { .. }
             | Overlay::AddModelId { .. }
+            | Overlay::ModelContextEdit(_)
             | Overlay::AddModelKey { .. }
             | Overlay::AddModelProviderKey { .. }
             | Overlay::ApiKeySet { .. }
             | Overlay::CouncilRunObjective { .. } => InputMode::Editing,
-            Overlay::ConfirmCancel
+            Overlay::ConfirmCancel { .. }
             | Overlay::ConfirmWorkflowCancel { .. }
             | Overlay::ApiKeyRemoveConfirm { .. }
             | Overlay::ConfirmUiPluginApprove { .. }
@@ -3244,12 +3384,12 @@ impl AppState {
             // filter), so printable keys are simply inert here.
             | Overlay::DocPublishTarget { .. }
             | Overlay::AddModelPick { .. } => InputMode::Palette,
-            // The Skills / Memory / Docs / Edges / Workflow / Help browsers are
+            // The Skills / Memory / Docs / Edges / Workflow browsers are
             // navigable with the arrow/command key table, so they stay in `Normal`
             // mode. The add-model querying box is likewise non-interactive except
             // `Esc` (dismiss), so it shares this mode too.
-            Overlay::Help
-            | Overlay::Onboard {
+            Overlay::Help => InputMode::Help,
+            Overlay::Onboard {
                 step: OnboardStep::Validating { .. },
             }
             | Overlay::Issues
@@ -3322,7 +3462,7 @@ impl AppState {
     }
 
     /// Whether the selected run is still live — i.e. a composer message should
-    /// *steer* it rather than start a fresh run. `false` when no run is selected
+    /// queue a follow-up rather than start a fresh run. `false` when no run is selected
     /// or the selected run has reached a terminal state.
     #[must_use]
     pub fn selected_run_is_active(&self) -> bool {
@@ -3490,6 +3630,21 @@ impl AppState {
         self.models.get(self.selected_model)
     }
 
+    pub fn clamp_model_picker_selection(&mut self) {
+        if let Overlay::ModelPicker { query, selected } = &mut self.overlay {
+            let matches = filter_run_models(
+                &self.models,
+                query,
+                self.default_mode,
+                self.hosted_critique.is_some(),
+            );
+            *selected = (*selected).min(matches.len().saturating_sub(1));
+            self.selected_model = matches.get(*selected).copied().unwrap_or(0);
+        } else {
+            self.selected_model = self.selected_model.min(self.models.len().saturating_sub(1));
+        }
+    }
+
     /// Why a configured model cannot be removed yet, if it is still part of
     /// live session routing. Deletion is intentionally limited to the
     /// configured [`ModelCard`] projection; provider-catalog rows never enter
@@ -3535,6 +3690,7 @@ impl AppState {
             prompt_tokens: run.and_then(|r| r.prompt_tokens),
             completion_tokens: run.and_then(|r| r.completion_tokens),
             cost_micros: run.and_then(|r| r.cost_micros),
+            usage_coverage: run.and_then(|r| r.usage_coverage),
             worktree: run.and_then(|r| r.worktree.clone()),
             pending_approvals: self.pending_approvals.len(),
         }
@@ -3694,14 +3850,20 @@ impl AppState {
     /// Sanitized on the same terms: reasoning is model-controlled text reaching
     /// a terminal, so the escape-injection strip applies to it no less than to
     /// a reply.
-    pub(crate) fn append_reasoning_text(run: &mut RunView, text: &str, at: DateTime<Utc>) {
+    pub(crate) fn append_reasoning_text(
+        run: &mut RunView,
+        text: &str,
+        model: Option<ModelId>,
+        at: DateTime<Utc>,
+    ) {
         let text = crate::remote_ui::sanitize_terminal_text(text);
         if let Some(TranscriptEntry::Reasoning {
             text: existing,
             expanded: _,
+            model: existing_model,
         }) = run.transcript.last_mut()
         {
-            if existing.len() + text.len() <= MAX_MODEL_ENTRY_BYTES {
+            if *existing_model == model && existing.len() + text.len() <= MAX_MODEL_ENTRY_BYTES {
                 existing.push_str(&text);
                 return;
             }
@@ -3711,23 +3873,30 @@ impl AppState {
             TranscriptEntry::Reasoning {
                 text,
                 expanded: false,
+                model,
             },
             at,
         );
     }
 
-    pub(crate) fn append_model_text(run: &mut RunView, text: &str, at: DateTime<Utc>) {
+    pub(crate) fn append_model_text(
+        run: &mut RunView,
+        text: &str,
+        model: Option<ModelId>,
+        at: DateTime<Utc>,
+    ) {
         let text = crate::remote_ui::sanitize_terminal_text(text);
         if let Some(TranscriptEntry::Model {
             text: existing,
             rendered,
+            model: existing_model,
         }) = run.transcript.last_mut()
         {
             // Bound one coalesced model entry: an hours-long stream must not grow
             // a single String without limit (the full text is in the ledger; the
             // transcript is a view). Past the cap, start a fresh entry so the
             // entry-count cap in `push_entry` takes over.
-            if existing.len() + text.len() <= MAX_MODEL_ENTRY_BYTES {
+            if *existing_model == model && existing.len() + text.len() <= MAX_MODEL_ENTRY_BYTES {
                 existing.push_str(&text);
                 // The only entry that receives appends is the never-finalized
                 // streaming tail; keep its cache empty so it renders plain.
@@ -3740,6 +3909,7 @@ impl AppState {
             TranscriptEntry::Model {
                 text,
                 rendered: None,
+                model,
             },
             at,
         );

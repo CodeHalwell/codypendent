@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use codypendent_protocol::{
     UiActionResult, UiCapabilities, UiCapabilitySelection, UiDispose, UiDocumentId, UiEvent,
     UiHardLimits, UiHotReload, UiProjectionUpdate, UiProtocolVersion, UiResyncRequest, UiRevision,
-    UiViewport, UiWireMessage, UI_WORKER_MESSAGE_BURST, UI_WORKER_MESSAGE_RATE_PER_SECOND,
+    UiTheme, UiViewport, UiWireMessage, UI_WORKER_MESSAGE_BURST, UI_WORKER_MESSAGE_RATE_PER_SECOND,
 };
 use codypendent_sandbox::{
     checksum_of, enforcing_executor, sanitize_untrusted, CapabilitySet, InstalledPlugin,
@@ -61,6 +61,9 @@ const UI_WORKER_CPU_SECONDS: u64 = 300;
 /// for a day crosses it as a matter of course. Raised for the same reason as
 /// the clock above — the bound should end a runaway, not a long session.
 const UI_WORKER_OUTPUT_MB: u64 = 256;
+
+// V8 reserves address ranges independently of the resident memory it uses.
+const NODE_LINUX_ADDRESS_SPACE_HEADROOM_MB: u64 = 2048;
 
 /// The wall clock a `ui-component` worker runs under, given what its manifest
 /// declared.
@@ -1157,13 +1160,19 @@ impl UiWorkerSupervisor {
         // every file digest are checked again immediately before sandbox setup.
         launch.revalidate_package()?;
         let admission = self.try_admit(launch.memory_limit_mb)?;
+        let mut process_profile = launch.profile.clone();
+        if cfg!(target_os = "linux") {
+            process_profile.memory_mb = process_profile
+                .memory_mb
+                .saturating_add(NODE_LINUX_ADDRESS_SPACE_HEADROOM_MB);
+        }
         let spec = self
             .executor
-            .prepare_interactive(&launch.profile, &launch.command)?;
+            .prepare_interactive(&process_profile, &launch.command)?;
         let child = spawn_sandboxed(
             &spec,
             self.resource_launcher.as_deref(),
-            launch.memory_limit_mb,
+            process_profile.memory_mb,
             launch.cpu_limit_seconds,
         )?;
         let health = WorkerHealth {
@@ -1364,7 +1373,7 @@ fn trusted_launcher_file(path: &Path) -> bool {
 fn spawn_sandboxed(
     spec: &SandboxProcessSpec,
     resource_launcher: Option<&Path>,
-    memory_limit_mb: u64,
+    address_space_limit_mb: u64,
     cpu_limit_seconds: u64,
 ) -> Result<Child, UiWorkerError> {
     let Some((program, arguments)) = spec.argv().split_first() else {
@@ -1373,7 +1382,7 @@ fn spawn_sandboxed(
         ));
     };
     let resource_launcher = resource_launcher.ok_or(UiWorkerError::ResourceLauncherUnavailable)?;
-    let memory_bytes = memory_limit_mb.saturating_mul(1024 * 1024);
+    let memory_bytes = address_space_limit_mb.saturating_mul(1024 * 1024);
     let mut command = Command::new(resource_launcher);
     command
         .arg("--memory-bytes")
@@ -1613,6 +1622,32 @@ fn parse_ps_cpu_time(value: &str) -> Option<u64> {
 /// scan.
 type ProcessTable = HashMap<u32, (u64, u64)>;
 
+struct ProcUsage {
+    parent: u32,
+    group: u32,
+    rss_kib: u64,
+    cpu_seconds: u64,
+}
+
+fn proc_group_usage(processes: &HashMap<u32, ProcUsage>) -> ProcessTable {
+    let mut table = ProcessTable::new();
+    for process in processes.values() {
+        let mut groups = Vec::new();
+        // Bubblewrap keeps a parent in the original group and starts a new
+        // session for the sandbox. Include that child's usage in both groups.
+        let ancestors = std::iter::successors(Some(process), |entry| processes.get(&entry.parent));
+        for entry in ancestors.take(processes.len()) {
+            if !groups.contains(&entry.group) {
+                groups.push(entry.group);
+                let total = table.entry(entry.group).or_default();
+                total.0 = total.0.saturating_add(process.rss_kib);
+                total.1 = total.1.saturating_add(process.cpu_seconds);
+            }
+        }
+    }
+    table
+}
+
 /// Sampling failed. Carried as a plain marker rather than `std::io::Error` so a
 /// snapshot can be broadcast to every watcher; the watchers only need to know
 /// that accounting is gone, which is fail-closed on its own.
@@ -1635,7 +1670,7 @@ type ProcessSnapshot = Result<Arc<ProcessTable>, SamplingFailed>;
 /// 4 KiB on a 16 KiB-page kernel under-reports memory by 4x — an error in the
 /// direction that lets a worker over its limit keep running.
 fn sample_process_table_procfs() -> std::io::Result<ProcessTable> {
-    let mut table = ProcessTable::new();
+    let mut processes = HashMap::new();
     for entry in std::fs::read_dir("/proc")? {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
@@ -1653,7 +1688,10 @@ fn sample_process_table_procfs() -> std::io::Result<ProcessTable> {
         };
         let fields = rest.split_whitespace().collect::<Vec<_>>();
         let field = |one_based: usize| fields.get(one_based - 3).copied();
-        let Some(group) = field(5).and_then(|value| value.parse::<u32>().ok()) else {
+        let (Some(parent), Some(group)) = (
+            field(4).and_then(|value| value.parse::<u32>().ok()),
+            field(5).and_then(|value| value.parse::<u32>().ok()),
+        ) else {
             continue;
         };
         let (Some(utime), Some(stime)) = (
@@ -1679,11 +1717,17 @@ fn sample_process_table_procfs() -> std::io::Result<ProcessTable> {
                 })
             })
             .unwrap_or(0);
-        let slot = table.entry(group).or_insert((0, 0));
-        slot.0 = slot.0.saturating_add(rss_kib);
-        slot.1 = slot.1.saturating_add(cpu_seconds);
+        processes.insert(
+            pid,
+            ProcUsage {
+                parent,
+                group,
+                rss_kib,
+                cpu_seconds,
+            },
+        );
     }
-    Ok(table)
+    Ok(proc_group_usage(&processes))
 }
 
 /// Read the process table by running `ps` once.
@@ -1834,12 +1878,6 @@ impl ProcessSampleSubscription {
         }
         Self { snapshots }
     }
-
-    /// The next sample taken after this call. `None` once the sampler is gone.
-    async fn next(&mut self) -> Option<ProcessSnapshot> {
-        self.snapshots.changed().await.ok()?;
-        self.snapshots.borrow_and_update().clone()
-    }
 }
 
 impl Drop for ProcessSampleSubscription {
@@ -1866,15 +1904,39 @@ async fn watch_process_resources(
     cpu_limit_seconds: u64,
     violation: Arc<Mutex<Option<ResourceViolation>>>,
 ) {
-    let memory_limit_kib = memory_limit_mb.saturating_mul(1_024);
     let mut samples = ProcessSampleSubscription::new();
+    watch_process_resource_samples(
+        process_group,
+        memory_limit_mb,
+        cpu_limit_seconds,
+        violation,
+        &mut samples.snapshots,
+    )
+    .await;
+}
+
+// Keep the subscription alive in the caller while applying the same watchdog
+// decisions to its stream. Tests can supply a failed/closed stream without
+// stopping the shared sampler or interfering with other workers.
+async fn watch_process_resource_samples(
+    process_group: u32,
+    memory_limit_mb: u64,
+    cpu_limit_seconds: u64,
+    violation: Arc<Mutex<Option<ResourceViolation>>>,
+    snapshots: &mut tokio::sync::watch::Receiver<Option<ProcessSnapshot>>,
+) {
+    let memory_limit_kib = memory_limit_mb.saturating_mul(1_024);
     loop {
         // A sample that never arrives is a lost accounting mechanism too — the
         // one shape a shared sampler could add that a private timer could not,
         // so it is bounded rather than waited on forever. Bounded generously:
         // see `PROCESS_SAMPLE_STALL_TIMEOUT` for why a late sample must not be
         // read as a dead one.
-        let sample = timeout(PROCESS_SAMPLE_STALL_TIMEOUT, samples.next()).await;
+        let sample = timeout(PROCESS_SAMPLE_STALL_TIMEOUT, async {
+            snapshots.changed().await.ok()?;
+            snapshots.borrow_and_update().clone()
+        })
+        .await;
         let (rss_kib, cpu_seconds) = match sample {
             Ok(Some(Ok(table))) => match table.get(&process_group) {
                 Some(sample) => *sample,
@@ -2423,6 +2485,15 @@ impl UiWorker {
     pub async fn update_viewport(&mut self, viewport: UiViewport) -> Result<(), UiWorkerError> {
         let mut message = wire_message("viewport", self.next_message_id("viewport"));
         message.viewport = Some(viewport);
+        self.write(message).await
+    }
+
+    /// Deliver the trusted host theme. The broker replays the session theme to
+    /// every producer on subscription, so a bridge that cannot forward it dies
+    /// on its first frame.
+    pub async fn update_theme(&mut self, theme: UiTheme) -> Result<(), UiWorkerError> {
+        let mut message = wire_message("theme", self.next_message_id("theme"));
+        message.theme = Some(theme);
         self.write(message).await
     }
 
@@ -3587,6 +3658,34 @@ targets = ["shared"]
     }
 
     #[test]
+    fn proc_usage_includes_the_sandbox_session_once_in_its_launcher_group() {
+        let processes = [
+            (10, 1, 10, 1),
+            (11, 10, 10, 2),
+            (20, 11, 20, 3),
+            (21, 20, 20, 4),
+            (30, 1, 30, 5),
+        ]
+        .into_iter()
+        .map(|(pid, parent, group, usage)| {
+            (
+                pid,
+                ProcUsage {
+                    parent,
+                    group,
+                    rss_kib: usage,
+                    cpu_seconds: usage,
+                },
+            )
+        })
+        .collect();
+        let table = proc_group_usage(&processes);
+        assert_eq!(table[&10], (10, 10));
+        assert_eq!(table[&20], (7, 7));
+        assert_eq!(table[&30], (5, 5));
+    }
+
+    #[test]
     fn process_cpu_accounting_parses_linux_and_macos_formats() {
         assert_eq!(parse_ps_cpu_time("00:01:02"), Some(62));
         assert_eq!(parse_ps_cpu_time("1:02.75"), Some(62));
@@ -3633,6 +3732,120 @@ targets = ["shared"]
             scans <= 4,
             "eight watchdogs over two intervals must not cost eight scans; saw {scans}"
         );
+    }
+
+    #[cfg(unix)]
+    async fn spawn_resident_watchdog_fixture() -> Child {
+        use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+        // Re-enter only the helper arm of the memory regression in a fresh
+        // executable. No external Node/Python installation or test-process
+        // resource limits are involved, and the child owns a new process group.
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "runtime::tests::watchdog_kills_an_over_budget_process_group",
+                "--nocapture",
+            ])
+            .env("CODY_UI_WATCHDOG_TEST_CHILD", "resident")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn owned watchdog fixture");
+        let mut lines = BufReader::new(child.stdout.take().expect("fixture stdout")).lines();
+        timeout(Duration::from_secs(15), async {
+            while let Some(line) = lines.next_line().await.expect("read fixture readiness") {
+                if line.ends_with("watchdog fixture ready") {
+                    return;
+                }
+            }
+            panic!("watchdog fixture exited before allocating resident memory");
+        })
+        .await
+        .expect("watchdog fixture becomes ready");
+        child
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watchdog_kills_an_over_budget_process_group() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        if std::env::var_os("CODY_UI_WATCHDOG_TEST_CHILD").as_deref()
+            == Some(std::ffi::OsStr::new("resident"))
+        {
+            // Touch every page and keep it live beyond the watchdog's deadline.
+            let resident = vec![0xabu8; 8 * 1024 * 1024];
+            std::hint::black_box(&resident);
+            println!("watchdog fixture ready");
+            std::io::Write::flush(&mut std::io::stdout()).expect("flush fixture readiness");
+            std::thread::sleep(Duration::from_secs(60));
+            std::hint::black_box(resident);
+            return;
+        }
+
+        let mut child = spawn_resident_watchdog_fixture().await;
+        let group = child.id().expect("live owned process group");
+        let violation = Arc::new(Mutex::new(None));
+        // This uses the real shared process sampler and RSS, not a fabricated
+        // over-budget table. The child has touched 8 MiB against a 1 MiB cap.
+        timeout(
+            Duration::from_secs(15),
+            watch_process_resources(group, 1, u64::MAX, Arc::clone(&violation)),
+        )
+        .await
+        .expect("memory watchdog reaches a verdict");
+        let status = timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("watchdog kills its owned process group")
+            .expect("reap watchdog fixture");
+        assert_eq!(status.signal(), Some(9), "watchdog must issue SIGKILL");
+        assert_eq!(
+            *violation.lock().unwrap(),
+            Some(ResourceViolation::Memory { limit_mb: 1 })
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watchdog_kills_its_process_group_when_accounting_fails() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        for closed in [false, true] {
+            let mut child = spawn_resident_watchdog_fixture().await;
+            let group = child.id().expect("live owned process group");
+            let violation = Arc::new(Mutex::new(None));
+            let (publisher, mut snapshots) = tokio::sync::watch::channel(None);
+            if closed {
+                drop(publisher);
+            } else {
+                publisher.send(Some(Err(SamplingFailed))).unwrap();
+            }
+            timeout(
+                Duration::from_secs(5),
+                watch_process_resource_samples(
+                    group,
+                    u64::MAX,
+                    u64::MAX,
+                    Arc::clone(&violation),
+                    &mut snapshots,
+                ),
+            )
+            .await
+            .expect("failed or closed accounting fails immediately");
+            let status = timeout(Duration::from_secs(5), child.wait())
+                .await
+                .expect("accounting failure kills its owned process group")
+                .expect("reap watchdog fixture");
+            assert_eq!(status.signal(), Some(9), "watchdog must issue SIGKILL");
+            assert_eq!(
+                *violation.lock().unwrap(),
+                Some(ResourceViolation::AccountingUnavailable)
+            );
+        }
     }
 
     #[test]

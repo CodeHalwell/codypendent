@@ -16,7 +16,7 @@ use codypendent_knowledge::{
     Publication, PublishTarget as KnowledgePublishTarget, Registry, RetrievalConfig,
     RetrievalIndexes, RetrievalQuery, RiskClass, Scope,
 };
-use codypendent_protocol::discovery::RuntimePaths;
+use codypendent_protocol::discovery::{RuntimePaths, RuntimeProduct};
 use codypendent_protocol::{
     AgentMode, ApprovalDecision, ApprovalScope, ClientRole, CommandBody, CommandId, DaemonStatus,
     DocumentId, ModelId, Payload, PromotionAction, SessionId, Subscription, WorkflowEvent,
@@ -25,7 +25,7 @@ use codypendent_protocol::{
 
 use crate::client;
 use crate::connection::Connection;
-use crate::stream::{self, RunExit};
+use crate::stream::{self, OutputFormat, RunExit};
 
 /// Outcome of making sure a daemon is listening: either one already was, or
 /// this call spawned and waited for one. Shared by the human-facing
@@ -453,12 +453,14 @@ pub async fn run(
     model: Option<String>,
     jsonl: bool,
 ) -> anyhow::Result<i32> {
-    if !jsonl {
-        anyhow::bail!(
-            "codypendent run currently requires --jsonl; interactive TUI attach \
-             lands in a later build step"
-        );
+    if objective.trim().is_empty() {
+        anyhow::bail!("the objective cannot be blank; pass a prompt or --objective");
     }
+    let format = if jsonl {
+        OutputFormat::Jsonl
+    } else {
+        OutputFormat::Text
+    };
     let repo = repo.canonicalize().with_context(|| {
         format!(
             "--repo {}: not a valid, accessible directory",
@@ -498,7 +500,7 @@ pub async fn run(
     // stream silently read as killing the run. 130 is the interrupted exit
     // code the stream contract already uses for a cancelled run.
     tokio::select! {
-        result = run_over_connection(&mut conn, objective, mode, &repository, model, &mut stdout) => {
+        result = run_over_connection_with_format(&mut conn, objective, mode, &repository, model, &mut stdout, format) => {
             Ok(result?.exit_code())
         }
         _ = tokio::signal::ctrl_c() => {
@@ -523,6 +525,28 @@ pub async fn run_over_connection<W: Write>(
     repository: &str,
     model: Option<ModelId>,
     out: &mut W,
+) -> anyhow::Result<RunExit> {
+    run_over_connection_with_format(
+        conn,
+        objective,
+        mode,
+        repository,
+        model,
+        out,
+        OutputFormat::Jsonl,
+    )
+    .await
+}
+
+/// The run lifecycle is identical for plain answers and JSONL events.
+pub async fn run_over_connection_with_format<W: Write>(
+    conn: &mut Connection,
+    objective: String,
+    mode: AgentMode,
+    repository: &str,
+    model: Option<ModelId>,
+    out: &mut W,
+    format: OutputFormat,
 ) -> anyhow::Result<RunExit> {
     let hello = conn
         .handshake("codypendent", env!("CARGO_PKG_VERSION"), None)
@@ -584,7 +608,11 @@ pub async fn run_over_connection<W: Write>(
         })
         .await?;
     let catchup = expect_catchup(attach_reply)?;
-    stream::replay_catchup(out, conn.client_id(), session_id, catchup)?;
+    if format == OutputFormat::Jsonl {
+        stream::replay_catchup(out, conn.client_id(), session_id, catchup)?;
+    } else {
+        eprintln!("codypendent: session {session_id} (reattach: codypendent attach {session_id})");
+    }
 
     let start_reply = conn
         .send_command(CommandBody::StartRun {
@@ -613,7 +641,7 @@ pub async fn run_over_connection<W: Write>(
         _ => None,
     };
 
-    stream::stream_until_terminal(conn, out, created_run).await
+    stream::stream_until_terminal_with_format(conn, out, created_run, format).await
 }
 
 /// `codypendent attach <SESSION_ID> [--from-sequence N] --events jsonl`.
@@ -879,8 +907,9 @@ pub async fn skill_new(
 }
 
 /// `codypendent open <session> --in <ide>` (STEP 3.7). Print how the IDE should
-/// attach to the session, then best-effort launch the editor with the session in
-/// its environment. The IDE joins as a *contributor* to the SAME session — the
+/// attach to the session, then best-effort launch the editor with a validated
+/// session URI (or the existing environment contract for other editors).
+/// The IDE joins as a *contributor* to the SAME session — the
 /// run is never restarted; the daemon publishes a `ClientPresenceChanged` so the
 /// TUI shows the editor arriving. A missing editor binary is not an error: the
 /// printed instructions still let a user attach manually.
@@ -893,13 +922,21 @@ pub async fn open(
 ) -> anyhow::Result<()> {
     println!("{}", handoff_message(session_id, paths, ide_name));
 
-    // Best-effort launch. The extension reads `CODYPENDENT_SESSION` to attach to
-    // this exact session (rather than opening a fresh one).
-    let launched = std::process::Command::new(ide_binary)
-        .arg(&repo)
-        .env("CODYPENDENT_SESSION", session_id.to_string())
-        .env("CODYPENDENT_SOCKET", &paths.socket_path)
-        .spawn();
+    let mut command = if matches!(ide_binary, "code" | "cursor" | "code-insiders") {
+        // An already-running editor does not inherit a launcher's environment.
+        // Route through the extension's validated URI handler instead; it opens
+        // the checkout and confirms the session without asking for a UUID.
+        crate::editor_handoff::session_command(paths, session_id, ide_binary, &repo)?
+    } else {
+        non_uri_editor_command(
+            paths,
+            session_id,
+            ide_binary,
+            &repo,
+            RuntimeProduct::from_env()?,
+        )
+    };
+    let launched = command.spawn();
     match launched {
         Ok(_) => println!("Launched {ide_name}."),
         // A missing binary is the documented not-an-error case (the printed
@@ -917,6 +954,35 @@ pub async fn open(
         }
     }
     Ok(())
+}
+
+/// Launch an editor against the selected host's resolved paths, retaining the
+/// legacy session correlation variable without inheriting another host's state.
+fn non_uri_editor_command(
+    paths: &RuntimePaths,
+    session_id: SessionId,
+    ide_binary: &str,
+    repo: &Path,
+    product: RuntimeProduct,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(ide_binary);
+    command
+        .arg(repo)
+        .env("AGENT_RUNTIME_PRODUCT", product.namespace())
+        .env("CODYPENDENT_SESSION", session_id.to_string());
+    let prefix = product.environment_prefix();
+    command
+        .env(format!("{prefix}_DATA_DIR"), &paths.data_dir)
+        .env(format!("{prefix}_CONFIG_DIR"), &paths.config_dir)
+        .env(format!("{prefix}_SOCKET"), &paths.socket_path);
+    let other = match product {
+        RuntimeProduct::Codypendent => RuntimeProduct::SonOfAnton,
+        RuntimeProduct::SonOfAnton => RuntimeProduct::Codypendent,
+    };
+    for suffix in ["DATA_DIR", "CONFIG_DIR", "SOCKET"] {
+        command.env_remove(format!("{}_{suffix}", other.environment_prefix()));
+    }
+    command
 }
 
 /// `codypendent docs new <TITLE> [--from FILE] [--scope S]` — the CLI half of
@@ -1534,6 +1600,7 @@ pub async fn workflow_run_over_connection(
             workflow_id: None,
             inputs,
             repository,
+            expected_definition_digest: None,
         })
         .await?;
     match reply.payload {
@@ -1588,6 +1655,7 @@ pub async fn fix_ci_over_connection(
     bind_control_role(conn).await?;
     let reply = conn
         .send_command(CommandBody::StartWorkflow {
+            expected_definition_digest: None,
             manifest: String::new(),
             workflow_id: Some(codypendent_workflow::REPAIR_GITHUB_CHECK_ID.to_string()),
             inputs: serde_json::json!({ "pull_request": pr }),
@@ -1885,7 +1953,7 @@ fn render_cost(cost: &serde_json::Value) -> Option<String> {
         parts.push(format!("{tokens} tokens"));
     }
     if let Some(micros) = cost.get("cost_micros").and_then(|v| v.as_u64()) {
-        parts.push(format!("${:.4}", micros as f64 / 1_000_000.0));
+        parts.push(codypendent_tui::usage::format_cost_micros(micros));
     }
     if parts.is_empty() {
         None
@@ -2432,24 +2500,21 @@ fn plugin_diff_report(id: &str, diff: &codypendent_sandbox::PermissionDiff) -> S
     out
 }
 
-/// Resolve the trusted-publisher key store path
-/// (`<config_dir>/codypendent/trusted_publishers.toml`, the `models.toml`
-/// precedent). `CODYPENDENT_CONFIG_DIR` overrides the config root (test isolation),
-/// mirroring how `CODYPENDENT_DATA_DIR` overrides the data root.
-fn trusted_publishers_path() -> anyhow::Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("CODYPENDENT_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(dir).join("trusted_publishers.toml"));
-    }
-    let dirs = directories::ProjectDirs::from("", "", "codypendent")
-        .context("cannot determine a config directory for the current user")?;
-    Ok(dirs.config_dir().join("trusted_publishers.toml"))
+/// Resolve the trusted-publisher store within the selected host's canonical
+/// config directory, using the same resolved paths as the daemon.
+fn trusted_publishers_path(paths: &RuntimePaths) -> PathBuf {
+    paths.config_dir.join("trusted_publishers.toml")
 }
 
 /// `codypendent plugin trust add <ID> <PUBLIC_KEY_B64>` (Phase 6 STEP 6.2): record
 /// a trusted publisher's ed25519 public key so signed plugins from that publisher
 /// verify against a real key. The key is validated before it is stored.
-pub fn plugin_trust_add(id: &str, public_key_b64: &str) -> anyhow::Result<()> {
-    let path = trusted_publishers_path()?;
+pub fn plugin_trust_add(
+    paths: &RuntimePaths,
+    id: &str,
+    public_key_b64: &str,
+) -> anyhow::Result<()> {
+    let path = trusted_publishers_path(paths);
     let mut store = codypendent_sandbox::TrustedPublishers::load(&path)
         .with_context(|| format!("loading trusted-publisher store {}", path.display()))?;
     store
@@ -2464,8 +2529,8 @@ pub fn plugin_trust_add(id: &str, public_key_b64: &str) -> anyhow::Result<()> {
 
 /// `codypendent plugin trust list` (Phase 6 STEP 6.2): print the trusted
 /// publishers and their public keys.
-pub fn plugin_trust_list() -> anyhow::Result<()> {
-    let path = trusted_publishers_path()?;
+pub fn plugin_trust_list(paths: &RuntimePaths) -> anyhow::Result<()> {
+    let path = trusted_publishers_path(paths);
     let store = codypendent_sandbox::TrustedPublishers::load(&path)
         .with_context(|| format!("loading trusted-publisher store {}", path.display()))?;
     if store.is_empty() {
@@ -2509,6 +2574,7 @@ pub async fn plugin_trust_remove(paths: &RuntimePaths, id: &str) -> anyhow::Resu
 /// `plugin install` builds on (persisting the installed record is daemon-wired
 /// follow-up work).
 pub fn plugin_verify(
+    paths: &RuntimePaths,
     manifest_file: &std::path::Path,
     artifact_file: &std::path::Path,
     allow_unsigned: bool,
@@ -2517,7 +2583,7 @@ pub fn plugin_verify(
     let artifact = std::fs::read(artifact_file)
         .with_context(|| format!("reading plugin artifact {}", artifact_file.display()))?;
 
-    let path = trusted_publishers_path()?;
+    let path = trusted_publishers_path(paths);
     let store = codypendent_sandbox::TrustedPublishers::load(&path)
         .with_context(|| format!("loading trusted-publisher store {}", path.display()))?;
 
@@ -3774,99 +3840,15 @@ pub async fn secret_revoke(
 // once keeps the two halves of `session export` (mutate, then read the
 // artifact) on one socket.
 
-/// One `ReadArtifact` request's ceiling. Matches the daemon's own
-/// `MAX_READ_ARTIFACT_BYTES`; a larger request is clamped server-side anyway,
-/// and this keeps each frame comfortably inside the 16 MiB transport limit.
-const ARTIFACT_CHUNK_BYTES: u32 = 4 * 1024 * 1024;
-
-/// Pull every byte behind an [`ArtifactRef`] over an already-handshaken
-/// connection and return them.
-///
-/// Each request repeats `expected_sha256` from the ref the caller was given, so
-/// the daemon binds the range to exactly the artifact the client observed. The
-/// assembled bytes are then re-hashed HERE: a client that reports "written" for
-/// a truncated file is worse than one that fails, and the daemon's own check
-/// cannot speak for what survived the socket.
-async fn read_artifact_bytes(
-    conn: &mut Connection,
-    artifact: &codypendent_protocol::ArtifactRef,
-) -> anyhow::Result<Vec<u8>> {
-    use sha2::{Digest as _, Sha256};
-
-    let mut bytes: Vec<u8> = Vec::new();
-    loop {
-        let offset = bytes.len() as u64;
-        let reply = conn
-            .send_command(CommandBody::ReadArtifact {
-                artifact_id: artifact.id,
-                offset,
-                limit: ARTIFACT_CHUNK_BYTES,
-                expected_sha256: artifact.sha256.clone(),
-            })
-            .await?;
-        match reply.payload {
-            Payload::ArtifactChunk {
-                offset: chunk_offset,
-                bytes_base64,
-                eof,
-                ..
-            } => {
-                if chunk_offset != offset {
-                    anyhow::bail!(
-                        "artifact chunk started at {chunk_offset}, expected {offset}; refusing \
-                         to assemble an out-of-order artifact"
-                    );
-                }
-                let chunk = base64::engine::general_purpose::STANDARD
-                    .decode(bytes_base64.as_bytes())
-                    .context("decoding an artifact chunk")?;
-                let progressed = !chunk.is_empty();
-                bytes.extend_from_slice(&chunk);
-                if eof {
-                    break;
-                }
-                if !progressed {
-                    anyhow::bail!("artifact read stalled: an empty non-EOF chunk was returned");
-                }
-            }
-            Payload::CommandRejected(error) => {
-                anyhow::bail!(
-                    "reading the artifact was refused: {} ({})",
-                    error.message,
-                    error.code
-                )
-            }
-            other => return Err(unexpected_reply("ReadArtifact", other)),
-        }
-    }
-    let digest = format!("{:x}", Sha256::digest(&bytes));
-    if digest != artifact.sha256 {
-        anyhow::bail!(
-            "artifact digest mismatch: the daemon named {} but {} bytes hashing to {} arrived",
-            artifact.sha256,
-            bytes.len(),
-            digest
-        );
-    }
-    Ok(bytes)
-}
-
-/// Download an artifact the daemon just minted and write it to `out`, on a
-/// fresh `Controller` connection. Shared by `codypendent session export`,
-/// `codypendent bundle export`, and the TUI harness's Session Library export.
+/// Download a verified artifact to an atomic, private file without buffering
+/// the entire export. The TUI Session Library uses this same path.
 pub async fn download_artifact_to(
     paths: &RuntimePaths,
     artifact: &codypendent_protocol::ArtifactRef,
     out: &Path,
 ) -> anyhow::Result<u64> {
     let mut conn = marketplace_connection(paths).await?;
-    let bytes = read_artifact_bytes(&mut conn, artifact).await?;
-    if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    std::fs::write(out, &bytes).with_context(|| format!("writing {}", out.display()))?;
-    Ok(bytes.len() as u64)
+    codypendent_council::artifacts::save_to(&mut conn, artifact, out).await
 }
 
 /// `codypendent session search <QUERY> [--limit N] [--cursor TOKEN] [--json]`.
@@ -4108,16 +4090,11 @@ pub async fn session_export(
     let Some(artifact) = artifact else {
         anyhow::bail!("the daemon accepted the export but named no artifact");
     };
-    let bytes = read_artifact_bytes(&mut conn, &artifact).await?;
-    if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    std::fs::write(out, &bytes).with_context(|| format!("writing {}", out.display()))?;
+    let length = codypendent_council::artifacts::save_to(&mut conn, &artifact, out).await?;
     println!(
         "exported session {session_id} to {} ({} bytes, {})",
         out.display(),
-        bytes.len(),
+        length,
         artifact.media_type
     );
     Ok(())
@@ -4171,17 +4148,12 @@ pub async fn bundle_export_over_connection<W: Write>(
         }
         other => return Err(unexpected_reply("ExportBundle", other)),
     };
-    let bytes = read_artifact_bytes(conn, &receipt.bundle).await?;
-    if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    std::fs::write(out, &bytes).with_context(|| format!("writing {}", out.display()))?;
+    let length = codypendent_council::artifacts::save_to(conn, &receipt.bundle, out).await?;
     writeln!(
         log,
         "wrote {} ({} bytes, {} entries, manifest {})",
         out.display(),
-        bytes.len(),
+        length,
         receipt.manifest.entries.len(),
         receipt.manifest.manifest_sha256
     )?;
@@ -4650,6 +4622,7 @@ mod graph_tests {
         let rendered = render_page(&CodeGraphPage {
             nodes: Vec::new(),
             edges: Vec::new(),
+            related_nodes: Vec::new(),
             total_nodes: 0,
             total_edges: 0,
             limit: 50,
@@ -4671,9 +4644,11 @@ mod graph_tests {
                 qualified_name: "one".to_string(),
                 kind: "function".to_string(),
                 revision: "9f1c2ab".to_string(),
+                location: None,
             }],
             edges: Vec::new(),
             total_nodes: 812,
+            related_nodes: Vec::new(),
             total_edges: 0,
             limit: 50,
         });
@@ -4693,6 +4668,7 @@ mod graph_tests {
             confidence: 0.6,
             evidence_kind: evidence_kind.to_string(),
             revision: "9f1c2ab".to_string(),
+            call_site: None,
             asserted_by,
         }
     }
@@ -4702,6 +4678,7 @@ mod graph_tests {
         CodeGraphPage {
             nodes: Vec::new(),
             edges,
+            related_nodes: Vec::new(),
             total_nodes: 0,
             total_edges,
             limit: 50,
@@ -4803,6 +4780,73 @@ mod graph_tests {
 #[cfg(test)]
 mod open_tests {
     use super::*;
+
+    #[test]
+    fn non_uri_editor_launch_pins_the_selected_product_and_removes_foreign_paths() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsString;
+
+        let session = SessionId::new();
+        for (product, other_prefix) in [
+            (RuntimeProduct::Codypendent, "SON_OF_ANTON"),
+            (RuntimeProduct::SonOfAnton, "CODYPENDENT"),
+        ] {
+            let mut paths = RuntimePaths::from_data_dir_for(
+                PathBuf::from("/private/data").join(product.namespace()),
+                product,
+            );
+            paths.config_dir = PathBuf::from("/private/config").join(product.namespace());
+            let command =
+                non_uri_editor_command(&paths, session, "zed", Path::new("/checkout"), product);
+            let environments: BTreeMap<_, _> = command
+                .get_envs()
+                .map(|(key, value)| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        value.map(OsString::from),
+                    )
+                })
+                .collect();
+            let prefix = product.environment_prefix();
+            let expected = BTreeMap::from([
+                (
+                    "AGENT_RUNTIME_PRODUCT".to_owned(),
+                    Some(OsString::from(product.namespace())),
+                ),
+                (
+                    "CODYPENDENT_SESSION".to_owned(),
+                    Some(OsString::from(session.to_string())),
+                ),
+                (
+                    format!("{prefix}_DATA_DIR"),
+                    Some(paths.data_dir.clone().into_os_string()),
+                ),
+                (
+                    format!("{prefix}_CONFIG_DIR"),
+                    Some(paths.config_dir.clone().into_os_string()),
+                ),
+                (
+                    format!("{prefix}_SOCKET"),
+                    Some(paths.socket_path.clone().into_os_string()),
+                ),
+                (format!("{other_prefix}_DATA_DIR"), None),
+                (format!("{other_prefix}_CONFIG_DIR"), None),
+                (format!("{other_prefix}_SOCKET"), None),
+            ]);
+            assert_eq!(
+                (
+                    command.get_program(),
+                    command.get_args().collect::<Vec<_>>(),
+                    environments,
+                ),
+                (
+                    std::ffi::OsStr::new("zed"),
+                    vec![std::ffi::OsStr::new("/checkout")],
+                    expected,
+                )
+            );
+        }
+    }
 
     #[test]
     fn handoff_message_names_the_session_and_socket() {
@@ -5216,7 +5260,8 @@ pub fn models_add(
         // Rebuilding the entry from scratch wiped both and then printed
         // `updated model`, which is the same success-over-silent-destruction
         // shape as the defect it replaced (MEGAPLAN R-COR-3).
-        let existing = configs.iter().find(|c| c.id.0 == display_id).cloned();
+        let existing_index = configs.iter().position(|c| c.id.0 == display_id);
+        let existing = existing_index.map(|index| configs[index].clone());
         // Only a profile still naming the SAME endpoint may lend those fields.
         // Repointing a reusable id at another provider inherits neither: an
         // `OPENAI_API_KEY` carried onto a keyless Ollama profile makes it
@@ -5241,9 +5286,14 @@ pub fn models_add(
             provider_id: Some(provider_id.to_string()),
             context_tokens: catalog_context.or_else(|| inheritable.and_then(|c| c.context_tokens)),
         };
-        let replaced = existing.is_some();
+        let replaced = existing_index.is_some();
         configs.retain(|c| c.id.0 != display_id);
-        configs.push(config);
+        // File order is the automatic provider fallback order. An update must
+        // keep the existing profile's priority, including after key rotation.
+        match existing_index {
+            Some(index) => configs.insert(index, config),
+            None => configs.push(config),
+        }
         Ok(replaced)
     })?;
     println!(
@@ -5257,36 +5307,41 @@ pub fn models_add(
     Ok(())
 }
 
-/// `codypendent models check <id>`: the headless twin of the `/keys` verify
-/// action. Runs the real [`ModelRegistry::check_model`], so the credential
-/// precedence and the catalog-declared auth headers are exactly the ones a run
-/// would use — an "ok" here means a run authenticates. Exits non-zero when the
-/// provider does not list the configured model.
-pub async fn models_check(paths: &RuntimePaths, id: &str) -> anyhow::Result<()> {
-    use codypendent_runtime::auth::AuthStore;
-    use codypendent_runtime::models::{load_models, ModelRegistry};
+/// Fetch daemon-owned readiness on an auxiliary connection, leaving live events alone.
+pub(crate) async fn probe_models(
+    paths: &RuntimePaths,
+    model: Option<ModelId>,
+    network: bool,
+) -> anyhow::Result<Vec<codypendent_protocol::ModelProbe>> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut conn = Connection::connect(&paths.socket_path).await?;
+        conn.handshake(
+            "codypendent-model-probe",
+            codypendent_protocol::BUILD_ID,
+            None,
+        )
+        .await?;
+        conn.probe_models(model, network).await
+    })
+    .await
+    .context("The daemon model probe timed out after 30 seconds")?
+}
 
-    let models_path = paths.data_dir.join("models.toml");
-    let configs =
-        load_models(&models_path).with_context(|| format!("reading {}", models_path.display()))?;
-    if !configs.iter().any(|c| c.id.0 == id) {
-        anyhow::bail!(
-            "model `{id}` is not configured in {}",
-            models_path.display()
-        );
+/// Explicit provider verification, performed by the connected daemon.
+pub async fn models_check(paths: &RuntimePaths, id: &str) -> anyhow::Result<()> {
+    ensure_daemon(paths).await?;
+    let probes = probe_models(paths, Some(ModelId(id.to_owned())), true).await?;
+    let probe = probes
+        .iter()
+        .find(|probe| probe.id.0 == id)
+        .ok_or_else(|| anyhow::anyhow!("The daemon returned no readiness for model `{id}`"))?;
+    if !matches!(
+        probe.readiness,
+        codypendent_protocol::ModelReadiness::Ready { .. }
+    ) {
+        anyhow::bail!("{id}: {}", probe.readiness.detail());
     }
-    let auth = AuthStore::load(&paths.data_dir).unwrap_or_default();
-    let catalog = codypendent_providers::Catalog::load_with_user_overrides(
-        &paths.data_dir.join("providers.toml"),
-    )
-    .unwrap_or_else(|_| codypendent_providers::Catalog::builtin());
-    ModelRegistry::new(configs)
-        .with_auth(auth)
-        .with_catalog(catalog)
-        .check_model(&codypendent_protocol::ModelId(id.to_owned()))
-        .await
-        .with_context(|| format!("checking model `{id}`"))?;
-    println!("{id}: ok — the provider lists this model and the credentials resolve");
+    println!("{id}: ok — {}", probe.readiness.detail());
     Ok(())
 }
 
@@ -6176,6 +6231,69 @@ mod routing_command_tests {
     }
 
     #[test]
+    fn updating_the_first_model_preserves_priority_and_other_settings() {
+        let (_dir, paths) = temp_paths();
+        let models = paths.data_dir.join("models.toml");
+        let settings =
+            "# User retrieval settings\n[retrieval]\nbuiltin_top_k = 0\nmcp_top_k = 3\n\n";
+        std::fs::write(
+            &models,
+            format!(
+                r#"{settings}[[model]]
+id = "preferred"
+provider = "openai-compatible"
+provider_id = "ollama"
+base_url = "http://localhost:11434/v1"
+model = "synthetic-primary"
+api_key_env = "PRIMARY_KEY_NAME"
+context_tokens = 8192
+
+[[model]]
+id = "fallback"
+provider = "openai-compatible"
+provider_id = "ollama"
+base_url = "http://localhost:11434/v1"
+model = "synthetic-fallback"
+api_key_env = ""
+context_tokens = 4096
+"#,
+            ),
+        )
+        .unwrap();
+        let mut expected = codypendent_runtime::models::load_models(&models).unwrap();
+
+        models_add(
+            &paths,
+            "ollama",
+            "synthetic-primary",
+            None,
+            Some("preferred"),
+        )
+        .expect("update without changing the key source");
+        assert_eq!(
+            codypendent_runtime::models::load_models(&models).unwrap(),
+            expected
+        );
+
+        models_add(
+            &paths,
+            "ollama",
+            "synthetic-primary",
+            Some("ROTATED_PRIMARY_KEY_NAME"),
+            Some("preferred"),
+        )
+        .expect("rotate the first model's key source");
+        expected[0].api_key_env = "ROTATED_PRIMARY_KEY_NAME".to_owned();
+        assert_eq!(
+            codypendent_runtime::models::load_models(&models).unwrap(),
+            expected
+        );
+        assert!(std::fs::read_to_string(&models)
+            .unwrap()
+            .starts_with(settings));
+    }
+
+    #[test]
     fn classification_variant_name_is_case_insensitive_and_matches_the_wire_spelling() {
         // Must match `DataClassification`'s un-renamed Serde encoding exactly
         // (`crates/protocol/src/artifact.rs`) — the Rust variant name, PascalCase.
@@ -6332,6 +6450,37 @@ failure = 0.5
 #[cfg(test)]
 mod plugin_tests {
     use super::*;
+
+    #[test]
+    fn trusted_publishers_stay_in_the_supplied_products_config_directories() {
+        let temporary = tempfile::tempdir().unwrap();
+        let key = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
+        let mut paths = Vec::new();
+        for (product, publisher) in [
+            (RuntimeProduct::Codypendent, "cody-publisher"),
+            (RuntimeProduct::SonOfAnton, "anton-publisher"),
+        ] {
+            let mut supplied = RuntimePaths::from_data_dir_for(
+                temporary.path().join("data").join(product.namespace()),
+                product,
+            );
+            supplied.config_dir = temporary.path().join("config").join(product.namespace());
+            plugin_trust_add(&supplied, publisher, key).unwrap();
+            paths.push(supplied);
+        }
+        let publishers: Vec<Vec<_>> = paths
+            .iter()
+            .map(|supplied| {
+                let path = supplied.config_dir.join("trusted_publishers.toml");
+                let store = codypendent_sandbox::TrustedPublishers::load(&path).unwrap();
+                store.list().map(|(id, _)| id.to_owned()).collect()
+            })
+            .collect();
+        assert_eq!(
+            publishers,
+            vec![vec!["cody-publisher"], vec!["anton-publisher"]]
+        );
+    }
 
     const GITHUB_MANIFEST: &str = r#"
 schema_version = 1

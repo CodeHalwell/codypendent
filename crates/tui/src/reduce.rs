@@ -13,7 +13,7 @@ use codypendent_protocol::{
     DocumentMutation, EventBody, ModelId, ProposedAction, QuestionOutcome, Risk, RiskLevel,
     RunDisposition, RunState, SessionEvent, ToolOutcome, UiActionBinding, UiDocumentId, UiEvent,
     UiEventId, UiEventModifiers, UiEventType, UiNodeId, UiProtocolVersion, UiResyncRequest,
-    UiRevision, UiWireMessage,
+    UiRevision, UiWireMessage, HOSTED_AUTO_MODEL_ID, HOSTED_CRITIQUE_MODEL_ID,
 };
 use codypendent_ui_host::UiSessionUpdate;
 use serde_json::{Map, Value};
@@ -27,14 +27,15 @@ use crate::remote_ui::{RemoteKey, RemoteUiRenderOutput};
 use crate::remote_ui_host::{empty_message, terminal_viewport_message};
 use crate::state::{
     filter_council_member_models, filter_key_rows, filter_model_names, filter_models, filter_modes,
-    filter_onboard_providers, filter_providers, filter_themes, filter_unsloth_quants,
-    filter_unsloth_repos, key_row_target, AddModelRow, AppState, BacktrackState,
-    CouncilBuilderState, CouncilBuilderStep, CouncilMemberDraft, DocBlockView, DocEdit, DocFocus,
-    DocLeaseState, DocPublishTargetKind, DocSuggestionView, KeyStatus, Link, ModelListOrigin,
-    ModelReadiness, OnboardFlow, OnboardProviderClass, OnboardStep, Overlay, Pane, PatchSummary,
-    PendingApproval, PendingPromptCard, PendingQuestion, PendingRunStart, QuestionCardState,
-    RunActivity, RunStartDraftTarget, RunView, ToolCard, ToolStatus, TranscriptEntry,
-    UnslothQuantCard, UnslothRepoCard, DOC_PUBLISH_TARGETS, EDGE_PAGE_SIZE,
+    filter_onboard_providers, filter_providers, filter_run_models, filter_themes,
+    filter_unsloth_quants, filter_unsloth_repos, key_row_target, AddModelRow, AppState,
+    BacktrackState, CouncilBuilderState, CouncilBuilderStep, CouncilMemberDraft, DocBlockView,
+    DocEdit, DocFocus, DocLeaseState, DocPublishTargetKind, DocSuggestionView, KeyStatus, Link,
+    ModelListOrigin, ModelReadiness, OnboardFlow, OnboardProviderClass, OnboardStep, Overlay, Pane,
+    PatchSummary, PendingApproval, PendingPromptCard, PendingQuestion, PendingRunStart,
+    QuestionCardState, RunActivity, RunStartDraftTarget, RunView, ToolCard, ToolStatus,
+    TranscriptEntry, UnslothQuantCard, UnslothRepoCard, DOC_PUBLISH_TARGETS, EDGE_PAGE_SIZE,
+    HOSTED_AUTO_ROW, HOSTED_CRITIQUE_ROW,
 };
 
 /// Above this size a message stays on the fast plain path (its single parse
@@ -69,7 +70,7 @@ pub(crate) fn finalize_streamed_models(state: &mut AppState) {
             if Some(i) == tail {
                 continue;
             }
-            if let TranscriptEntry::Model { text, rendered } = entry {
+            if let TranscriptEntry::Model { text, rendered, .. } = entry {
                 if rendered.is_none() && text.len() <= RICH_MARKDOWN_MAX_BYTES {
                     *rendered = Some(crate::markdown::parse(text, width));
                 }
@@ -192,6 +193,25 @@ pub fn reduce(state: &mut AppState, action: Action) {
             | Overlay::DocPublishTitle { .. }
     );
     match action {
+        Action::SelectApprovalMode(mode) => set_approval_mode(state, mode),
+        Action::ApprovalModeLoading => state.approval_mode_pending = true,
+        Action::EditModelContext => crate::model_context::begin(state),
+        Action::ClearModelContext => crate::model_context::clear(state),
+        Action::ModelContextSaved { model_id, result } => {
+            crate::model_context::saved(state, model_id, result)
+        }
+        Action::ApprovalModeLoaded { result, requested } => {
+            approval_mode_loaded(state, result, requested);
+        }
+        Action::ToolOutputPreviewReceived {
+            run_id,
+            artifact,
+            request_id,
+            result,
+        } => {
+            crate::tool_output::receive(state, run_id, &artifact, request_id, result);
+        }
+        Action::ResetToolOutputPreviews => crate::tool_output::reset_pending(state),
         Action::DaemonEvent(event) => {
             apply_event(state, *event);
             finalize_streamed_models(state);
@@ -329,6 +349,15 @@ pub fn reduce(state: &mut AppState, action: Action) {
         }
         Action::LinkRestored => state.link = Link::Connected,
         Action::LocalEndpointsProbed(endpoints) => on_local_endpoints_probed(state, endpoints),
+        Action::ProviderCatalogLoaded(providers) => replace_provider_catalog(state, providers),
+        Action::ProviderCatalogLoading => {
+            state.provider_catalog_status = crate::state::ProviderCatalogStatus::Loading;
+        }
+        Action::ProviderCatalogFailed(reason) => {
+            state.provider_catalog_status = crate::state::ProviderCatalogStatus::Failed(
+                crate::remote_ui::sanitize_terminal_text(&reason),
+            );
+        }
         Action::RunnableModelsRefreshed {
             model_ids,
             onboard_attempt,
@@ -806,6 +835,40 @@ pub fn reduce(state: &mut AppState, action: Action) {
         Action::Expand => expand_selected(state),
         Action::BrowseFoldPrev => browse_fold(state, -1),
         Action::BrowseFoldNext => browse_fold(state, 1),
+        Action::NavigatePatch { forward, files } => {
+            if matches!(state.overlay, Overlay::None) && state.transcript_browse {
+                let run_idx = state.fold_focus_run();
+                if let Some(run) = state.runs.get_mut(run_idx) {
+                    if let Some(TranscriptEntry::Patch(patch)) =
+                        run.transcript.get_mut(run.transcript_selected)
+                    {
+                        patch.navigate(forward, files);
+                    }
+                }
+            }
+        }
+        Action::OpenReviewedSource => {
+            if matches!(state.overlay, Overlay::None) && state.transcript_browse {
+                let source = state.fold_focus().and_then(|run| {
+                    match run.transcript.get(run.transcript_selected) {
+                        Some(TranscriptEntry::Patch(patch)) => {
+                            Some((run.run_id, patch.reviewed_source()))
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some((run_id, source)) = source {
+                    match source {
+                        Ok((file, line)) => {
+                            state
+                                .outbox
+                                .push(Intent::OpenReviewedSource { run_id, file, line })
+                        }
+                        Err(message) => state.notice = Some((message.to_owned(), state.tick + 40)),
+                    }
+                }
+            }
+        }
         Action::CopyFocusedCard => copy_focused_card(state),
         Action::RetryFailedRun => retry_failed_run(state),
         Action::ReauthenticateFailedModel => reauthenticate_failed_model(state),
@@ -1074,6 +1137,11 @@ pub fn reduce(state: &mut AppState, action: Action) {
                 detach_history_on_edit(state);
             }
         }
+        Action::InsertNewline => {
+            edit_prompt(state, &Edit::Insert("\n".to_owned()));
+            detach_history_on_edit(state);
+            state.transcript_browse = false;
+        }
         // Enter confirms an open composer popup (history search first, then
         // @-mention) instead of submitting the half-edited draft out from
         // under the popup.
@@ -1282,6 +1350,7 @@ pub fn reduce(state: &mut AppState, action: Action) {
                 _ => {
                     // Always open at the top, however the last visit was left.
                     state.help_scroll = 0;
+                    state.help_query.clear();
                     Overlay::Help
                 }
             }
@@ -1995,6 +2064,14 @@ fn upsert_blackboard_item(state: &mut AppState, item: crate::state::BlackboardIt
     }
 }
 
+fn response_model(actor: &Actor) -> Option<ModelId> {
+    let Actor::Agent { model, .. } = actor else {
+        return None;
+    };
+    let model = crate::remote_ui::sanitize_terminal_text(&model.0);
+    (!model.trim().is_empty()).then_some(ModelId(model))
+}
+
 /// Fold one durable event into run / transcript / approval state. The event's
 /// `occurred_at` rides along to `push_entry`, which timestamps the transcript
 /// entry it produces — this is what the transcript's turn-header clocks read.
@@ -2006,11 +2083,15 @@ fn apply_event(state: &mut AppState, event: SessionEvent) {
         ..
     } = event;
 
-    // Learn the serving model from any agent-authored event.
-    if let Actor::Agent { run_id, model, .. } = &actor {
-        let (rid, model) = (*run_id, model.clone());
-        if let Some(run) = state.run_mut(rid) {
-            run.model = Some(model);
+    // Learn the serving model from agent-authored events, but only when the
+    // actor actually names one: an empty actor model must not blank the
+    // telemetry strip, break model-card lookup, or erase the run-level model
+    // context the transcript headers resolve unattributed replies against.
+    if let Some(model) = response_model(&actor) {
+        if let Actor::Agent { run_id, .. } = &actor {
+            if let Some(run) = state.run_mut(*run_id) {
+                run.model = Some(model);
+            }
         }
     }
 
@@ -2159,15 +2240,16 @@ fn apply_event(state: &mut AppState, event: SessionEvent) {
             text,
             thought,
         } => {
+            let model = response_model(&actor);
             if let Some(run) = state.run_mut(run_id) {
                 // Reasoning coalesces into its own folded entry rather than the
                 // speech tail. Both still mark the run as streaming: the model
                 // IS producing output either way, and showing Idle while
                 // reasoning arrives would read as a stall.
                 if thought {
-                    AppState::append_reasoning_text(run, &text, at);
+                    AppState::append_reasoning_text(run, &text, model, at);
                 } else {
-                    AppState::append_model_text(run, &text, at);
+                    AppState::append_model_text(run, &text, model, at);
                 }
                 run.activity = RunActivity::Streaming;
             }
@@ -2280,18 +2362,33 @@ fn apply_event(state: &mut AppState, event: SessionEvent) {
                 // Cloned before `tool` moves into the card below: the tool
                 // card entering `Running` is what `RunActivity::RunningTool`
                 // names.
-                let tool_name = tool.clone();
+                let tool_name = if tool.starts_with("acp:") {
+                    label.clone().unwrap_or_else(|| "Tool".to_owned())
+                } else {
+                    tool.clone()
+                };
+                let mut live = true;
                 match last_card(run, |c| {
-                    c.status == ToolStatus::Proposed
-                        && c.action
-                            .as_ref()
-                            .is_some_and(|action| tool_matches_action(&tool, action))
+                    (tool.starts_with("acp:") && c.tool == tool)
+                        || (c.status == ToolStatus::Proposed
+                            && c.action
+                                .as_ref()
+                                .is_some_and(|action| tool_matches_action(&tool, action)))
                 }) {
                     Some(card) => {
+                        live = card.status != ToolStatus::Completed;
                         card.tool = tool;
                         card.args_digest = Some(args_digest);
                         card.label = label;
-                        card.status = ToolStatus::Running;
+                        if card.status != ToolStatus::Completed {
+                            card.status = ToolStatus::Running;
+                        } else {
+                            // An ACP tool re-invoked under the same name is a
+                            // NEW run of that tool: the previous invocation's
+                            // preview and success mark must not survive.
+                            card.output_preview = None;
+                            card.status = ToolStatus::Running;
+                        }
                     }
                     None => AppState::push_entry(
                         run,
@@ -2310,7 +2407,30 @@ fn apply_event(state: &mut AppState, event: SessionEvent) {
                         at,
                     ),
                 }
-                run.activity = RunActivity::RunningTool(tool_name);
+                if live {
+                    run.activity = RunActivity::RunningTool(tool_name);
+                }
+            }
+        }
+        EventBody::ToolUpdated {
+            run_id,
+            tool,
+            label,
+        } => {
+            let tool = crate::remote_ui::sanitize_terminal_text(&tool);
+            let label = label
+                .as_deref()
+                .map(crate::remote_ui::sanitize_terminal_text);
+            if let Some(run) = state.run_mut(run_id) {
+                if let Some(card) = last_card(run, |card| card.tool == tool) {
+                    if let Some(label) = label {
+                        let live = card.status == ToolStatus::Running;
+                        card.label = Some(label.clone());
+                        if live {
+                            run.activity = RunActivity::RunningTool(label);
+                        }
+                    }
+                }
             }
         }
         EventBody::ToolCompleted {
@@ -2343,7 +2463,7 @@ fn apply_event(state: &mut AppState, event: SessionEvent) {
                 }
                 // The tool finished; the agent is back to composing its next
                 // step.
-                run.activity = RunActivity::Thinking;
+                run.activity = running_tool_activity(run).unwrap_or(RunActivity::Thinking);
             }
         }
         EventBody::PatchProposed {
@@ -2368,6 +2488,7 @@ fn apply_event(state: &mut AppState, event: SessionEvent) {
                         preview,
                         preview_truncated,
                         expanded: false,
+                        review: None,
                     }),
                     at,
                 );
@@ -2464,51 +2585,41 @@ fn apply_event(state: &mut AppState, event: SessionEvent) {
             let pending = PendingQuestion {
                 question_id,
                 run_id,
-                questions: questions.clone(),
+                questions,
                 asked_at: at,
             };
-            // A re-issued question can carry a DIFFERENT number of
-            // sub-questions, and the card holds one `picked`/`custom_text` slot
-            // per sub-question. Replacing the question without resizing the card
-            // left it sized for the previous shape: `custom_text[card.index]`
-            // then panicked the whole TUI on a longer question, and a shorter
-            // one stranded the cursor past the end where no key could move it.
-            // Both were daemon-triggerable, while a question was blocking the
-            // operator.
-            let replaced_shape = state
+            // A new issue owns fresh answers even when its shape is unchanged.
+            // Only the front question owns the editor: background queue events
+            // must never replace the draft the operator is currently typing.
+            let refresh_card = state
+                .pending_questions
+                .first()
+                .is_none_or(|front| front.question_id == question_id);
+            if let Some(existing) = state
                 .pending_questions
                 .iter_mut()
                 .find(|q| q.question_id == question_id)
-                .map(|existing| {
-                    let previous = existing.questions.len();
-                    *existing = pending;
-                    previous
-                });
-            match replaced_shape {
-                Some(previous) if previous != questions.len() => {
-                    // Answers already given are for a question that no longer
-                    // exists in this shape; start the card clean rather than
-                    // carry selections across a redefinition.
-                    state.question_card_state = Some(QuestionCardState::new(questions.len()));
-                }
-                Some(_) => {}
-                None => {
-                    state.pending_questions.push(PendingQuestion {
-                        question_id,
-                        run_id,
-                        questions: questions.clone(),
-                        asked_at: at,
-                    });
-                }
+            {
+                *existing = pending;
+            } else {
+                state.pending_questions.push(pending);
             }
-            if state.question_card_state.is_none() {
-                state.question_card_state = Some(QuestionCardState::new(questions.len()));
+            state.outbox.retain(|intent| {
+                !matches!(intent,
+                Intent::ResolveQuestion { question_id: id, .. } if *id == question_id)
+            });
+            if refresh_card || state.question_card_state.is_none() {
+                reset_question_card(state);
             }
         }
         EventBody::QuestionResolved {
             question_id,
             outcome,
         } => {
+            let resolved_front = state
+                .pending_questions
+                .first()
+                .is_some_and(|front| front.question_id == question_id);
             // The event carries no run_id, but the parked PendingQuestion it
             // resolves does — capture it BEFORE retaining so a Rejected outcome
             // closes exactly that run's question card, never another concurrent
@@ -2521,10 +2632,12 @@ fn apply_event(state: &mut AppState, event: SessionEvent) {
             state
                 .pending_questions
                 .retain(|p| p.question_id != question_id);
-            if state.pending_questions.is_empty() {
-                state.question_card_state = None;
-            } else if let Some(first) = state.pending_questions.first() {
-                state.question_card_state = Some(QuestionCardState::new(first.questions.len()));
+            state.outbox.retain(|intent| {
+                !matches!(intent,
+                Intent::ResolveQuestion { question_id: id, .. } if *id == question_id)
+            });
+            if resolved_front || state.pending_questions.is_empty() {
+                reset_question_card(state);
             }
             if matches!(outcome, QuestionOutcome::Rejected { .. }) {
                 if let Some(card) = resolved_run_id.and_then(|run_id| {
@@ -2684,8 +2797,10 @@ fn apply_event(state: &mut AppState, event: SessionEvent) {
             prompt_tokens,
             completion_tokens,
             cost_micros,
+            coverage,
         } => {
             if let Some(run) = state.run_mut(run_id) {
+                run.usage_coverage = coverage;
                 if prompt_tokens.is_some() {
                     run.prompt_tokens = prompt_tokens;
                 }
@@ -2813,7 +2928,23 @@ fn finish_tool_card(
     }
     card.status = ToolStatus::Completed;
     card.outcome = Some(outcome);
+    if card.artifact != artifact {
+        card.output_preview = None;
+    }
     card.artifact = artifact;
+}
+
+fn running_tool_activity(run: &RunView) -> Option<RunActivity> {
+    run.transcript.iter().rev().find_map(|entry| match entry {
+        TranscriptEntry::Tool(card) if card.status == ToolStatus::Running => {
+            Some(RunActivity::RunningTool(if card.tool.starts_with("acp:") {
+                card.label.clone().unwrap_or_else(|| "Tool".to_owned())
+            } else {
+                card.tool.clone()
+            }))
+        }
+        _ => None,
+    })
 }
 
 /// Reconcile a completion with the most specific preceding lifecycle card.
@@ -2832,6 +2963,11 @@ fn reconcile_tool_completion(
     }) {
         finish_tool_card(card, Some(tool), outcome, artifact);
         return true;
+    }
+    // A current ACP identity or an older Claude invocation id is authoritative:
+    // never give its outcome to a differently-identified running invocation.
+    if tool.starts_with("acp:") || tool.starts_with("toolu_") {
+        return false;
     }
     if let Some(card) = last_card(run, |card| {
         card.status == ToolStatus::Proposed
@@ -2895,6 +3031,14 @@ fn terminalize_open_tool_cards(run: &mut RunView, disposition: &RunDisposition) 
     for entry in &mut run.transcript {
         if let TranscriptEntry::Tool(card) = entry {
             if card.status != ToolStatus::Completed {
+                // Older ACP ledgers discarded the invocation id on start and
+                // used it on completion. Their per-card outcome is unavailable;
+                // a finished run proves only that the card is no longer live.
+                if card.args_digest.as_deref() == Some("") {
+                    card.status = ToolStatus::Completed;
+                    card.outcome = None;
+                    continue;
+                }
                 finish_tool_card(
                     card,
                     None,
@@ -2916,7 +3060,13 @@ fn terminalize_open_tool_cards(run: &mut RunView, disposition: &RunDisposition) 
 fn tool_matches_action(tool: &str, action: &ProposedAction) -> bool {
     match action {
         ProposedAction::ReadFiles { .. } => {
-            matches!(tool, "workspace.read_file" | "workspace.search")
+            matches!(
+                tool,
+                "workspace.read_file"
+                    | "workspace.search"
+                    | "workspace.list_directory"
+                    | "artifact.read"
+            )
         }
         ProposedAction::WritePatch { .. } => matches!(
             tool,
@@ -3389,7 +3539,12 @@ fn nav(state: &mut AppState, delta: i32) {
             ref query,
             ref mut selected,
         } => {
-            let indices = filter_models(&state.models, query);
+            let indices = filter_run_models(
+                &state.models,
+                query,
+                state.default_mode,
+                state.hosted_critique.is_some(),
+            );
             step(selected, indices.len(), delta);
             // Keep `selected_model` resolved to the same card the filtered
             // cursor points at, so `focused_model()` (the detail panel, and
@@ -3556,6 +3711,11 @@ fn nav(state: &mut AppState, delta: i32) {
 /// transcript paging so `Home`/`End` remain model-list navigation while a
 /// palette-mode overlay owns input.
 fn nav_to_edge(state: &mut AppState, last: bool) {
+    if matches!(state.overlay, Overlay::Help) {
+        state.help_scroll = if last { state.help_max_scroll.get() } else { 0 };
+        return;
+    }
+
     let edge = |len: usize| if last { len.saturating_sub(1) } else { 0 };
     match &mut state.overlay {
         Overlay::Onboard { step } => match step {
@@ -3587,7 +3747,12 @@ fn nav_to_edge(state: &mut AppState, last: bool) {
             *selected = edge(state.session_library.len());
         }
         Overlay::ModelPicker { query, selected } => {
-            let indices = filter_models(&state.models, query);
+            let indices = filter_run_models(
+                &state.models,
+                query,
+                state.default_mode,
+                state.hosted_critique.is_some(),
+            );
             *selected = edge(indices.len());
             state.selected_model = indices.get(*selected).copied().unwrap_or(0);
         }
@@ -3979,7 +4144,11 @@ fn expand_selected(state: &mut AppState) {
         if let Some(entry) = run.transcript.get_mut(run.transcript_selected) {
             match entry {
                 TranscriptEntry::Tool(card) => card.expanded = !card.expanded,
-                TranscriptEntry::Patch(patch) => patch.expanded = !patch.expanded,
+                TranscriptEntry::Patch(patch) => {
+                    if patch.review.take().is_none() {
+                        patch.expanded = !patch.expanded;
+                    }
+                }
                 TranscriptEntry::Note { expanded, .. } => *expanded = !*expanded,
                 TranscriptEntry::Backstage { expanded, .. } => *expanded = !*expanded,
                 TranscriptEntry::Completed { expanded, .. } => *expanded = !*expanded,
@@ -3987,6 +4156,7 @@ fn expand_selected(state: &mut AppState) {
             }
         }
     }
+    crate::tool_output::request_selected(state);
 }
 
 fn focused_transcript_entry(state: &AppState) -> Option<(&RunView, &TranscriptEntry)> {
@@ -4374,18 +4544,31 @@ fn request_cancel(state: &mut AppState) {
         return;
     };
     if !is_terminal(run.state) {
-        state.overlay = Overlay::ConfirmCancel;
+        state.overlay = Overlay::ConfirmCancel { run_id: run.run_id };
     }
 }
 
 fn confirm_cancel(state: &mut AppState) {
-    if !matches!(state.overlay, Overlay::ConfirmCancel) {
+    let Overlay::ConfirmCancel { run_id } = state.overlay else {
         return;
-    }
+    };
     state.overlay = Overlay::None;
-    if let Some(run) = state.selected_run() {
-        let run_id = run.run_id;
-        state.outbox.push(Intent::CancelRun { run_id });
+    match state.runs.iter().find(|run| run.run_id == run_id) {
+        Some(run) if !is_terminal(run.state) => {
+            state.outbox.push(Intent::CancelRun { run_id });
+        }
+        Some(_) => {
+            state.notice = Some((
+                "That run has already finished; no cancellation was sent.".to_owned(),
+                state.tick + 40,
+            ));
+        }
+        None => {
+            state.notice = Some((
+                "That run is no longer available; no cancellation was sent.".to_owned(),
+                state.tick + 40,
+            ));
+        }
     }
 }
 
@@ -4395,7 +4578,7 @@ fn confirm_cancel(state: &mut AppState) {
 /// open.
 fn confirm_top(state: &mut AppState) {
     match &state.overlay {
-        Overlay::ConfirmCancel => confirm_cancel(state),
+        Overlay::ConfirmCancel { .. } => confirm_cancel(state),
         Overlay::ConfirmWorkflowCancel { .. } => {
             if let Overlay::ConfirmWorkflowCancel { workflow_run_id } =
                 std::mem::take(&mut state.overlay)
@@ -4697,6 +4880,10 @@ fn resolve_focused(state: &mut AppState, decision: ApprovalDecision, scope: Appr
     // The host-owned approval card is always drawn above ordinary overlays,
     // and input_mode gives it exclusive decision keys until it is resolved.
     if let Some(pending) = state.focused_approval() {
+        if decision == ApprovalDecision::Approve && !crate::approval::can_review(&pending.action) {
+            state.notice = Some((crate::approval::UNREVIEWABLE.to_owned(), state.tick + 10));
+            return;
+        }
         if matches!(scope, ApprovalScope::Pattern | ApprovalScope::Repository)
             && pending.pattern.is_none()
         {
@@ -4709,6 +4896,18 @@ fn resolve_focused(state: &mut AppState, decision: ApprovalDecision, scope: Appr
             scope,
         });
     }
+}
+
+/// The front of the queue exclusively owns the editor and its viewport geometry.
+fn reset_question_card(state: &mut AppState) {
+    state.question_card_state = state
+        .pending_questions
+        .first()
+        .map(|first| QuestionCardState::new(first.questions.len()));
+    state.question_scroll = 0;
+    state.question_max_scroll.set(0);
+    state.question_row_bounds.borrow_mut().clear();
+    state.question_body_height.set(0);
 }
 
 fn resolve_focused_question(state: &mut AppState, outcome: QuestionOutcome) {
@@ -5477,6 +5676,10 @@ fn move_composer_cursor(state: &mut AppState, motion: CursorMove) {
     // The three prefilled prompts carry their own cursor; every other prompt
     // is append-only and ignores motion (the pinned contract).
     match &mut state.overlay {
+        Overlay::ModelContextEdit(edit) => {
+            edit.cursor = moved_cursor(&edit.buffer, edit.cursor, motion);
+            return;
+        }
         Overlay::SessionRename { buffer, cursor, .. }
         | Overlay::LearningEdit { buffer, cursor, .. }
         | Overlay::DocEdit { buffer, cursor, .. } => {
@@ -5597,7 +5800,23 @@ fn composer_down(state: &mut AppState) {
 }
 
 fn edit_prompt(state: &mut AppState, edit: &Edit) {
+    if matches!(&state.overlay, Overlay::ModelContextEdit(context) if state.model_context_saving.as_ref() == Some(&context.model_id))
+    {
+        return;
+    }
     match &mut state.overlay {
+        Overlay::ModelContextEdit(context) => {
+            splice(&mut context.buffer, &mut context.cursor, edit);
+            context.buffer = context.buffer.chars().take(64).collect();
+            context.cursor = context.cursor.min(context.buffer.len());
+            context.error = None;
+        }
+        Overlay::Help => {
+            append(&mut state.help_query, edit);
+            state.help_query = state.help_query.chars().take(256).collect();
+            state.help_scroll = 0;
+            state.help_max_scroll.set(0);
+        }
         Overlay::NewRun(buf) | Overlay::Steering(buf) => append(buf, edit),
         Overlay::WorkflowInputs { buffer, .. } => append(buffer, edit),
         Overlay::KanbanNew { buffer } | Overlay::BlackboardPost { buffer, .. } => {
@@ -5723,10 +5942,15 @@ fn edit_prompt(state: &mut AppState, edit: &Edit) {
     // Keep `selected_model` resolved to the new top-of-filter card (mirrors
     // the reset above, against the full list — see `AppState::selected_model`).
     if let Overlay::ModelPicker { query, .. } = &state.overlay {
-        state.selected_model = filter_models(&state.models, query)
-            .first()
-            .copied()
-            .unwrap_or(0);
+        state.selected_model = filter_run_models(
+            &state.models,
+            query,
+            state.default_mode,
+            state.hosted_critique.is_some(),
+        )
+        .first()
+        .copied()
+        .unwrap_or(0);
     }
     // Same re-resolution for the provider picker (Task 8) — see
     // `AppState::selected_provider`.
@@ -5762,6 +5986,8 @@ fn input_char(state: &mut AppState, c: char) {
         && state.composer.is_empty()
         && state.queue_editing.is_none()
     {
+        state.help_scroll = 0;
+        state.help_query.clear();
         state.overlay = Overlay::Help;
         return;
     }
@@ -6027,7 +6253,13 @@ fn begin_remove_selected(state: &mut AppState) {
     if let Overlay::ModelPicker { query, selected } = &state.overlay {
         let query = query.clone();
         let selected = *selected;
-        let Some(&idx) = filter_models(&state.models, &query).get(selected) else {
+        let Some(&idx) = filter_run_models(
+            &state.models,
+            &query,
+            state.default_mode,
+            state.hosted_critique.is_some(),
+        )
+        .get(selected) else {
             return;
         };
         let Some(card) = state.models.get(idx) else {
@@ -6422,6 +6654,10 @@ fn input_cancel(state: &mut AppState) {
                 ));
             }
         }
+        Overlay::ModelContextEdit(ref edit) => {
+            let edit = edit.clone();
+            crate::model_context::close(state, edit);
+        }
         Overlay::Backtrack(_) => {
             state.overlay = Overlay::None;
             state.backtrack_primed = false;
@@ -6532,7 +6768,7 @@ fn set_overlay_selected(state: &mut AppState, n: usize) {
             ref mut selected,
         } => {
             *selected = n;
-            let indices = filter_models(&state.models, query);
+            let indices = filter_run_models(&state.models, query, state.default_mode, state.hosted_critique.is_some());
             state.selected_model = indices.get(n).copied().unwrap_or(0);
         }
         Overlay::ProviderPicker {
@@ -6778,8 +7014,8 @@ fn submit_prompt(state: &mut AppState) {
             let can_list_models = card.can_list_models;
             let catalog_models = card.catalog_models;
             let has_key = card.has_key;
-            let requires_community_consent =
-                provider_id == "antigravity-acp" && card.auth.contains("third-party ToS risk");
+            let requires_community_consent = provider_id == "antigravity-community"
+                && card.auth.contains("third-party ToS risk");
             state.selected_provider = idx;
             state.onboard_flow = Some(OnboardFlow {
                 class,
@@ -7160,6 +7396,7 @@ fn submit_prompt(state: &mut AppState) {
         }
         // `mem::take` already closed the palette (left `None`); run the
         // highlighted command, which may open its own overlay.
+        Overlay::ModelContextEdit(edit) => crate::model_context::submit(state, edit),
         Overlay::Palette { query, selected } => {
             // The chosen command owns the flow from here, so `Esc` belongs to
             // whatever it opened rather than to the setup gate behind it.
@@ -7414,7 +7651,47 @@ fn submit_prompt(state: &mut AppState) {
         // showing. `mem::take` already closed the picker (left the overlay
         // `None`).
         Overlay::ModelPicker { query, selected } => {
-            if let Some(&idx) = filter_models(&state.models, &query).get(selected) {
+            if let Some(&idx) = filter_run_models(
+                &state.models,
+                &query,
+                state.default_mode,
+                state.hosted_critique.is_some(),
+            )
+            .get(selected)
+            {
+                if idx == HOSTED_AUTO_ROW {
+                    state.pending_model = Some(ModelId(HOSTED_AUTO_MODEL_ID.to_owned()));
+                    state.notice = Some((
+                        "Hosted Auto selected for your next run".into(),
+                        state.tick + 25,
+                    ));
+                    return;
+                }
+                if idx == HOSTED_CRITIQUE_ROW {
+                    use codypendent_protocol::ModelReadiness as Readiness;
+                    match state.hosted_critique.as_ref() {
+                        Some(Readiness::Ready { .. } | Readiness::Unverified { .. }) => {
+                            state.pending_model = Some(ModelId(HOSTED_CRITIQUE_MODEL_ID.into()));
+                            state.notice = Some((
+                                "Hosted Critique selected for your next run".into(),
+                                state.tick + 25,
+                            ));
+                        }
+                        readiness => {
+                            let detail = readiness
+                                .map(Readiness::detail)
+                                .filter(|detail| !detail.is_empty());
+                            state.notice = Some((
+                                detail
+                                    .unwrap_or("Hosted Critique readiness is unknown")
+                                    .to_owned(),
+                                state.tick + 40,
+                            ));
+                            state.overlay = Overlay::ModelPicker { query, selected };
+                        }
+                    }
+                    return;
+                }
                 if let Some(card) = state.models.get(idx) {
                     if let ModelReadiness::Unavailable(reason) = &card.readiness {
                         state.overlay = Overlay::ModelPicker { query, selected };
@@ -7470,7 +7747,7 @@ fn submit_prompt(state: &mut AppState) {
                     let available = card.available;
                     let catalog_models = card.catalog_models;
                     let has_key = card.has_key;
-                    let requires_community_consent = provider_id == "antigravity-acp"
+                    let requires_community_consent = provider_id == "antigravity-community"
                         && card.auth.contains("third-party ToS risk");
                     if available {
                         if requires_community_consent {
@@ -7514,6 +7791,15 @@ fn submit_prompt(state: &mut AppState) {
         Overlay::ModePicker { query, selected } => {
             if let Some(&idx) = filter_modes(&query).get(selected) {
                 let card = crate::state::MODE_CARDS[idx];
+                if card.mode != AgentMode::Build
+                    && state
+                        .pending_model
+                        .as_ref()
+                        .is_some_and(|id| id.0 == HOSTED_CRITIQUE_MODEL_ID)
+                {
+                    state.notice = Some(("Choose another model before leaving Build mode with Hosted Critique selected".into(), state.tick + 40));
+                    return;
+                }
                 state.default_mode = card.mode;
                 state.notice = Some((
                     format!("mode set to {} — applies to your next run", card.label),
@@ -7604,7 +7890,6 @@ fn submit_prompt(state: &mut AppState) {
             for block in &state.pasted_blocks {
                 text = text.replace(&block.marker, &block.text);
             }
-            state.pasted_blocks.clear();
 
             // An empty Enter with no runnable model opens setup — whether or
             // not a run exists. It used to require "no run at all", so after
@@ -7630,6 +7915,7 @@ fn submit_prompt(state: &mut AppState) {
                     state.notice = Some((format!("running shell: {cmd}"), state.tick + 25));
                     state.outbox.push(Intent::RunUserShell { command: cmd });
                 }
+                state.pasted_blocks.clear();
                 state.composer.clear();
                 state.composer_cursor = 0;
                 if let Some(run) = state.selected_run_mut() {
@@ -7662,6 +7948,7 @@ fn submit_prompt(state: &mut AppState) {
                         .outbox
                         .push(Intent::RememberMemory { text: memory_text });
                 }
+                state.pasted_blocks.clear();
                 state.composer.clear();
                 state.composer_cursor = 0;
                 if let Some(run) = state.selected_run_mut() {
@@ -7730,6 +8017,7 @@ fn submit_prompt(state: &mut AppState) {
                     });
                 }
             }
+            state.pasted_blocks.clear();
             state.composer.clear();
             state.composer_cursor = 0;
             // Snap the conversation back to the latest so the reply is in view.
@@ -8098,7 +8386,13 @@ fn begin_verify_key(state: &mut AppState) {
         // work here too — the only other way to verify was to leave for
         // `/keys` and find the same row again.
         Overlay::ModelPicker { query, selected } => {
-            let Some(&idx) = filter_models(&state.models, query).get(*selected) else {
+            let Some(&idx) = filter_run_models(
+                &state.models,
+                query,
+                state.default_mode,
+                state.hosted_critique.is_some(),
+            )
+            .get(*selected) else {
                 return;
             };
             idx
@@ -8120,16 +8414,16 @@ fn begin_verify_key(state: &mut AppState) {
 /// Fold a key-verification result back in: the notice reports it, and the
 /// model's card readiness is replaced with the honest answer so a hosted model
 /// stops claiming `Unverified` once it has actually been probed.
-fn on_model_key_verified(state: &mut AppState, model_id: &str, ok: bool, reason: &str) {
+fn on_model_key_verified(state: &mut AppState, model_id: &str, ok: Option<bool>, reason: &str) {
     if let Some(card) = state.models.iter_mut().find(|card| card.id.0 == model_id) {
-        card.readiness = if ok {
-            ModelReadiness::Ready
-        } else {
-            ModelReadiness::Unavailable(reason.to_owned())
+        card.readiness = match ok {
+            Some(true) => ModelReadiness::Ready,
+            Some(false) => ModelReadiness::Unavailable(reason.to_owned()),
+            None => ModelReadiness::Unverified,
         };
     }
     state.notice = Some((
-        if ok {
+        if ok == Some(true) {
             format!("{model_id}: key verified")
         } else {
             format!("{model_id}: {reason}")
@@ -8176,7 +8470,7 @@ fn begin_add_model(state: &mut AppState) {
                 card.available,
                 card.catalog_models,
                 card.has_key,
-                card.id == "antigravity-acp" && card.auth.contains("third-party ToS risk"),
+                card.id == "antigravity-community" && card.auth.contains("third-party ToS risk"),
                 query.clone(),
                 *selected,
             ),
@@ -8510,6 +8804,59 @@ fn parse_council_result_query(query: &str) -> Option<Option<String>> {
     Some(words.next().map(str::to_owned))
 }
 
+/// Catalogue refreshes may reorder rows while a picker is open. Keep focus on
+/// the provider's stable identity, including the onboarding lane's filter.
+fn replace_provider_catalog(state: &mut AppState, providers: Vec<crate::state::ProviderCard>) {
+    state.provider_catalog_status = crate::state::ProviderCatalogStatus::Idle;
+    let (indices, selected) = match &state.overlay {
+        Overlay::ProviderPicker { query, selected } => {
+            (filter_providers(&state.providers, query), *selected)
+        }
+        Overlay::OnboardProviderPicker {
+            class,
+            query,
+            selected,
+        } => (
+            filter_onboard_providers(&state.providers, *class, query),
+            *selected,
+        ),
+        _ => (
+            (0..state.providers.len()).collect(),
+            state.selected_provider,
+        ),
+    };
+    let focused = indices
+        .get(selected)
+        .and_then(|index| state.providers.get(*index))
+        .map(|card| card.id.clone());
+    state.providers = providers;
+    let restore = |indices: &[usize]| {
+        indices
+            .iter()
+            .position(|index| Some(&state.providers[*index].id) == focused.as_ref())
+            .unwrap_or_else(|| selected.min(indices.len().saturating_sub(1)))
+    };
+    match &mut state.overlay {
+        Overlay::ProviderPicker { query, selected } => {
+            let indices = filter_providers(&state.providers, query);
+            *selected = restore(&indices);
+            state.selected_provider = indices.get(*selected).copied().unwrap_or(0);
+        }
+        Overlay::OnboardProviderPicker {
+            class,
+            query,
+            selected,
+        } => {
+            let indices = filter_onboard_providers(&state.providers, *class, query);
+            *selected = restore(&indices);
+            state.selected_provider = indices.get(*selected).copied().unwrap_or(0);
+        }
+        _ => {
+            state.selected_provider = restore(&(0..state.providers.len()).collect::<Vec<_>>());
+        }
+    }
+}
+
 fn run_palette_command(state: &mut AppState, command: crate::palette::PaletteCommand) {
     use crate::palette::PaletteCommand;
     match command {
@@ -8522,6 +8869,12 @@ fn run_palette_command(state: &mut AppState, command: crate::palette::PaletteCom
         }
         PaletteCommand::SessionLibrary => open_session_library(state),
         PaletteCommand::Issues => state.overlay = Overlay::Issues,
+        PaletteCommand::ApprovalAuto => {
+            set_approval_mode(state, crate::state::ApprovalMode::Auto);
+        }
+        PaletteCommand::ApprovalAsk => {
+            set_approval_mode(state, crate::state::ApprovalMode::Ask);
+        }
         PaletteCommand::Setup => open_onboard(state),
         PaletteCommand::NewRun => state.overlay = Overlay::NewRun(String::new()),
         PaletteCommand::Context => state.overlay = Overlay::Context,
@@ -8568,12 +8921,17 @@ fn run_palette_command(state: &mut AppState, command: crate::palette::PaletteCom
                 selected: 0,
             };
         }
+        PaletteCommand::ModelContext => crate::model_context::begin(state),
         PaletteCommand::Provider => {
             state.selected_provider = 0;
             state.overlay = Overlay::ProviderPicker {
                 query: String::new(),
                 selected: 0,
             };
+        }
+        PaletteCommand::RefreshAgents => {
+            state.overlay = Overlay::None;
+            state.outbox.push(Intent::RefreshAgentCatalog);
         }
         // PR C2: open the mode picker with the cursor pre-selected on the
         // CURRENT default, so the picker's starting point reflects what the
@@ -8637,6 +8995,7 @@ fn run_palette_command(state: &mut AppState, command: crate::palette::PaletteCom
         }
         PaletteCommand::Help => {
             state.help_scroll = 0;
+            state.help_query.clear();
             state.overlay = Overlay::Help;
         }
         PaletteCommand::Detach => state.should_detach = true,
@@ -8664,8 +9023,53 @@ fn run_palette_command(state: &mut AppState, command: crate::palette::PaletteCom
     }
 }
 
-/// Ask the harness to seed and subscribe the focused document. The intent is a
-/// no-op when the Docs projection is empty and is idempotent in the harness.
+fn set_approval_mode(state: &mut AppState, mode: crate::state::ApprovalMode) {
+    // Deliberately leaves any open overlay alone: the aliases are composer
+    // commands (see `map_accessible_input`), and a settings write must never
+    // discard an editor buffer or wizard behind the caller's back.
+    if state.approval_mode_pending {
+        state.notice = Some((
+            "approval settings are updating; try again shortly".to_owned(),
+            state.tick + 25,
+        ));
+        return;
+    }
+    state.outbox.push(Intent::SetApprovalMode { mode });
+}
+
+fn approval_mode_loaded(
+    state: &mut AppState,
+    result: Result<crate::state::ApprovalMode, String>,
+    requested: Option<crate::state::ApprovalMode>,
+) {
+    state.approval_mode_pending = false;
+    match result {
+        Ok(mode) => {
+            state.approval_mode = Some(mode);
+            if let Some(requested) = requested {
+                let message = if requested != mode {
+                    format!(
+                        "{} saved; this repository requires {} for new runs",
+                        requested.label(),
+                        mode.label()
+                    )
+                } else {
+                    format!("{} approvals for new runs", mode.label())
+                };
+                state.notice = Some((message, state.tick + 50));
+            }
+        }
+        Err(error) => {
+            state.approval_mode = None;
+            reduce(
+                state,
+                Action::Issue(format!("approval settings unavailable: {error}")),
+            );
+        }
+    }
+}
+
+/// Ask the harness to seed and subscribe the focused document.
 fn watch_focused_doc(state: &mut AppState) {
     if let Some(document_id) = state.focused_doc().map(|doc| doc.document_id) {
         state.outbox.push(Intent::WatchDocument { document_id });
@@ -8822,6 +9226,14 @@ pub(crate) fn capability_label(action: &ProposedAction) -> String {
         ProposedAction::NetworkRequest { destination } => format!("NetworkConnect ({destination})"),
         ProposedAction::GitCommit { repository } => format!("GitCommit ({repository})"),
         ProposedAction::GitPush { remote, branch } => format!("GitPush ({remote} {branch})"),
+        ProposedAction::GitHubMutation { repository, .. } => format!("GitHub write ({repository})"),
+        ProposedAction::RestoreCheckpoint { worktree, .. } => {
+            format!("FileWrite (restore {worktree})")
+        }
+        ProposedAction::AcpToolCall { agent, .. } => format!("ACP tool ({agent})"),
+        ProposedAction::WriteProcessStdin { process_id, .. } => {
+            format!("CommandExecute (stdin to {process_id})")
+        }
         ProposedAction::PublishDocument { target, .. } => format!("GitCommit ({target})"),
         ProposedAction::McpToolCall { server, tool, .. } => {
             format!("McpToolCall ({server}.{tool})")
@@ -10568,6 +10980,128 @@ mod tests {
     }
 
     #[test]
+    fn acp_tool_refinements_and_out_of_order_completions_keep_call_identity() {
+        let mut s = AppState::new();
+        let run_id = RunId::new();
+        reduce(
+            &mut s,
+            system_ev(EventBody::RunStarted {
+                run_id,
+                objective: "review".to_owned(),
+                mode: AgentMode::Build,
+            }),
+        );
+        for id in ["acp:first", "acp:second"] {
+            reduce(
+                &mut s,
+                system_ev(EventBody::ToolStarted {
+                    run_id,
+                    tool: id.to_owned(),
+                    args_digest: String::new(),
+                    label: Some("Terminal".to_owned()),
+                }),
+            );
+        }
+        reduce(
+            &mut s,
+            system_ev(EventBody::ToolUpdated {
+                run_id,
+                tool: "acp:first".to_owned(),
+                label: Some("Terminal · git status".to_owned()),
+            }),
+        );
+        reduce(
+            &mut s,
+            system_ev(EventBody::ToolCompleted {
+                run_id,
+                tool: "acp:second".to_owned(),
+                outcome: ToolOutcome::Failed {
+                    message: "failed second".to_owned(),
+                },
+                artifact: None,
+            }),
+        );
+        assert_eq!(
+            s.runs[0].activity,
+            RunActivity::RunningTool("Terminal · git status".to_owned())
+        );
+        reduce(
+            &mut s,
+            system_ev(EventBody::ToolCompleted {
+                run_id,
+                tool: "acp:first".to_owned(),
+                outcome: ToolOutcome::Succeeded,
+                artifact: None,
+            }),
+        );
+        let tools: Vec<_> = s.runs[0]
+            .transcript
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Tool(card) => Some(card),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].label.as_deref(), Some("Terminal · git status"));
+        assert_eq!(tools[0].outcome, Some(ToolOutcome::Succeeded));
+        assert!(
+            matches!(&tools[1].outcome, Some(ToolOutcome::Failed { message }) if message == "failed second")
+        );
+    }
+
+    #[test]
+    fn older_acp_tool_with_a_lost_call_identity_finishes_without_an_invented_outcome() {
+        let mut s = AppState::new();
+        let run_id = RunId::new();
+        reduce(
+            &mut s,
+            system_ev(EventBody::RunStarted {
+                run_id,
+                objective: "review".to_owned(),
+                mode: AgentMode::Build,
+            }),
+        );
+        reduce(
+            &mut s,
+            system_ev(EventBody::ToolStarted {
+                run_id,
+                tool: "Terminal".to_owned(),
+                args_digest: String::new(),
+                label: None,
+            }),
+        );
+        reduce(
+            &mut s,
+            system_ev(EventBody::ToolCompleted {
+                run_id,
+                tool: "toolu_missing_start_id".to_owned(),
+                outcome: ToolOutcome::Succeeded,
+                artifact: None,
+            }),
+        );
+        reduce(
+            &mut s,
+            system_ev(EventBody::RunCompleted {
+                run_id,
+                disposition: RunDisposition::Completed { summary: None },
+                chronicle: artifact(),
+            }),
+        );
+        let tools: Vec<_> = s.runs[0]
+            .transcript
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Tool(card) => Some(card),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools[0].status, ToolStatus::Completed);
+        assert_eq!(tools[0].outcome, None);
+        assert_eq!(tools[1].outcome, Some(ToolOutcome::Succeeded));
+    }
+
+    #[test]
     fn completion_named_by_target_reconciles_the_running_card_not_a_cross() {
         // Regression: the ACP bridge labels a completion by the tool's TARGET
         // (e.g. a file path) while the start named the tool KIND (e.g. `read`),
@@ -10944,6 +11478,79 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn retry_failed_run_uses_configured_model_after_reported_or_unknown_response() {
+        for reported in ["provider/raw-snapshot", ""] {
+            let mut state = AppState::new();
+            let run_id = RunId::new();
+            let agent_id = codypendent_protocol::AgentId::new();
+            let configured = ModelId("configured-provider-alias".to_owned());
+            let actor = |model: &str| Actor::Agent {
+                agent_id,
+                run_id,
+                model: ModelId(model.to_owned()),
+            };
+            reduce(
+                &mut state,
+                system_ev(EventBody::RunStarted {
+                    run_id,
+                    objective: "retry this change".to_owned(),
+                    mode: AgentMode::Build,
+                }),
+            );
+            reduce(
+                &mut state,
+                ev(
+                    actor(&configured.0),
+                    EventBody::RunStateChanged {
+                        run_id,
+                        state: RunState::Running,
+                    },
+                ),
+            );
+            reduce(
+                &mut state,
+                ev(
+                    actor(reported),
+                    EventBody::ModelStreamDelta {
+                        run_id,
+                        text: "partial response before failure".to_owned(),
+                        thought: false,
+                    },
+                ),
+            );
+            // The durable terminal event identifies the configured execution
+            // route; a provider response identifier is not a retry target.
+            reduce(
+                &mut state,
+                ev(
+                    actor(&configured.0),
+                    EventBody::RunCompleted {
+                        run_id,
+                        disposition: RunDisposition::Failed {
+                            reason: "provider stream failed".to_owned(),
+                            error: None,
+                        },
+                        chronicle: artifact(),
+                    },
+                ),
+            );
+            let _ = state.drain_outbox();
+
+            reduce(&mut state, Action::RetryFailedRun);
+
+            assert_eq!(
+                state.drain_outbox(),
+                vec![Intent::StartRun {
+                    objective: "retry this change".to_owned(),
+                    mode: AgentMode::Build,
+                    model: Some(configured),
+                }],
+                "response identity {reported:?} must not replace the retry route"
+            );
+        }
+    }
+
     /// Task 3: `RunActivity` is derived purely from folding run-state,
     /// streaming, and tool-lifecycle events — never fetched. Walks a run
     /// through every transition the reducer owns: `Running` ⇒ `Thinking`, a
@@ -11184,11 +11791,168 @@ mod tests {
             }),
         );
         reduce(&mut s, Action::Cancel);
-        assert!(matches!(s.overlay, Overlay::ConfirmCancel));
+        assert_eq!(s.overlay, Overlay::ConfirmCancel { run_id });
         assert!(s.outbox.is_empty(), "no cancel until confirmed");
         reduce(&mut s, Action::ConfirmCancel);
         assert!(matches!(s.overlay, Overlay::None));
         assert_eq!(s.drain_outbox(), vec![Intent::CancelRun { run_id }]);
+    }
+
+    #[test]
+    fn cancel_confirmation_keeps_its_target_when_another_run_starts() {
+        let mut s = AppState::new();
+        let original = RunId::new();
+        let incoming = RunId::new();
+        for (run_id, objective) in [(original, "original"), (incoming, "another client")] {
+            reduce(
+                &mut s,
+                system_ev(EventBody::RunStarted {
+                    run_id,
+                    objective: objective.to_owned(),
+                    mode: AgentMode::Build,
+                }),
+            );
+            if run_id == original {
+                reduce(&mut s, Action::Cancel);
+            }
+        }
+        assert_eq!(s.selected_run().unwrap().run_id, incoming);
+        assert_eq!(s.overlay, Overlay::ConfirmCancel { run_id: original });
+        reduce(&mut s, Action::ConfirmCancel);
+        assert_eq!(
+            s.drain_outbox(),
+            vec![Intent::CancelRun { run_id: original }]
+        );
+        assert_eq!(s.selected_run().unwrap().run_id, incoming);
+        reduce(&mut s, Action::ConfirmCancel);
+        assert!(s.outbox.is_empty(), "a repeated confirmation does nothing");
+    }
+
+    #[test]
+    fn cancel_confirmation_does_not_cancel_finished_or_missing_runs() {
+        for terminal in [RunState::Completed, RunState::Failed, RunState::Cancelled] {
+            let mut s = AppState::new();
+            let run_id = RunId::new();
+            reduce(
+                &mut s,
+                system_ev(EventBody::RunStarted {
+                    run_id,
+                    objective: "finishes during review".to_owned(),
+                    mode: AgentMode::Build,
+                }),
+            );
+            reduce(&mut s, Action::Cancel);
+            reduce(
+                &mut s,
+                system_ev(EventBody::RunStateChanged {
+                    run_id,
+                    state: terminal,
+                }),
+            );
+            reduce(&mut s, Action::ConfirmCancel);
+            assert!(s.outbox.is_empty(), "{terminal:?} is already terminal");
+            assert_eq!(s.overlay, Overlay::None);
+            assert!(s.notice.as_ref().unwrap().0.contains("already finished"));
+            reduce(&mut s, Action::Cancel);
+            assert_eq!(
+                s.overlay,
+                Overlay::None,
+                "finished runs cannot open cancellation"
+            );
+        }
+
+        let mut missing = AppState::new();
+        missing.overlay = Overlay::ConfirmCancel {
+            run_id: RunId::new(),
+        };
+        reduce(&mut missing, Action::ConfirmCancel);
+        assert!(missing.outbox.is_empty());
+        assert_eq!(missing.overlay, Overlay::None);
+        assert!(missing
+            .notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("no longer available"));
+    }
+
+    #[test]
+    fn run_control_keys_steer_pause_resume_and_confirm_without_losing_the_draft() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        fn press(state: &mut AppState, code: KeyCode) {
+            let action = crate::input::map_event(
+                &Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                state.input_mode(),
+                100,
+                &[],
+            );
+            reduce(state, action);
+        }
+
+        let mut s = AppState::new();
+        let run_id = RunId::new();
+        reduce(
+            &mut s,
+            system_ev(EventBody::RunStarted {
+                run_id,
+                objective: "work while I draft".to_owned(),
+                mode: AgentMode::Build,
+            }),
+        );
+        s.composer = "keep this follow-up draft".to_owned();
+        s.composer_cursor = 9;
+        press(&mut s, KeyCode::F(7));
+        assert_eq!(s.overlay, Overlay::Steering(String::new()));
+        assert!(s.outbox.is_empty());
+        for character in "change course".chars() {
+            press(&mut s, KeyCode::Char(character));
+        }
+        press(&mut s, KeyCode::Enter);
+        assert_eq!(
+            s.drain_outbox(),
+            vec![Intent::QueuePrompt {
+                text: "change course".to_owned(),
+                mode: AgentMode::Build,
+                delivery: codypendent_protocol::PromptDelivery::Steer,
+            }]
+        );
+        assert_eq!(s.composer, "keep this follow-up draft");
+        assert_eq!(s.composer_cursor, 9);
+        press(&mut s, KeyCode::F(8));
+        assert_eq!(s.drain_outbox(), vec![Intent::PauseRun { run_id }]);
+        reduce(
+            &mut s,
+            system_ev(EventBody::RunStateChanged {
+                run_id,
+                state: RunState::Paused,
+            }),
+        );
+        press(&mut s, KeyCode::F(8));
+        assert_eq!(s.drain_outbox(), vec![Intent::ResumeRun { run_id }]);
+        press(&mut s, KeyCode::F(9));
+        assert_eq!(s.overlay, Overlay::ConfirmCancel { run_id });
+        assert!(s.outbox.is_empty(), "F9 only asks for confirmation");
+        press(&mut s, KeyCode::Esc);
+        assert_eq!(s.overlay, Overlay::None);
+        assert!(s.outbox.is_empty());
+        assert_eq!(s.composer, "keep this follow-up draft");
+        assert_eq!(s.composer_cursor, 9);
+        press(&mut s, KeyCode::F(9));
+        press(&mut s, KeyCode::Enter);
+        assert_eq!(s.drain_outbox(), vec![Intent::CancelRun { run_id }]);
+        assert_eq!(s.composer, "keep this follow-up draft");
+        assert_eq!(s.composer_cursor, 9);
+        press(&mut s, KeyCode::Enter);
+        assert_eq!(
+            s.drain_outbox(),
+            vec![Intent::QueuePrompt {
+                text: "keep this follow-up draft".to_owned(),
+                mode: AgentMode::Build,
+                delivery: codypendent_protocol::PromptDelivery::Queue,
+            }],
+            "ordinary composer submission queues a follow-up instead of steering"
+        );
     }
 
     #[test]
@@ -13726,8 +14490,10 @@ mod tests {
         reduce(&mut state, Action::SelectLast);
         assert!(matches!(
             state.overlay,
-            Overlay::ModelPicker { selected: 29, .. }
+            Overlay::ModelPicker { selected: 30, .. }
         ));
+        assert_eq!(state.selected_model, HOSTED_AUTO_ROW);
+        reduce(&mut state, Action::SelectPrev);
         assert_eq!(state.selected_model, 29);
 
         reduce(&mut state, Action::SelectFirst);
@@ -13736,6 +14502,111 @@ mod tests {
             Overlay::ModelPicker { selected: 0, .. }
         ));
         assert_eq!(state.selected_model, 0);
+    }
+
+    #[test]
+    fn model_picker_stages_hosted_auto_for_new_runs_and_leaves_manual_pins_available() {
+        let mut state = AppState::new();
+        state.models = vec![model_card("codex-pinned", "openai-compatible")];
+        open_model_picker(&mut state);
+        for character in "Hosted Auto".chars() {
+            reduce(&mut state, Action::InputChar(character));
+        }
+        assert!(crate::accessible::accessible_snapshot(&state)
+            .contains("Hosted Auto; Route by task difficulty"));
+        assert!(state.focused_model().is_none());
+        reduce(&mut state, Action::InputSubmit);
+        let hosted_auto = ModelId(HOSTED_AUTO_MODEL_ID.to_owned());
+        assert_eq!(state.pending_model, Some(hosted_auto.clone()));
+        assert_eq!(state.models.len(), 1);
+
+        reduce(&mut state, Action::NewRun);
+        for character in "fix the test".chars() {
+            reduce(&mut state, Action::InputChar(character));
+        }
+        reduce(&mut state, Action::InputSubmit);
+        assert_eq!(
+            state.drain_outbox(),
+            vec![Intent::StartRun {
+                objective: "fix the test".into(),
+                mode: AgentMode::Build,
+                model: Some(hosted_auto.clone()),
+            }]
+        );
+
+        let run_id = RunId::new();
+        reduce(
+            &mut state,
+            system_ev(EventBody::RunStarted {
+                run_id,
+                objective: "fix the test".into(),
+                mode: AgentMode::Build,
+            }),
+        );
+        reduce(
+            &mut state,
+            system_ev(EventBody::RunCompleted {
+                run_id,
+                disposition: RunDisposition::Completed { summary: None },
+                chronicle: artifact(),
+            }),
+        );
+        for character in "follow up".chars() {
+            reduce(&mut state, Action::InputChar(character));
+        }
+        reduce(&mut state, Action::InputSubmit);
+        assert_eq!(
+            state.drain_outbox(),
+            vec![Intent::SubmitUserInput {
+                text: "follow up".into(),
+                mode: AgentMode::Build,
+                model: Some(hosted_auto),
+            }]
+        );
+
+        open_model_picker(&mut state);
+        reduce(&mut state, Action::InputSubmit);
+        assert_eq!(state.pending_model, Some(ModelId("codex-pinned".into())));
+    }
+
+    #[test]
+    fn model_picker_stages_hosted_critique_when_configured_for_build() {
+        let mut state = AppState::new();
+        state.models = vec![model_card("codex-pinned", "openai-compatible")];
+        open_model_picker(&mut state);
+        assert!(!crate::accessible::accessible_snapshot(&state).contains("Hosted Critique"));
+        state.hosted_critique = Some(codypendent_protocol::ModelReadiness::Unavailable {
+            detail: "Critic credential is unavailable".into(),
+            error: None,
+        });
+        for character in "Hosted Critique".chars() {
+            reduce(&mut state, Action::InputChar(character));
+        }
+        assert!(crate::accessible::accessible_snapshot(&state)
+            .contains("Critic credential is unavailable"));
+        reduce(&mut state, Action::InputSubmit);
+        assert!(state.pending_model.is_none());
+        state.hosted_critique = Some(codypendent_protocol::ModelReadiness::Unverified {
+            detail: "Configured".into(),
+        });
+        reduce(&mut state, Action::InputSubmit);
+        assert_eq!(
+            state.pending_model,
+            Some(ModelId(HOSTED_CRITIQUE_MODEL_ID.into()))
+        );
+        reduce(&mut state, Action::NewRun);
+        for character in "fix the test".chars() {
+            reduce(&mut state, Action::InputChar(character));
+        }
+        reduce(&mut state, Action::InputSubmit);
+        assert_eq!(
+            state.drain_outbox(),
+            vec![Intent::StartRun {
+                objective: "fix the test".into(),
+                mode: AgentMode::Build,
+                model: Some(ModelId(HOSTED_CRITIQUE_MODEL_ID.into())),
+            }]
+        );
     }
 
     #[test]
@@ -14482,7 +15353,12 @@ mod tests {
             Some("hosted-gpt")
         );
 
+        reduce(&mut s, Action::SelectNext);
+        assert_eq!(s.selected_model, HOSTED_AUTO_ROW);
+        assert!(s.focused_model().is_none());
         reduce(&mut s, Action::SelectNext); // clamps at the end
+        assert_eq!(s.selected_model, HOSTED_AUTO_ROW);
+        reduce(&mut s, Action::SelectPrev);
         assert_eq!(s.selected_model, 1);
         reduce(&mut s, Action::SelectPrev);
         assert_eq!(s.selected_model, 0);
@@ -15117,7 +15993,7 @@ mod tests {
     fn antigravity_requires_explicit_risk_consent_before_install_or_probe() {
         let mut s = AppState::new();
         let mut antigravity = provider_card(
-            "antigravity-acp",
+            "antigravity-community",
             "Google Antigravity (community bridge)",
             "acp",
             "acp: verified install · third-party ToS risk",
@@ -15140,7 +16016,7 @@ mod tests {
                 ref query,
                 selected: 0,
                 onboard_class: None,
-            } if provider_id == "antigravity-acp" && query == "anti"
+            } if provider_id == "antigravity-community" && query == "anti"
         ));
         assert!(
             s.drain_outbox().is_empty(),
@@ -15161,7 +16037,7 @@ mod tests {
     fn antigravity_consent_enters_the_verified_acp_model_probe() {
         let mut s = AppState::new();
         s.overlay = Overlay::ConfirmCommunityAcpInstall {
-            provider_id: "antigravity-acp".to_owned(),
+            provider_id: "antigravity-community".to_owned(),
             query: "anti".to_owned(),
             selected: 0,
             onboard_class: None,
@@ -15172,14 +16048,14 @@ mod tests {
         assert_eq!(
             s.overlay,
             Overlay::AddModelQuerying {
-                provider_id: "antigravity-acp".to_owned(),
+                provider_id: "antigravity-community".to_owned(),
                 api_key: None,
             }
         );
         assert_eq!(
             s.drain_outbox(),
             vec![Intent::QueryProviderModels {
-                provider_id: "antigravity-acp".to_owned(),
+                provider_id: "antigravity-community".to_owned(),
                 api_key: None,
                 refresh: false,
             }]
@@ -15190,7 +16066,7 @@ mod tests {
     fn installed_antigravity_bridge_does_not_repeat_the_consent_prompt() {
         let mut s = AppState::new();
         let mut antigravity = provider_card(
-            "antigravity-acp",
+            "antigravity-community",
             "Google Antigravity (community bridge)",
             "acp",
             "acp: local · pinned community bridge",
@@ -15209,7 +16085,7 @@ mod tests {
         assert!(matches!(s.overlay, Overlay::AddModelQuerying { .. }));
         assert!(matches!(
             s.drain_outbox().as_slice(),
-            [Intent::QueryProviderModels { provider_id, .. }] if provider_id == "antigravity-acp"
+            [Intent::QueryProviderModels { provider_id, .. }] if provider_id == "antigravity-community"
         ));
     }
 
@@ -16830,7 +17706,7 @@ mod tests {
             &mut s,
             Action::ModelKeyVerified {
                 model_id: "groq/llama".to_owned(),
-                ok: true,
+                ok: Some(true),
                 reason: String::new(),
             },
         );
@@ -16840,7 +17716,7 @@ mod tests {
             &mut s,
             Action::ModelKeyVerified {
                 model_id: "groq/llama".to_owned(),
-                ok: false,
+                ok: Some(false),
                 reason: "provider returned HTTP 401 from /models".to_owned(),
             },
         );
@@ -17245,6 +18121,227 @@ mod tests {
             unreachable!()
         };
         patch.expanded
+    }
+
+    #[test]
+    fn patch_navigation_preserves_draft_and_walks_files_and_hunks() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let mut s = run_with_two_folds();
+        let TranscriptEntry::Patch(patch) = &mut s.runs[0].transcript[3] else {
+            unreachable!()
+        };
+        patch.preview = "diff --git a/one.rs b/one.rs\n--- a/one.rs\n+++ b/one.rs\n@@ -1 +1 @@\n-a\n+b\n@@ -8 +8 @@\n-c\n+d\ndiff --git a/two.rs b/two.rs\n--- a/two.rs\n+++ b/two.rs\n@@ -2 +2 @@\n-e\n+f".into();
+        s.composer = "keep this draft".into();
+        s.composer_cursor = s.composer.len();
+        s.drain_outbox();
+        reduce(&mut s, Action::BrowseFoldPrev);
+        let press = |s: &mut AppState, c, modifiers| {
+            let action = crate::input::map_event(
+                &Event::Key(KeyEvent::new(KeyCode::Char(c), modifiers)),
+                s.input_mode(),
+                100,
+                &[],
+            );
+            reduce(s, action);
+        };
+        press(&mut s, 'n', KeyModifiers::ALT);
+        let selected = |s: &AppState| {
+            let TranscriptEntry::Patch(patch) = &s.runs[0].transcript[3] else {
+                unreachable!()
+            };
+            patch.review.as_ref().unwrap().start
+        };
+        assert_eq!(selected(&s), 3);
+        press(&mut s, 'n', KeyModifiers::ALT);
+        assert_eq!(selected(&s), 6);
+        press(&mut s, 'N', KeyModifiers::ALT | KeyModifiers::SHIFT);
+        assert_eq!(selected(&s), 9);
+        press(&mut s, 'p', KeyModifiers::ALT | KeyModifiers::SHIFT);
+        assert_eq!(selected(&s), 0);
+        press(&mut s, 'p', KeyModifiers::ALT | KeyModifiers::SHIFT);
+        assert_eq!(selected(&s), 0, "file navigation saturates");
+        assert_eq!(s.composer, "keep this draft");
+        assert_eq!(s.composer_cursor, s.composer.len());
+        assert!(
+            s.outbox.is_empty(),
+            "reviewing a preview never issues a command"
+        );
+        reduce(&mut s, Action::InputNewline);
+        let TranscriptEntry::Patch(patch) = &s.runs[0].transcript[3] else {
+            unreachable!()
+        };
+        assert!(patch.expanded);
+        assert!(
+            patch.review.is_none(),
+            "Alt-Enter restores the full preview first"
+        );
+        reduce(&mut s, Action::InputNewline);
+        assert!(!patch_expanded(&s));
+    }
+
+    #[test]
+    fn reviewed_source_handoff_keeps_draft_and_originating_run() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let mut s = run_with_two_folds();
+        let original = s.runs[0].run_id;
+        let TranscriptEntry::Patch(patch) = &mut s.runs[0].transcript[3] else {
+            unreachable!()
+        };
+        patch.preview = "diff --git a/b/source.rs b/b/source.rs\n--- a/b/source.rs\n+++ b/b/source.rs\n@@ -2,2 +42,2 @@\n-old\n+new\n@@ -7 +100 @@\n-x\n+y".into();
+        add_a_second_turn(&mut s);
+        s.composer = "unfinished draft".into();
+        s.composer_cursor = 4;
+        s.drain_outbox();
+        reduce(&mut s, Action::ActivateFold { run: 0, entry: 3 });
+        reduce(
+            &mut s,
+            Action::NavigatePatch {
+                forward: true,
+                files: false,
+            },
+        );
+        reduce(
+            &mut s,
+            Action::NavigatePatch {
+                forward: true,
+                files: false,
+            },
+        );
+        let action = crate::input::map_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT)),
+            s.input_mode(),
+            100,
+            &[],
+        );
+        assert_eq!(action, Action::OpenReviewedSource);
+        reduce(&mut s, action);
+        assert_eq!(
+            s.drain_outbox(),
+            vec![Intent::OpenReviewedSource {
+                run_id: original,
+                file: "b/source.rs".into(),
+                line: 100,
+            }]
+        );
+        assert_eq!(
+            s.selected_run, 1,
+            "editor request belongs to the browsed older run"
+        );
+        assert_eq!(s.composer, "unfinished draft");
+        assert_eq!(s.composer_cursor, 4);
+        s.overlay = Overlay::Help;
+        reduce(&mut s, Action::OpenReviewedSource);
+        assert!(s.outbox.is_empty(), "modal overlays never launch an editor");
+    }
+
+    #[test]
+    fn reviewed_source_handoff_handles_diff_metadata_and_refuses_bad_targets() {
+        let mut s = run_with_two_folds();
+        let TranscriptEntry::Patch(patch) = &mut s.runs[0].transcript[3] else {
+            unreachable!()
+        };
+        patch.files = vec!["image.png".into()];
+        for (preview, expected) in [
+            (
+                "diff --git a/old b/new\nrename from old\nrename to b/new",
+                Some(("b/new", 1)),
+            ),
+            (
+                "diff --git a/image.png b/image.png\nBinary files differ",
+                Some(("image.png", 1)),
+            ),
+            (
+                "diff --git a/a b/a\n+++ \"b/a space.rs\"\n@@ -1 +9 @@\n+++ not-metadata",
+                Some(("a space.rs", 9)),
+            ),
+            (
+                "diff --git a/a space.rs b/a space.rs\n+++ b/a space.rs\t\n@@ -1 +9 @@",
+                Some(("a space.rs", 9)),
+            ),
+            (
+                "diff --git a/a b/a\n+++ b/a\n@@ -1 +0,0 @@\n-old",
+                Some(("a", 1)),
+            ),
+            (
+                "diff --git a/a b/a\ndeleted file mode 100644\n+++ /dev/null",
+                None,
+            ),
+            ("diff --git a/a b/a\n+++ b/../outside\n@@ -1 +2 @@", None),
+            ("diff --git a/a b/a\n+++ /absolute\n@@ -1 +2 @@", None),
+            ("diff --git a/a b/a\n+++ b/a\n@@ malformed @@", None),
+        ] {
+            patch.preview = preview.into();
+            patch.review = None;
+            let actual = patch.reviewed_source();
+            assert_eq!(
+                actual.ok(),
+                expected.map(|(file, line)| (file.to_owned(), line)),
+                "{preview}"
+            );
+        }
+    }
+
+    #[test]
+    fn patch_navigation_handles_metadata_only_and_overlay_scope() {
+        let mut s = run_with_two_folds();
+        let TranscriptEntry::Patch(patch) = &mut s.runs[0].transcript[3] else {
+            unreachable!()
+        };
+        patch.preview = "diff --git a/old b/new\nsimilarity index 100%\nrename from old\nrename to new\ndiff --git a/image b/image\nBinary files differ".into();
+        patch.preview_truncated = true;
+        reduce(&mut s, Action::BrowseFoldPrev);
+        reduce(
+            &mut s,
+            Action::NavigatePatch {
+                forward: true,
+                files: false,
+            },
+        );
+        assert!(
+            !patch_expanded(&s),
+            "no invented hunks for metadata-only changes"
+        );
+        reduce(
+            &mut s,
+            Action::NavigatePatch {
+                forward: true,
+                files: true,
+            },
+        );
+        let TranscriptEntry::Patch(patch) = &s.runs[0].transcript[3] else {
+            unreachable!()
+        };
+        assert_eq!(patch.review.as_ref().unwrap().end, 4);
+        let first = patch.clone();
+        s.overlay = Overlay::Help;
+        reduce(
+            &mut s,
+            Action::NavigatePatch {
+                forward: true,
+                files: true,
+            },
+        );
+        let TranscriptEntry::Patch(patch) = &s.runs[0].transcript[3] else {
+            unreachable!()
+        };
+        assert_eq!(patch, &first);
+        s.overlay = Overlay::None;
+        reduce(
+            &mut s,
+            Action::NavigatePatch {
+                forward: true,
+                files: true,
+            },
+        );
+        let TranscriptEntry::Patch(patch) = &s.runs[0].transcript[3] else {
+            unreachable!()
+        };
+        assert_eq!(patch.review.as_ref().unwrap().start, 4);
+        assert_eq!(patch.review.as_ref().unwrap().end, 6);
+        assert!(
+            patch.preview_truncated,
+            "navigation must not claim an entire artifact"
+        );
     }
 
     #[test]
@@ -17941,6 +19038,7 @@ mod tests {
             preview: "@@".to_owned(),
             preview_truncated: false,
             expanded: false,
+            review: None,
         })
         .is_foldable());
         assert!(TranscriptEntry::Backstage {
@@ -19212,6 +20310,7 @@ mod tests {
                 prompt_tokens: Some(10_000),
                 completion_tokens: Some(642),
                 cost_micros: Some(3_400),
+                coverage: None,
             }),
         );
         let run = state.runs.first().expect("the run");
@@ -19251,6 +20350,7 @@ mod tests {
                 prompt_tokens: Some(1_234),
                 completion_tokens: Some(567),
                 cost_micros: None,
+                coverage: None,
             }),
         );
         reduce(
@@ -19260,6 +20360,7 @@ mod tests {
                 prompt_tokens: None,
                 completion_tokens: None,
                 cost_micros: Some(2_500),
+                coverage: None,
             }),
         );
         let run = state.runs.first().expect("the run");

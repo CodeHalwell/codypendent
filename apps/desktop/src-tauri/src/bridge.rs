@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use codypendent_protocol::{
     AgentMode, AnalyticsExportRequest, AnalyticsExportResult, AnalyticsPage, AnalyticsQuery,
-    ApprovalDecision, ApprovalId, ArtifactRef, InboxEntry, InboxListQuery, InboxMutation,
-    InboxPage, RunId, SessionId,
+    ApprovalDecision, ApprovalId, ApprovalScope, ArtifactRef, InboxEntry, InboxListQuery,
+    InboxMutation, InboxPage, RunId, SessionId,
 };
 use tauri::ipc::{Channel, Response};
-use tauri::State;
+use tauri::{Emitter, State};
 use tokio::sync::Mutex;
 
 // Session-library, workflow and blackboard contracts. A second `use` block on
@@ -30,7 +30,9 @@ use crate::daemon::{
 
 // LOCAL CONFIG (models.toml, providers.toml, auth.json). A third additive `use`
 // block, for the same reason as the one above.
-use codypendent_protocol::ModelId;
+use codypendent_protocol::{
+    ModelId, ModelReadiness, HOSTED_AUTO_MODEL_ID, HOSTED_CRITIQUE_MODEL_ID,
+};
 
 // Run lifecycle (`PauseRun`/`ResumeRun`) and the pending-prompt queue
 // (`QueuePrompt` and friends). A fourth additive `use` block, same reason.
@@ -68,6 +70,8 @@ impl FrameSink for ChannelSink {
 #[derive(Default)]
 pub struct Bridge {
     connection: Mutex<Option<Connected>>,
+    attempt: Mutex<ConnectionAttempt>,
+    connect_lock: Mutex<()>,
     /// The mode and model the operator has staged for the NEXT run.
     ///
     /// Client state, exactly as in the TUI: picking a mode sets
@@ -80,6 +84,35 @@ pub struct Bridge {
     run_defaults: Mutex<RunDefaults>,
 }
 
+#[derive(Default)]
+struct ConnectionAttempt {
+    epoch: u64,
+    generation: Option<u64>,
+}
+
+impl ConnectionAttempt {
+    fn begin(&mut self, generation: Option<u64>) -> u64 {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.generation = Some(generation.unwrap_or(0));
+        self.epoch
+    }
+
+    fn cancel(&mut self, generation: Option<u64>) {
+        if generation.is_none() || self.generation == generation {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.generation = None;
+        }
+    }
+
+    fn validate(&self, epoch: u64) -> Result<(), String> {
+        if self.epoch == epoch && self.generation.is_some() {
+            Ok(())
+        } else {
+            Err("workspace connection was superseded".to_owned())
+        }
+    }
+}
+
 /// What the next run will use unless the caller overrides it.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RunDefaults {
@@ -88,6 +121,8 @@ pub struct RunDefaults {
     /// The pinned model id, or `None` for "let the daemon choose". Never a
     /// fabricated default: an unpinned selection is absent, not a guess.
     pub model: Option<ModelId>,
+    #[serde(skip)]
+    model_selection_revision: u64,
 }
 
 impl Default for RunDefaults {
@@ -97,8 +132,16 @@ impl Default for RunDefaults {
         Self {
             mode: AgentMode::Build,
             model: None,
+            model_selection_revision: 0,
         }
     }
+}
+
+fn is_hosted_run_mode(model: &ModelId) -> bool {
+    matches!(
+        model.0.as_str(),
+        HOSTED_AUTO_MODEL_ID | HOSTED_CRITIQUE_MODEL_ID
+    )
 }
 
 impl RunDefaults {
@@ -109,14 +152,37 @@ impl RunDefaults {
     /// preference.
     fn restored() -> Self {
         let stored = crate::repository::stored_run_defaults().unwrap_or_default();
-        let model = stored
-            .model
-            .map(ModelId)
-            .filter(|model| crate::models::model_is_configured(model).unwrap_or(false));
+        let model = stored.model.map(ModelId).filter(|model| {
+            is_hosted_run_mode(model) || crate::models::model_is_configured(model).unwrap_or(false)
+        });
         Self {
             mode: stored.mode.unwrap_or(AgentMode::Build),
             model,
+            model_selection_revision: 0,
         }
+    }
+
+    fn select_model(&mut self, model: Option<ModelId>) {
+        self.model = model;
+        self.model_selection_revision = self.model_selection_revision.wrapping_add(1);
+    }
+
+    fn reconcile_discovery(
+        &mut self,
+        revision: u64,
+        select: impl FnOnce(Option<&ModelId>) -> Result<Option<ModelId>, String>,
+    ) -> Result<bool, String> {
+        if self.model_selection_revision != revision
+            || self.model.as_ref().is_some_and(is_hosted_run_mode)
+        {
+            return Ok(false);
+        }
+        let selected = select(self.model.as_ref())?;
+        if self.model == selected {
+            return Ok(false);
+        }
+        self.model = selected;
+        Ok(true)
     }
 
     fn stored(&self) -> crate::repository::StoredRunDefaults {
@@ -133,6 +199,8 @@ impl Bridge {
     pub fn load() -> Self {
         Self {
             connection: Mutex::new(None),
+            attempt: Mutex::new(ConnectionAttempt::default()),
+            connect_lock: Mutex::new(()),
             run_defaults: Mutex::new(RunDefaults::restored()),
         }
     }
@@ -177,8 +245,7 @@ fn daemon_socket() -> Result<String, String> {
 /// including the exact command to run by hand when it cannot.
 #[tauri::command]
 async fn daemon_launch_status() -> Result<crate::launcher::LaunchStatus, String> {
-    let paths = codypendent_protocol::discovery::RuntimePaths::resolve()
-        .map_err(|error| format!("{error:#}"))?;
+    let paths = crate::runtime_paths::resolve().map_err(|error| format!("{error:#}"))?;
     Ok(crate::launcher::launch_status(&paths).await)
 }
 
@@ -187,8 +254,7 @@ async fn daemon_launch_status() -> Result<crate::launcher::LaunchStatus, String>
 /// tried and the manual command.
 #[tauri::command]
 async fn daemon_start() -> Result<crate::launcher::StartOutcome, String> {
-    let paths = codypendent_protocol::discovery::RuntimePaths::resolve()
-        .map_err(|error| format!("{error:#}"))?;
+    let paths = crate::runtime_paths::resolve().map_err(|error| format!("{error:#}"))?;
     crate::launcher::start_daemon(&paths)
         .await
         .map_err(|error| format!("{error:#}"))
@@ -203,7 +269,10 @@ async fn daemon_connect(
     // older frontend, which then behaves as it did before.
     generation: Option<u64>,
 ) -> Result<ConnectionInfo, String> {
-    let socket = socket_path().map_err(|error| format!("{error:#}"))?;
+    let epoch = bridge.attempt.lock().await.begin(generation);
+    let _connecting = bridge.connect_lock.lock().await;
+    bridge.attempt.lock().await.validate(epoch)?;
+    let paths = crate::runtime_paths::resolve().map_err(|error| format!("{error:#}"))?;
     // The repository the OPERATOR chose, or `None`.
     //
     // This used to be `std::env::current_dir()`. For a bundled `.app` that is
@@ -231,10 +300,34 @@ async fn daemon_connect(
     // operator's memories and documents vanished again. The stand-in is stable
     // for the life of the process.
     let workspace = Some(crate::repository::workspace_for_connection());
-    let (client, info) =
-        DaemonClient::connect_as(&socket, repository, workspace, Arc::clone(&sink))
-            .await
-            .map_err(|error| format!("{error:#}"))?;
+    bridge.attempt.lock().await.validate(epoch)?;
+    let (client, info) = match DaemonClient::connect_as(
+        &paths.socket_path,
+        repository.clone(),
+        workspace,
+        Arc::clone(&sink),
+    )
+    .await
+    {
+        Ok(connected) => connected,
+        Err(error) if daemon_is_absent(&error) => {
+            bridge.attempt.lock().await.validate(epoch)?;
+            crate::launcher::start_daemon(&paths)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            bridge.attempt.lock().await.validate(epoch)?;
+            DaemonClient::connect_as(&paths.socket_path, repository, workspace, Arc::clone(&sink))
+                .await
+                .map_err(|error| format!("{error:#}"))?
+        }
+        Err(error) => return Err(format!("{error:#}")),
+    };
+    let attempt = bridge.attempt.lock().await;
+    if let Err(error) = attempt.validate(epoch) {
+        drop(attempt);
+        client.shutdown().await;
+        return Err(error);
+    }
 
     // Replacing a live connection tears the old one down for real
     // (`DaemonClient::shutdown`): dropping its Arc alone would leak the reader
@@ -246,10 +339,23 @@ async fn daemon_connect(
         sink,
         generation: generation.unwrap_or(0),
     });
+    drop(attempt);
     if let Some(previous) = previous {
         previous.client.shutdown().await;
     }
     Ok(info)
+}
+
+fn daemon_is_absent(error: &anyhow::Error) -> bool {
+    error
+        .root_cause()
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            )
+        })
 }
 
 /// Drop the connection, tearing it down for real: the reader task is aborted
@@ -262,6 +368,8 @@ async fn daemon_disconnect(
     // what an app teardown wants and what an older frontend sends.
     generation: Option<u64>,
 ) -> Result<(), String> {
+    let mut attempt = bridge.attempt.lock().await;
+    attempt.cancel(generation);
     let mut held = bridge.connection.lock().await;
     // A stale teardown must not close a NEWER connection. Compared while the
     // lock is held, so the check and the take cannot be separated by a connect.
@@ -272,6 +380,7 @@ async fn daemon_disconnect(
     }
     if let Some(connection) = held.take() {
         drop(held);
+        drop(attempt);
         connection.client.shutdown().await;
     }
     Ok(())
@@ -292,19 +401,39 @@ async fn list_sessions(bridge: State<'_, Bridge>) -> Result<Vec<SessionRow>, Str
 /// `mode` and `model` are optional: omitted, the run uses whatever the operator
 /// staged in the mode/model pickers (see [`RunDefaults`]). An explicit argument
 /// wins for that one run without changing the staged selection.
+#[derive(serde::Deserialize)]
+pub struct DesktopManifest {
+    context: serde_json::Value,
+    tools: Vec<codypendent_runtime::desktop_tools::DesktopTool>,
+}
+
 #[tauri::command]
 async fn start_objective(
     bridge: State<'_, Bridge>,
     objective: String,
     mode: Option<AgentMode>,
     model: Option<ModelId>,
+    session_id: Option<SessionId>,
+    desktop: Option<DesktopManifest>,
 ) -> Result<crate::daemon::RunHandle, String> {
     let (client, sink) = connected(&bridge).await?;
     let defaults = bridge.run_defaults.lock().await.clone();
     let mode = mode.unwrap_or(defaults.mode);
     let model = model.or(defaults.model);
     client
-        .start_objective(objective, mode, model, &sink)
+        .start_objective_prepared(objective, mode, model, session_id, &sink, |session| {
+            if let Some(mut desktop) = desktop {
+                desktop
+                    .context
+                    .as_object_mut()
+                    .ok_or_else(|| anyhow::anyhow!("Desktop context must be an object"))?
+                    .insert("sessionId".into(), serde_json::json!(session.to_string()));
+                crate::runtime_paths::desktop_tools()
+                    .and_then(|tools| tools.publish(session, desktop.context, desktop.tools))
+                    .map_err(anyhow::Error::msg)?;
+            }
+            Ok(())
+        })
         .await
         .map_err(|error| format!("{error:#}"))
 }
@@ -370,13 +499,12 @@ async fn queue_steering(
         .map_err(|error| format!("{error:#}"))
 }
 
-/// Resolve the exact approval shown by the desktop card. The webview supplies
-/// only approve/reject; the daemon client fixes the authority scope to `Once`.
 #[tauri::command]
 async fn resolve_approval(
     bridge: State<'_, Bridge>,
     approval_id: ApprovalId,
     approved: bool,
+    scope: Option<ApprovalScope>,
 ) -> Result<(), String> {
     let client = client_of(&bridge).await?;
     let decision = if approved {
@@ -385,7 +513,7 @@ async fn resolve_approval(
         ApprovalDecision::Reject
     };
     client
-        .resolve_approval(approval_id, decision)
+        .resolve_approval(approval_id, decision, scope.unwrap_or(ApprovalScope::Once))
         .await
         .map_err(|error| format!("{error:#}"))
 }
@@ -485,6 +613,42 @@ async fn read_artifact(
         .map_err(|error| format!("{error:#}"))
 }
 
+/// The webview supplies an artifact reference, never a writable path. A native
+/// Save dialog chooses the destination; the existing reader verifies every byte
+/// before any file is replaced. Cancellation is a distinct, successful outcome.
+#[tauri::command]
+async fn save_artifact<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    bridge: State<'_, Bridge>,
+    artifact: ArtifactRef,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt as _;
+
+    let client = client_of(&bridge).await?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Save Codypendent artifact")
+        .set_file_name(crate::artifacts::suggested_name(&artifact))
+        .save_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+    let Some(picked) = rx
+        .await
+        .map_err(|_| "the save dialog closed without answering".to_owned())?
+    else {
+        return Ok(None);
+    };
+    let path = picked
+        .into_path()
+        .map_err(|error| format!("the save destination is not a local path: {error}"))?;
+    client
+        .save_artifact(&artifact, &path)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
 // ---------------------------------------------------------------- Session
 // Library.
 
@@ -529,6 +693,18 @@ async fn mutate_session(
 
 // --------------------------------------------------------------- Workflow.
 
+#[tauri::command]
+async fn list_workflows(
+    bridge: State<'_, Bridge>,
+    expected_repository: Option<String>,
+) -> Result<codypendent_protocol::WorkflowCatalog, String> {
+    client_of(&bridge)
+        .await?
+        .list_workflows(expected_repository)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
 /// Start a durable workflow run by the id the daemon resolves from its own
 /// sources. `inputs` must be a JSON object; anything else is refused before it
 /// reaches the wire.
@@ -537,10 +713,19 @@ async fn start_workflow(
     bridge: State<'_, Bridge>,
     workflow_id: String,
     inputs: serde_json::Value,
+    expected_repository: Option<String>,
+    idempotency_key: Option<String>,
+    expected_definition_digest: Option<String>,
 ) -> Result<String, String> {
     let client = client_of(&bridge).await?;
     client
-        .start_workflow(workflow_id, inputs)
+        .start_workflow_with_options(
+            workflow_id,
+            inputs,
+            expected_repository,
+            idempotency_key,
+            expected_definition_digest,
+        )
         .await
         .map_err(|error| format!("{error:#}"))
 }
@@ -739,17 +924,90 @@ fn summarize_ids(ids: &[&str], limit: usize) -> String {
 /// the same thing and the view must not render them the same way.
 #[tauri::command]
 async fn list_models(bridge: State<'_, Bridge>) -> Result<ModelsView, String> {
-    let pinned = bridge.run_defaults.lock().await.model.clone();
-    crate::models::list_models(pinned.as_ref()).map_err(|error| format!("{error:#}"))
+    let defaults = bridge.run_defaults.lock().await.clone();
+    let mut view = crate::models::list_models(defaults.model.as_ref())
+        .map_err(|error| format!("{error:#}"))?;
+    if defaults.mode == AgentMode::Build {
+        view.hosted_critique = hosted_critique_readiness(&bridge).await.ok();
+    }
+    Ok(view)
+}
+
+async fn hosted_critique_readiness(bridge: &State<'_, Bridge>) -> Result<ModelReadiness, String> {
+    let id = ModelId(HOSTED_CRITIQUE_MODEL_ID.into());
+    client_of(bridge)
+        .await?
+        .probe_models(Some(id.clone()), false)
+        .await
+        .map_err(|error| format!("{error:#}"))?
+        .into_iter()
+        .find(|probe| probe.id == id)
+        .map(|probe| probe.readiness)
+        .ok_or_else(|| "Hosted Critique is not available from this daemon".into())
+}
+
+#[tauri::command]
+async fn discover_models<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    bridge: State<'_, Bridge>,
+    prefer_available: Option<bool>,
+) -> Result<crate::models::ModelDiscovery, String> {
+    let starting_revision = bridge.run_defaults.lock().await.model_selection_revision;
+    let repository = crate::repository::selected_repository()
+        .map_err(|error| format!("{error:#}"))?
+        .map(|repository| std::path::PathBuf::from(repository.path));
+    let bridge = &*bridge;
+    let report = crate::models::discover_models_with_progress(repository.as_deref(), |report| {
+        let app = &app;
+        async move {
+            let updated =
+                apply_discovery_default(bridge, starting_revision, &report, prefer_available).await;
+            let _ = app.emit("model-catalog-updated", ());
+            updated.map_err(anyhow::Error::msg)
+        }
+    })
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    apply_discovery_default(bridge, starting_revision, &report, prefer_available).await?;
+    Ok(report)
+}
+
+async fn apply_discovery_default(
+    bridge: &Bridge,
+    starting_revision: u64,
+    report: &crate::models::ModelDiscovery,
+    prefer_available: Option<bool>,
+) -> Result<(), String> {
+    let mut defaults = bridge.run_defaults.lock().await;
+    if defaults.reconcile_discovery(starting_revision, |pinned| {
+        crate::models::reconcile_discovery_default(
+            report,
+            pinned,
+            prefer_available.unwrap_or(false),
+        )
+        .map_err(|error| format!("{error:#}"))
+    })? {
+        persist_run_defaults(&defaults)?;
+    }
+    Ok(())
 }
 
 /// Pin a model for the next run, or clear the pin with `null`.
 ///
-/// Refuses an id that is not in `models.toml`: a pin naming nothing configured
-/// would surface later as a rejected run rather than as a rejected pin.
+/// Accepts hosted run modes and configured model IDs.
 #[tauri::command]
 async fn set_run_model(bridge: State<'_, Bridge>, model: Option<ModelId>) -> Result<(), String> {
-    if let Some(model) = &model {
+    let hosted_critique = model
+        .as_ref()
+        .is_some_and(|model| model.0 == HOSTED_CRITIQUE_MODEL_ID);
+    if hosted_critique {
+        match hosted_critique_readiness(&bridge).await? {
+            ModelReadiness::Ready { .. } | ModelReadiness::Unverified { .. } => {}
+            ModelReadiness::Unavailable { detail, .. } => return Err(detail),
+            _ => return Err("Hosted Critique readiness is unknown".into()),
+        }
+    }
+    if let Some(model) = model.as_ref().filter(|model| !is_hosted_run_mode(model)) {
         let configured =
             crate::models::model_is_configured(model).map_err(|error| format!("{error:#}"))?;
         if !configured {
@@ -757,30 +1015,57 @@ async fn set_run_model(bridge: State<'_, Bridge>, model: Option<ModelId>) -> Res
         }
     }
     let mut defaults = bridge.run_defaults.lock().await;
-    defaults.model = model;
+    if hosted_critique && defaults.mode != AgentMode::Build {
+        return Err("Hosted Critique is available in Build mode only".into());
+    }
+    defaults.select_model(model);
     persist_run_defaults(&defaults)
 }
 
-/// Readiness for every configured model — the TUI's picker badges, computed
-/// the same way (`crates/cli/src/tui.rs::load_model_cards`). Local endpoints
-/// are asked; hosted models are credential-checked without the network.
 #[tauri::command]
-async fn list_model_readiness() -> Result<Vec<crate::models::ModelReadinessView>, String> {
-    crate::models::list_model_readiness()
+async fn send_remote_ui(
+    bridge: State<'_, Bridge>,
+    session_id: String,
+    message: codypendent_protocol::UiWireMessage,
+) -> Result<(), String> {
+    let session_id = session_id
+        .parse::<SessionId>()
+        .map_err(|error| error.to_string())?;
+    client_of(&bridge)
+        .await?
+        .send_remote_ui(session_id, message)
         .await
         .map_err(|error| format!("{error:#}"))
 }
 
-/// Readiness for one model; with `probe`, the provider is asked over the
-/// network because the operator pressed Test.
+/// Passive readiness is answered by the connected daemon without provider requests.
 #[tauri::command]
-async fn model_readiness(
-    model_id: String,
-    probe: bool,
-) -> Result<crate::models::ModelReadinessView, String> {
-    crate::models::model_readiness(&model_id, probe)
+async fn list_model_readiness(
+    bridge: State<'_, Bridge>,
+) -> Result<Vec<codypendent_protocol::ModelProbe>, String> {
+    client_of(&bridge)
+        .await?
+        .probe_models(None, false)
         .await
         .map_err(|error| format!("{error:#}"))
+}
+
+/// The operator explicitly requested a provider test.
+#[tauri::command]
+async fn model_readiness(
+    bridge: State<'_, Bridge>,
+    model_id: String,
+    probe: bool,
+) -> Result<codypendent_protocol::ModelProbe, String> {
+    let models = client_of(&bridge)
+        .await?
+        .probe_models(Some(ModelId(model_id.clone())), probe)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    models
+        .into_iter()
+        .find(|row| row.id.0 == model_id)
+        .ok_or_else(|| "The daemon returned no readiness for this model".to_owned())
 }
 
 /// Add a model to `models.toml`, optionally storing its API key.
@@ -814,7 +1099,7 @@ async fn remove_model(bridge: State<'_, Bridge>, model_id: String) -> Result<(),
     // refused by the daemon on the next run.
     let mut defaults = bridge.run_defaults.lock().await;
     if defaults.model.as_ref().is_some_and(|id| id.0 == model_id) {
-        defaults.model = None;
+        defaults.select_model(None);
     }
     Ok(())
 }
@@ -828,6 +1113,30 @@ async fn remove_model(bridge: State<'_, Bridge>, model_id: String) -> Result<(),
 #[tauri::command]
 async fn list_providers() -> Result<ProvidersView, String> {
     crate::models::list_providers().map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn refresh_agents() -> Result<ProvidersView, String> {
+    crate::models::refresh_agents()
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn connect_acp(
+    provider_id: String,
+    repository: String,
+    accept_community_risk: bool,
+) -> Result<crate::models::ConnectedAcp, String> {
+    let repository = crate::repository::validate_repository(std::path::Path::new(&repository))
+        .map_err(|error| format!("{error:#}"))?;
+    crate::models::connect_acp(
+        &provider_id,
+        std::path::Path::new(&repository.path),
+        accept_community_risk,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))
 }
 
 /// The curated catalog models for one provider — a real, offline pick-list.
@@ -873,6 +1182,16 @@ async fn run_defaults(bridge: State<'_, Bridge>) -> Result<RunDefaults, String> 
 #[tauri::command]
 async fn set_run_mode(bridge: State<'_, Bridge>, mode: AgentMode) -> Result<(), String> {
     let mut defaults = bridge.run_defaults.lock().await;
+    if mode != AgentMode::Build
+        && defaults
+            .model
+            .as_ref()
+            .is_some_and(|model| model.0 == HOSTED_CRITIQUE_MODEL_ID)
+    {
+        return Err(
+            "Choose another model before leaving Build mode with Hosted Critique selected".into(),
+        );
+    }
     defaults.mode = mode;
     persist_run_defaults(&defaults)
 }
@@ -964,11 +1283,14 @@ async fn list_learnings(bridge: State<'_, Bridge>) -> Result<Vec<LearningCard>, 
 /// the outcome sentence; a conflict or duplicate rejects with its own.
 #[tauri::command]
 async fn mutate_learning(
+    bridge: State<'_, Bridge>,
     learning_id: String,
     revision: u64,
     mutation: LearningMutation,
 ) -> Result<String, String> {
-    crate::knowledge::mutate_learning(&learning_id, revision, &mutation)
+    let client = client_of(&bridge).await?;
+    client
+        .mutate_learning(&learning_id, revision, &mutation)
         .await
         .map_err(knowledge_error)
 }
@@ -1128,8 +1450,10 @@ async fn pick_repository<R: tauri::Runtime>(
 ) -> Result<Option<crate::repository::RepositorySelection>, String> {
     use tauri_plugin_dialog::DialogExt as _;
 
-    let start = crate::repository::selected_repository()
+    let start = tokio::task::spawn_blocking(crate::repository::selected_repository)
+        .await
         .ok()
+        .and_then(Result::ok)
         .flatten()
         .map(|selection| selection.path);
 
@@ -1154,7 +1478,9 @@ async fn pick_repository<R: tauri::Runtime>(
     let path = picked
         .into_path()
         .map_err(|error| format!("the chosen folder is not a local path: {error}"))?;
-    crate::repository::select_repository(&path)
+    tokio::task::spawn_blocking(move || crate::repository::select_repository(&path))
+        .await
+        .map_err(|error| format!("the repository selection task failed: {error}"))?
         .map(Some)
         .map_err(|error| format!("{error:#}"))
 }
@@ -1179,8 +1505,12 @@ async fn current_repository() -> Result<Option<crate::repository::RepositorySele
 /// the same gate the folder picker goes through.
 #[tauri::command]
 async fn set_repository(path: String) -> Result<crate::repository::RepositorySelection, String> {
-    crate::repository::select_repository(std::path::Path::new(&path))
-        .map_err(|error| format!("{error:#}"))
+    tokio::task::spawn_blocking(move || {
+        crate::repository::select_repository(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|error| format!("the repository selection task failed: {error}"))?
+    .map_err(|error| format!("{error:#}"))
 }
 
 /// Forget the selection. The client then has no repository until one is chosen.
@@ -1440,6 +1770,10 @@ fn credential_check(
     let mut undetermined: Vec<String> = Vec::new();
 
     for row in &models.models {
+        if row.provider == "acp" {
+            ready.push(format!("{} (uses the installed agent's sign-in)", row.id));
+            continue;
+        }
         match &row.key {
             crate::models::KeyStatus::Stored => {
                 ready.push(format!("{} (key stored in auth.json)", row.id));
@@ -1529,7 +1863,23 @@ fn repository_check() -> OnboardCheck {
 //
 // A fourth additive `use` block, for the same reason as the ones above.
 // ---------------------------------------------------------------------------
-use codypendent_protocol::{CheckpointId, CodeGraphPage, CodeGraphQuery, CodeGraphStatusView};
+use codypendent_protocol::{
+    CheckpointId, CodeGraphPage, CodeGraphQuery, CodeGraphScanReport, CodeGraphStatusView,
+};
+
+static CODE_GRAPH_BUILD_LOCK: Mutex<()> = Mutex::const_new(());
+
+#[tauri::command]
+async fn build_code_graph(bridge: State<'_, Bridge>) -> Result<CodeGraphScanReport, String> {
+    let _build = CODE_GRAPH_BUILD_LOCK
+        .try_lock()
+        .map_err(|_| "The code map is already being built. Refresh it in a moment.".to_string())?;
+    client_of(&bridge)
+        .await?
+        .build_code_graph()
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
 
 /// `ReadCodeGraphStatus`: what the stored graph holds for the connection's
 /// checkout, with no re-scan.
@@ -1718,9 +2068,69 @@ async fn connected(
     }
 }
 
+/// Discover installed tools off the UI/reactor thread. Discovery is local and
+/// never runs an editor, invokes a shell profile, or makes a provider request.
+#[tauri::command]
+async fn workspace_targets() -> Result<Vec<crate::environment::WorkspaceTarget>, String> {
+    tokio::task::spawn_blocking(crate::environment::targets)
+        .await
+        .map_err(|error| format!("Detecting workspace applications failed: {error}"))
+}
+
+#[tauri::command]
+async fn workspace_open(
+    bridge: State<'_, Bridge>,
+    target: String,
+    expected_repository: String,
+    expected_session: Option<SessionId>,
+    expected_run: Option<RunId>,
+    file: Option<String>,
+    line: Option<u32>,
+) -> Result<(), String> {
+    if let Some(session) = expected_session {
+        let (client, _) = connected(&bridge).await?;
+        if client.repository() != Some(expected_repository.as_str())
+            || client.attached_session_id().await != Some(session)
+        {
+            return Err(
+                "The active session or repository changed. Retry from the current session.".into(),
+            );
+        }
+    }
+    let socket = socket_path().map_err(|error| format!("{error:#}"))?;
+    let checkout = match (expected_session, expected_run) {
+        (Some(session), Some(run)) => Some(
+            crate::environment::run_checkout(&expected_repository, session, run)
+                .await
+                .map_err(|error| format!("{error:#}"))?,
+        ),
+        (None, Some(_)) => return Err("A reviewed run requires its owning session".into()),
+        _ => None,
+    };
+    tokio::task::spawn_blocking(move || {
+        crate::environment::open_workspace(
+            &target,
+            &expected_repository,
+            checkout.as_deref(),
+            expected_session,
+            &socket,
+            file.as_deref(),
+            line,
+        )
+    })
+    .await
+    .map_err(|error| format!("Opening the workspace application failed: {error}"))?
+    .map_err(|error| format!("{error:#}"))
+}
+
 /// Register the bridge state and command handlers on a Tauri builder.
 pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder
+        .register_uri_scheme_protocol("cody-sandbox", |_context, request| {
+            crate::sandbox::response(request)
+        })
+        .menu(crate::native_menu::create)
+        .on_menu_event(crate::native_menu::dispatch)
         // OS notifications for blocking work (approvals, questions). Registered
         // here because the webview reaches the plugin through the same
         // capability set as the bridge commands; the grant is narrowed to
@@ -1734,6 +2144,9 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         .plugin(tauri_plugin_dialog::init())
         .manage(Bridge::load())
         .invoke_handler(tauri::generate_handler![
+            crate::approval_settings::approval_settings,
+            crate::approval_settings::set_approval_mode,
+            crate::model_context::set_model_context,
             daemon_socket,
             daemon_launch_status,
             daemon_start,
@@ -1752,8 +2165,11 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
             query_analytics,
             export_analytics,
             read_artifact,
+            send_remote_ui,
+            save_artifact,
             search_sessions,
             mutate_session,
+            list_workflows,
             start_workflow,
             read_workflow_run,
             watch_workflow,
@@ -1767,12 +2183,23 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
             create_board_card,
             move_board_card,
             list_models,
+            discover_models,
+            crate::desktop_tools::desktop_tools_publish,
+            crate::python_sandbox::desktop_tools_python_execute,
+            crate::python_sandbox::desktop_tools_python_reply,
+            crate::python_sandbox::desktop_tools_python_cancel,
+            crate::desktop_tools::desktop_tools_pending,
+            crate::desktop_tools::desktop_tools_resolve,
+            crate::desktop_tools::desktop_tools_list,
+            crate::desktop_tools::desktop_tools_remove,
             list_model_readiness,
             model_readiness,
             set_run_model,
             add_model,
             remove_model,
             list_providers,
+            refresh_agents,
+            connect_acp,
             list_catalog_models,
             list_api_keys,
             set_api_key,
@@ -1802,6 +2229,8 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
             current_repository,
             set_repository,
             clear_repository,
+            workspace_targets,
+            workspace_open,
             list_councils,
             create_council,
             delete_council,
@@ -1810,6 +2239,7 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
             run_council,
             onboarding_status,
             code_graph_status,
+            build_code_graph,
             read_code_graph,
             fork_session,
             restore_checkpoint,
@@ -1823,6 +2253,81 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
             promote_queued_prompt,
             delete_queued_prompt
         ])
+}
+
+#[cfg(test)]
+mod model_selection_tests {
+    use super::RunDefaults;
+    use codypendent_protocol::{ModelId, HOSTED_AUTO_MODEL_ID};
+
+    #[test]
+    fn hosted_auto_preference_survives_discovery_and_is_saved_as_the_selector() {
+        let mut defaults = RunDefaults::default();
+        defaults.select_model(Some(ModelId(HOSTED_AUTO_MODEL_ID.into())));
+        assert!(!defaults
+            .reconcile_discovery(defaults.model_selection_revision, |_| {
+                panic!("discovery should leave Hosted Auto selected")
+            })
+            .unwrap());
+        assert_eq!(
+            defaults.stored().model.as_deref(),
+            Some(HOSTED_AUTO_MODEL_ID)
+        );
+    }
+
+    #[test]
+    fn explicit_automatic_selection_survives_later_discovery_batches() {
+        let mut defaults = RunDefaults::default();
+        let revision = defaults.model_selection_revision;
+        defaults
+            .reconcile_discovery(revision, |_| Ok(Some(ModelId("first/available".into()))))
+            .unwrap();
+        defaults.select_model(None);
+        let changed = defaults
+            .reconcile_discovery(revision, |_| {
+                panic!("stale discovery must not select a model")
+            })
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(defaults.model, None);
+    }
+
+    #[test]
+    fn reselecting_the_same_model_supersedes_background_discovery() {
+        let mut defaults = RunDefaults::default();
+        defaults.select_model(Some(ModelId("chosen/model".into())));
+        let revision = defaults.model_selection_revision;
+        defaults.select_model(Some(ModelId("chosen/model".into())));
+        assert!(!defaults
+            .reconcile_discovery(revision, |_| Ok(Some(ModelId("other/model".into()))))
+            .unwrap());
+        assert_eq!(defaults.model, Some(ModelId("chosen/model".into())));
+    }
+
+    #[test]
+    fn automatic_updates_keep_the_current_discovery_revision() {
+        let mut defaults = RunDefaults::default();
+        let revision = defaults.model_selection_revision;
+        for id in ["first/available", "repaired/default"] {
+            assert!(defaults
+                .reconcile_discovery(revision, |_| Ok(Some(ModelId(id.into()))))
+                .unwrap());
+        }
+        assert_eq!(defaults.model_selection_revision, revision);
+        assert_eq!(defaults.model, Some(ModelId("repaired/default".into())));
+    }
+
+    #[test]
+    fn selection_revision_stays_out_of_the_webview_contract() {
+        let mut defaults = RunDefaults::default();
+        defaults.select_model(None);
+        assert_eq!(
+            serde_json::to_value(defaults).unwrap(),
+            serde_json::json!({
+                "mode": { "type": "Build" }, "model": null,
+            })
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1861,5 +2366,57 @@ mod disconnect_generation_tests {
                 "registered={registered} requested={requested:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod automatic_connection_tests {
+    use super::daemon_is_absent;
+    use codypendent_council::connection::Connection;
+    use codypendent_protocol::{read_envelope, write_envelope, Envelope, Payload, ProtocolError};
+
+    #[tokio::test]
+    async fn absent_and_stale_sockets_can_start_a_daemon() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let socket = dir.path().join("daemon.sock");
+        let absent = Connection::connect(&socket).await.err().expect("absent");
+        assert!(daemon_is_absent(&absent));
+        drop(tokio::net::UnixListener::bind(&socket).expect("bind"));
+        let refused = Connection::connect(&socket).await.err().expect("refused");
+        assert!(daemon_is_absent(&refused));
+        assert!(!daemon_is_absent(&anyhow::Error::new(
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied,)
+        )));
+    }
+
+    #[tokio::test]
+    async fn rejected_handshake_does_not_start_another_daemon() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let request = read_envelope(&mut stream)
+                .await
+                .expect("read")
+                .expect("hello");
+            let reply = Envelope::reply_to(
+                &request,
+                Payload::Error(ProtocolError {
+                    code: "protocol.unsupported".to_owned(),
+                    message: "incompatible protocol".to_owned(),
+                    retryable: false,
+                }),
+            );
+            write_envelope(&mut stream, &reply).await.expect("reply");
+        });
+        let mut connection = Connection::connect(&socket).await.expect("connect");
+        let error = connection
+            .handshake("desktop", "test", None)
+            .await
+            .expect_err("refused");
+        assert!(!daemon_is_absent(&error));
+        assert!(error.to_string().contains("incompatible protocol"));
+        server.await.expect("server");
     }
 }

@@ -71,6 +71,8 @@ impl Default for ReadBudget {
 pub struct ExecOutput {
     pub process_id: Option<i32>,
     pub exit_code: Option<i32>,
+    /// Diagnostic from the PTY watcher when the exit status could not be collected.
+    pub wait_error: Option<String>,
     pub wall_time: Duration,
     pub output: String,
     pub original_token_count: usize,

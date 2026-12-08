@@ -9,13 +9,13 @@ use codypendent_protocol::{ApprovalScope, RunDisposition};
 use ratatui::{buffer::Buffer, layout::Rect};
 
 use crate::action::Action;
-use crate::input::KEY_BINDINGS;
 use crate::remote_ui::{project_accessibility, render_remote_ui, RemoteKey, RemoteUiRenderOptions};
 use crate::state::{
     filter_council_member_models, filter_model_names, filter_models, filter_modes,
-    filter_onboard_providers, filter_providers, AppState, CouncilBuilderStep, InputMode,
-    ModelListOrigin, ModelReadiness, OnboardProviderClass, OnboardStep, Overlay, RunActivity,
-    TranscriptEntry, MODE_CARDS,
+    filter_onboard_providers, filter_providers, filter_run_models, AppState, CouncilBuilderStep,
+    InputMode, ModelListOrigin, ModelReadiness, OnboardProviderClass, OnboardStep, Overlay,
+    RunActivity, TranscriptEntry, HOSTED_AUTO_DESCRIPTION, HOSTED_AUTO_LABEL,
+    HOSTED_CRITIQUE_DESCRIPTION, HOSTED_CRITIQUE_LABEL, HOSTED_CRITIQUE_ROW, MODE_CARDS,
 };
 use crate::Theme;
 
@@ -29,6 +29,10 @@ pub fn accessible_snapshot(state: &AppState) -> String {
     lines.push(format!(
         "Session: {}",
         clean(state.session_title.as_deref().unwrap_or("untitled"))
+    ));
+    lines.push(format!(
+        "New-run approvals: {}. Controls: /auto or /ask.",
+        state.approval_mode_label()
     ));
     if let Some(notice) = state.notice.as_ref().map(|(message, _)| message) {
         lines.push(format!("Notice: {}", clean(notice)));
@@ -119,9 +123,13 @@ pub fn accessible_snapshot(state: &AppState) -> String {
                 .min(state.pending_approvals.len())
         ));
         if let Some(approval) = state.focused_approval() {
-            lines.push(format!("Approval action: {:?}", approval.action));
+            lines.extend(crate::approval::describe_action(&approval.action));
             lines.push(format!("Approval risk: {:?}", approval.risk));
-            lines.push("Approval controls: approve, approve-run, reject".to_owned());
+            lines.push(if crate::approval::can_review(&approval.action) {
+                "Approval controls: approve, approve-run, reject".to_owned()
+            } else {
+                "Approval controls: reject".to_owned()
+            });
         }
     }
 
@@ -175,10 +183,21 @@ fn usage_sentence(run: &crate::state::RunView) -> Option<String> {
     }
     if let Some(micros) = run.cost_micros {
         parts.push(format!(
-            "cost {}.{:04} US dollars",
-            micros / 1_000_000,
-            (micros % 1_000_000) / 100
+            "cost {} US dollars",
+            crate::usage::format_cost_micros(micros).trim_start_matches('$')
         ));
+    }
+    if !parts.is_empty() {
+        if let Some(label) = crate::state::usage_coverage_label(
+            run.usage_coverage,
+            [
+                run.prompt_tokens.is_some(),
+                run.completion_tokens.is_some(),
+                run.cost_micros.is_some(),
+            ],
+        ) {
+            parts.push(format!("measured subtotal; {label}"));
+        }
     }
     (!parts.is_empty()).then(|| parts.join("; "))
 }
@@ -188,6 +207,17 @@ fn append_transcript(
     entry: &TranscriptEntry,
     model: Option<&codypendent_protocol::ModelId>,
 ) {
+    if matches!(
+        entry,
+        TranscriptEntry::Model { .. } | TranscriptEntry::Reasoning { .. }
+    ) {
+        lines.push(format!(
+            "Response model: {}",
+            entry
+                .response_model()
+                .map_or("unreported".to_owned(), |model| clean(&model.0))
+        ));
+    }
     match entry {
         TranscriptEntry::User { text } => lines.push(format!("You: {}", clean(text))),
         TranscriptEntry::Model { text, .. } => {
@@ -263,7 +293,7 @@ fn append_transcript(
             _ => lines.push("Completed: unsupported outcome".to_owned()),
         },
         TranscriptEntry::Note { text, .. } => lines.push(format!("Note: {}", clean(text))),
-        TranscriptEntry::Reasoning { text, expanded } => lines.push(if *expanded {
+        TranscriptEntry::Reasoning { text, expanded, .. } => lines.push(if *expanded {
             format!("Reasoning: {}", clean(text))
         } else {
             // Folded: announce that reasoning happened and how much, not the
@@ -452,15 +482,16 @@ fn append_overlay(lines: &mut Vec<String>, state: &AppState) {
                     )
                 })
                 .collect();
-            append_picker_rows(lines, "setup provider", rows, *selected);
+            append_provider_picker_rows(lines, state, "setup provider", rows, *selected);
             lines.push(
                 "Provider controls: type text to filter, up or down selects, Enter opens model discovery, Esc returns to connection routes."
                     .to_owned(),
             );
         }
         Overlay::Help => {
+            lines.push(format!("Shortcut filter: {}", clean(&state.help_query)));
             lines.push("Help:".to_owned());
-            lines.extend(KEY_BINDINGS.iter().map(|binding| {
+            lines.extend(crate::input::filtered_key_bindings(&state.help_query).iter().map(|binding| {
                 format!(
                     "  {}: {}",
                     ascii_keys(binding.keys),
@@ -490,10 +521,16 @@ fn append_overlay(lines: &mut Vec<String>, state: &AppState) {
         }
         Overlay::ModelPicker { query, selected } => {
             lines.push(format!("Model picker: query {}", clean(query)));
-            let rows = filter_models(&state.models, query)
+            let rows = filter_run_models(&state.models, query, state.default_mode, state.hosted_critique.is_some())
                 .into_iter()
-                .filter_map(|index| state.models.get(index))
-                .map(|card| {
+                .map(|index| {
+                    if index == HOSTED_CRITIQUE_ROW {
+                        let status = state.hosted_critique.as_ref().map_or("", |status| status.detail());
+                        return format!("{HOSTED_CRITIQUE_LABEL}; {HOSTED_CRITIQUE_DESCRIPTION}; {}", clean(status));
+                    }
+                    let Some(card) = state.models.get(index) else {
+                        return format!("{HOSTED_AUTO_LABEL}; {HOSTED_AUTO_DESCRIPTION}; Enter stages it");
+                    };
                     let kind = if card.acp_supplier().is_some() {
                         "ACP supplier; Enter connects, tests, and browses its live models"
                     } else {
@@ -509,6 +546,20 @@ fn append_overlay(lines: &mut Vec<String>, state: &AppState) {
                 })
                 .collect();
             append_picker_rows(lines, "model", rows, *selected);
+            if let Some(card) = state.focused_model() {
+                if state.local_context_models.iter().any(|(id, _)| id == &card.id) {
+                    lines.push("Local model control: edit-context edits its saved context token count for new runs.".into());
+                }
+            }
+        }
+        Overlay::ModelContextEdit(edit) => {
+            let current = edit.current.map(|value| value.to_string()).unwrap_or_else(|| "not set (provider default)".into());
+            lines.push(format!("Local context size for {}: saved {}; input {}", clean(&edit.model_id.0), current, clean(&edit.buffer)));
+            lines.push("Context changes apply to new runs; running runs keep their size.".into());
+            if let Some(error) = &edit.error { lines.push(format!("Context error: {}", clean(error))); }
+            lines.push(if state.model_context_saving.as_ref() == Some(&edit.model_id) {
+                "Saving context size; Esc returns while the save finishes.".into()
+            } else { "Context controls: type a positive token count; clear-context replaces the prefilled value; Enter saves; Esc cancels.".into() });
         }
         Overlay::ProviderPicker { query, selected } => {
             lines.push(format!("Provider picker: query {}", clean(query)));
@@ -529,7 +580,7 @@ fn append_overlay(lines: &mut Vec<String>, state: &AppState) {
                     )
                 })
                 .collect();
-            append_picker_rows(lines, "provider", rows, *selected);
+            append_provider_picker_rows(lines, state, "provider", rows, *selected);
             lines.push(
                 "Provider control: Enter continues to step 2, the concrete model catalogue."
                     .to_owned(),
@@ -630,7 +681,29 @@ fn append_overlay(lines: &mut Vec<String>, state: &AppState) {
             ));
             lines.push("Press n to create a task; left or right moves the selected card between columns.".to_owned());
         }
-        Overlay::ConfirmCancel => lines.push("Confirmation: cancel this run?".to_owned()),
+        Overlay::ConfirmCancel { run_id } => {
+            match state.runs.iter().find(|run| run.run_id == *run_id) {
+                Some(run) => {
+                    lines.push(format!(
+                        "Confirmation: cancel run {run_id}: {}? Mode: {:?}. State: {:?}. Its chronicle and artifacts are kept.",
+                        clean(&run.objective),
+                        run.mode,
+                        run.state,
+                    ));
+                    if matches!(
+                        run.state,
+                        codypendent_protocol::RunState::Completed
+                            | codypendent_protocol::RunState::Failed
+                            | codypendent_protocol::RunState::Cancelled
+                    ) {
+                        lines.push("This run has already finished; no cancellation will be sent.".to_owned());
+                    }
+                }
+                None => lines.push(format!(
+                    "Confirmation: run {run_id} is no longer available; no cancellation will be sent."
+                )),
+            }
+        }
         Overlay::ConfirmWorkflowCancel { workflow_run_id } => lines.push(format!(
             "Confirmation: cancel workflow run {}?",
             clean(workflow_run_id)
@@ -868,6 +941,22 @@ fn append_overlay(lines: &mut Vec<String>, state: &AppState) {
 /// useful rows. Cooked-terminal users receive a fresh snapshot after every
 /// navigation action, so a window around the cursor is more usable than
 /// dumping an arbitrarily large provider/model catalogue each time.
+fn append_provider_picker_rows(
+    lines: &mut Vec<String>,
+    state: &AppState,
+    kind: &str,
+    rows: Vec<String>,
+    selected: usize,
+) {
+    let status = state.provider_catalog_status.message();
+    if let Some(message) = status {
+        lines.push(message.to_owned());
+    }
+    if !rows.is_empty() || status.is_none() {
+        append_picker_rows(lines, kind, rows, selected);
+    }
+}
+
 fn append_picker_rows(lines: &mut Vec<String>, kind: &str, rows: Vec<String>, selected: usize) {
     const WINDOW: usize = 9;
 
@@ -945,6 +1034,7 @@ fn overlay_name(overlay: &Overlay) -> &'static str {
         Overlay::CouncilRunObjective { .. } => "council objective",
         Overlay::ConfirmCouncilDelete { .. } => "remove council confirmation",
         Overlay::ConfirmModelRemove { .. } => "remove model confirmation",
+        Overlay::ModelContextEdit(_) => "local model context size",
         Overlay::ConfirmCommunityAcpInstall { .. } => "Antigravity community bridge confirmation",
         Overlay::Backtrack(_) => "backtrack session fork",
         Overlay::Context => "context usage breakdown",
@@ -972,7 +1062,7 @@ fn overlay_name(overlay: &Overlay) -> &'static str {
         | Overlay::None
         | Overlay::NewRun(_)
         | Overlay::Steering(_)
-        | Overlay::ConfirmCancel
+        | Overlay::ConfirmCancel { .. }
         | Overlay::ConfirmWorkflowCancel { .. }
         | Overlay::Palette { .. }
         | Overlay::ModelPicker { .. }
@@ -991,6 +1081,7 @@ fn onboard_class_accessible_label(class: OnboardProviderClass) -> &'static str {
 
 fn controls_for(mode: InputMode) -> &'static str {
     match mode {
+        InputMode::Help => "Help controls: type TEXT to filter; backspace, clear, up, down, pageup, pagedown, home, end; esc closes; quit detaches.",
         InputMode::Composer => {
             "Controls: type a message and press Enter, Home/End move within a line, or use help, /, F6, Shift-F6, quit"
         }
@@ -1030,6 +1121,18 @@ pub fn map_accessible_input(line: &str, mode: InputMode) -> Vec<Action> {
         "help" | "?" => return vec![Action::Help],
         "quit" | "exit" => return vec![Action::Detach],
         "/" | "commands" => return vec![Action::OpenPalette],
+        // Approval-mode aliases write session state; they are commands of the
+        // base composer only. In any overlay-owned mode they must stay plain
+        // text so an editor buffer, the onboarding wizard, or a rename dialog
+        // cannot be silently discarded by a settings write.
+        "/auto" if mode == InputMode::Composer => {
+            return vec![Action::SelectApprovalMode(crate::state::ApprovalMode::Auto)]
+        }
+        "/ask" if mode == InputMode::Composer => {
+            return vec![Action::SelectApprovalMode(crate::state::ApprovalMode::Ask)]
+        }
+        "/model-context" | "edit-context" => return vec![Action::EditModelContext],
+        "clear-context" => return vec![Action::ClearModelContext],
         "f6" => return vec![Action::RemoteUiSetActive(true)],
         "shift-f6" | "next-document" => return vec![Action::RemoteUiNextDocument],
         "cancel" | "cancel-run" if mode == InputMode::Normal => return vec![Action::Cancel],
@@ -1080,6 +1183,7 @@ pub fn map_accessible_input(line: &str, mode: InputMode) -> Vec<Action> {
         }
         "tab" => return vec![tab_action(mode, false)],
         "backtab" | "shift-tab" => return vec![tab_action(mode, true)],
+        "clear" if mode == InputMode::Help => return vec![Action::DeleteToLineStart],
         "up" => return vec![navigation_action(mode, true)],
         "down" => return vec![navigation_action(mode, false)],
         "pageup" | "page-up" => return vec![page_action(mode, true)],
@@ -1104,7 +1208,7 @@ pub fn map_accessible_input(line: &str, mode: InputMode) -> Vec<Action> {
                 },
                 InputMode::Palette => Action::RemoveSelected,
                 InputMode::Normal => Action::ClearIssues,
-                InputMode::CouncilResults => Action::NoOp,
+                InputMode::CouncilResults | InputMode::Help => Action::NoOp,
                 InputMode::Composer
                 | InputMode::Editing
                 | InputMode::Confirm
@@ -1132,7 +1236,7 @@ pub fn map_accessible_input(line: &str, mode: InputMode) -> Vec<Action> {
                     key: RemoteKey::Backspace,
                     character: None,
                 },
-                InputMode::Composer | InputMode::Editing | InputMode::Palette => {
+                InputMode::Composer | InputMode::Editing | InputMode::Palette | InputMode::Help => {
                     Action::InputBackspace
                 }
                 InputMode::Question => Action::QuestionInputBackspace,
@@ -1200,6 +1304,7 @@ fn accepts_text(mode: InputMode) -> bool {
             | InputMode::RemoteUi
             | InputMode::Editing
             | InputMode::Palette
+            | InputMode::Help
             // The custom-answer and reject-feedback fields: `type ...` routes
             // per-character through `QuestionInputChar` (see
             // `map_accessible_input`'s text paths), so a screen-reader user
@@ -1219,7 +1324,7 @@ fn submit_action(mode: InputMode) -> Action {
             character: None,
         },
         InputMode::Confirm => Action::ConfirmCancel,
-        InputMode::Approval => Action::NoOp,
+        InputMode::Approval | InputMode::Help => Action::NoOp,
         InputMode::Normal | InputMode::CouncilResults => Action::Expand,
         InputMode::Question => Action::QuestionSelectOrConfirm,
         _ => Action::InputSubmit,
@@ -1276,6 +1381,13 @@ fn navigation_action(mode: InputMode, previous: bool) -> Action {
                 Action::HistoryNext
             }
         }
+        InputMode::Help => {
+            if previous {
+                Action::ScrollLinesUp
+            } else {
+                Action::ScrollLinesDown
+            }
+        }
         InputMode::Normal
         | InputMode::Palette
         | InputMode::Approval
@@ -1314,7 +1426,7 @@ fn page_action(mode: InputMode, previous: bool) -> Action {
                 Action::SelectPageNext
             }
         }
-        InputMode::Composer | InputMode::Normal | InputMode::CouncilResults => {
+        InputMode::Composer | InputMode::Normal | InputMode::CouncilResults | InputMode::Help => {
             if previous {
                 Action::ScrollPageUp
             } else {
@@ -1335,7 +1447,7 @@ fn edge_action(mode: InputMode, start: bool) -> Action {
             },
             character: None,
         },
-        InputMode::Palette => {
+        InputMode::Palette | InputMode::Help => {
             if start {
                 Action::SelectFirst
             } else {
@@ -1376,6 +1488,7 @@ fn ascii_chrome(text: &str) -> String {
         .replace('→', "->")
         .replace('←', "<-")
         .replace('⌥', "Alt-")
+        .replace('⌫', "Backspace")
 }
 
 /// Remove terminal control sequences and Unicode bidi controls from text that
@@ -1503,6 +1616,55 @@ mod tests {
             map_accessible_input("shift-f6", InputMode::RemoteUi),
             vec![Action::RemoteUiNextDocument]
         );
+    }
+
+    #[test]
+    fn cancel_confirmation_announces_the_pinned_target_and_stale_state() {
+        let mut state = AppState::new();
+        let original = RunId::new();
+        state
+            .ensure_run(
+                original,
+                "original reviewed objective".to_owned(),
+                codypendent_protocol::AgentMode::Build,
+            )
+            .state = codypendent_protocol::RunState::Running;
+        state.overlay = Overlay::ConfirmCancel { run_id: original };
+        state.ensure_run(
+            RunId::new(),
+            "another selected objective".to_owned(),
+            codypendent_protocol::AgentMode::Plan,
+        );
+        let snapshot = accessible_snapshot(&state);
+        let confirmation = snapshot
+            .lines()
+            .find(|line| line.starts_with("Confirmation:"))
+            .unwrap();
+        assert!(
+            confirmation.contains(&original.to_string()),
+            "{confirmation}"
+        );
+        assert!(
+            confirmation.contains("original reviewed objective"),
+            "{confirmation}"
+        );
+        assert!(
+            confirmation.contains("Mode: Build. State: Running."),
+            "{confirmation}"
+        );
+        assert!(
+            !confirmation.contains("another selected objective"),
+            "{confirmation}"
+        );
+
+        state.runs[0].state = codypendent_protocol::RunState::Completed;
+        let finished = accessible_snapshot(&state);
+        assert!(finished.contains("already finished; no cancellation will be sent"));
+        state.runs.remove(0);
+        let missing = accessible_snapshot(&state);
+        assert!(missing.contains(&format!(
+            "run {original} is no longer available; no cancellation will be sent"
+        )));
     }
 
     #[test]
@@ -1791,7 +1953,7 @@ mod tests {
         };
         let models = accessible_snapshot(&state);
         assert!(
-            models.contains("Highlighted model 2 of 3: beta; provider claude-code; ready"),
+            models.contains("Highlighted model 2 of 4: beta; provider claude-code; ready"),
             "{models}"
         );
         assert!(
@@ -1802,6 +1964,7 @@ mod tests {
             models.contains("3: gamma; provider kimi-code; ready"),
             "{models}"
         );
+        assert!(models.contains("4: Hosted Auto;"), "{models}");
 
         state.providers = vec![
             picker_provider("ollama", "Ollama", "openai-chat", true),
@@ -2063,6 +2226,7 @@ mod tests {
                 prompt_tokens: Some(10_000),
                 completion_tokens: Some(642),
                 cost_micros: Some(3_400),
+                coverage: None,
             }),
         );
         let snapshot = accessible_snapshot(&state);

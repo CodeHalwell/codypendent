@@ -17,6 +17,7 @@ pub mod server;
 pub mod analytics;
 pub mod approvals;
 pub mod artifacts;
+pub mod auto_review;
 pub mod automation;
 /// The durable scheduler and trigger dispatcher that actually FIRES an
 /// automation binding: the atomic due-claim, the binding lease, the receipt and

@@ -61,17 +61,17 @@ pub(crate) const CONTEXT_PSEUDO_TOOL: &str = "context.assemble";
 /// matches it.
 pub(crate) const CONTEXT_NOTE_PREFIX: &str = "=== CONTEXT";
 
-/// Bound on the context-manifest text seeded into the model transcript, per
-/// turn (2026-08-11 review item 1). The manifest's own producers are bounded
-/// (repo-map module/API caps, 6–12 tool cards, ≤32 memories), so this is the
-/// safety net — an outlier repository map must not dominate a run's opening
-/// prompt. The head is kept: the evidence preamble and repository map lead the
-/// render, and the truncation marker keeps the cut honest.
+/// Maximum initial context after removing legacy repository-map contents.
 const CONTEXT_TURN_MAX_BYTES: usize = 8 * 1024;
 
 /// Appended when [`context_turn`] truncated the manifest — truthful: the text
 /// above it is exactly the stored head, never a summary of the rest.
 const CONTEXT_TRUNCATION_MARKER: &str = "\n… (context truncated)";
+
+const COMPACTED_RUN_MAX_BYTES: usize = 4 * 1024;
+const COMPACTED_HISTORY_MAX_BYTES: usize = 16 * 1024;
+const COMPACTED_HISTORY_MAX_RUNS: usize = 16;
+const HISTORY_TRUNCATION_MARKER: &str = "\n… (earlier run excerpt truncated) …\n";
 
 /// Fold a rendered context manifest into the model-visible seed turn (bounded;
 /// see [`CONTEXT_TURN_MAX_BYTES`]). One constructor for both seeding paths —
@@ -79,6 +79,8 @@ const CONTEXT_TRUNCATION_MARKER: &str = "\n… (context truncated)";
 /// the pseudo-tool label and the bound can never diverge.
 #[must_use]
 pub(crate) fn context_turn(manifest_text: &str) -> TurnItem {
+    let sanitized = codypendent_knowledge::context::without_repository_map(manifest_text);
+    let manifest_text = sanitized.as_str();
     let mut output = if manifest_text.len() <= CONTEXT_TURN_MAX_BYTES {
         manifest_text.to_string()
     } else {
@@ -103,7 +105,7 @@ pub(crate) fn context_turn(manifest_text: &str) -> TurnItem {
 }
 
 /// Reconstruct a continuation run's prior transcript from a session's ledger:
-/// drop the events of `current_run` (its own `RunStarted` is already on the
+/// stop at the start of `current_run` (its own `RunStarted` is already on the
 /// ledger before it executes, and the runtime seeds that objective itself — see
 /// `execute_run`), then project the remaining prior runs via
 /// [`session_transcript`]. The FIRST run of a session leaves no prior events,
@@ -125,16 +127,20 @@ pub(crate) fn context_turn(manifest_text: &str) -> TurnItem {
 /// by value so filtering needs no clone.
 #[must_use]
 pub(crate) fn continuation_prior(
-    events: Vec<SessionEvent>,
+    mut events: Vec<SessionEvent>,
     current_run: RunId,
     verbatim_runs: usize,
 ) -> Vec<TurnItem> {
+    // A paused run may be redriven after another run has added objectives,
+    // context or file contents. Rebuild the seed it could see at launch.
+    if let Some(start) = events.iter().position(
+        |event| matches!(event.body, EventBody::RunStarted { run_id, .. } if run_id == current_run),
+    ) {
+        events.truncate(start);
+    }
     let context = stored_context_manifest(&events, current_run).map(context_turn);
-    let prior: Vec<SessionEvent> = events
-        .into_iter()
-        .filter(|event| event_run_id(&event.body) != Some(current_run))
-        .collect();
-    let mut transcript = session_transcript(&prior, verbatim_runs);
+    events.retain(|event| event_run_id(&event.body) != Some(current_run));
+    let mut transcript = session_transcript(&events, verbatim_runs);
     // Only a transcript that actually has prior turns is a continuation; a
     // stray note with no reconstructable prior run must not turn a first run
     // into a "continuation" seed (the empty-prior ⇒ first-run contract).
@@ -174,15 +180,37 @@ pub(crate) fn session_transcript(events: &[SessionEvent], verbatim_runs: usize) 
     let order = run_order(events);
     let verbatim_start = order.len().saturating_sub(verbatim_runs);
 
-    let mut transcript = Vec::new();
-    for (index, run_id) in order.into_iter().enumerate() {
-        if index < verbatim_start {
-            transcript.push(compacted_turn(events, run_id));
-        } else {
-            transcript.extend(verbatim_turns(events, run_id));
-        }
+    let mut transcript = compacted_history(events, &order[..verbatim_start]);
+    for run_id in &order[verbatim_start..] {
+        transcript.extend(verbatim_turns(events, *run_id));
     }
     transcript
+}
+
+fn compacted_history(events: &[SessionEvent], runs: &[RunId]) -> Vec<TurnItem> {
+    let mut turns = Vec::new();
+    let mut bytes = 0;
+    let marker = format!(
+        "[{} earlier runs omitted from continuation history]",
+        runs.len()
+    );
+    let budget = COMPACTED_HISTORY_MAX_BYTES.saturating_sub(marker.len());
+    for run_id in runs.iter().rev().take(COMPACTED_HISTORY_MAX_RUNS) {
+        let summary = compacted_turn(events, *run_id);
+        if bytes + summary.len() > budget {
+            break;
+        }
+        bytes += summary.len();
+        turns.push(TurnItem::Assistant(summary));
+    }
+    let omitted = runs.len() - turns.len();
+    if omitted > 0 {
+        turns.push(TurnItem::Assistant(format!(
+            "[{omitted} earlier runs omitted from continuation history]"
+        )));
+    }
+    turns.reverse();
+    turns
 }
 
 /// Distinct `run_id`s in first-appearance order. `load_events`
@@ -294,14 +322,13 @@ fn tool_result_summary(outcome: &ToolOutcome, artifact: Option<&ArtifactRef>) ->
     }
 }
 
-/// Compact one older run to a single [`TurnItem::Assistant`]: the objective,
-/// the run's coalesced assistant reply (all `ModelStreamDelta` text, in
-/// order), and — when present — the `RunDisposition`'s own inline text.
+/// Bound one older run to its objective and final answer or streamed reply.
 /// Never reads `RunCompleted.chronicle`'s bytes (see the module doc).
-fn compacted_turn(events: &[SessionEvent], run_id: RunId) -> TurnItem {
+fn compacted_turn(events: &[SessionEvent], run_id: RunId) -> String {
     let mut objective = String::new();
     let mut assistant = String::new();
     let mut disposition_note: Option<String> = None;
+    let mut final_answer: Option<&str> = None;
 
     for event in events {
         match &event.body {
@@ -324,19 +351,28 @@ fn compacted_turn(events: &[SessionEvent], run_id: RunId) -> TurnItem {
                 run_id: r,
                 disposition,
                 ..
-            } if *r == run_id => {
-                disposition_note = disposition_summary(disposition);
-            }
+            } if *r == run_id => match disposition {
+                RunDisposition::Completed { summary } => {
+                    final_answer = summary.as_deref().filter(|text| !text.is_empty());
+                }
+                _ => disposition_note = disposition_summary(disposition),
+            },
             _ => {}
         }
     }
 
+    let answer = final_answer
+        .filter(|summary| summary.contains(assistant.as_str()))
+        .unwrap_or(&assistant);
+    if let Some(summary) = final_answer.filter(|summary| !answer.contains(*summary)) {
+        disposition_note = Some(summary.to_string());
+    }
     let mut summary = objective;
-    if !assistant.is_empty() {
+    if !answer.is_empty() {
         if !summary.is_empty() {
             summary.push_str(": ");
         }
-        summary.push_str(&assistant);
+        summary.push_str(answer);
     }
     if let Some(note) = disposition_note {
         if summary.is_empty() {
@@ -347,7 +383,27 @@ fn compacted_turn(events: &[SessionEvent], run_id: RunId) -> TurnItem {
             summary.push(')');
         }
     }
-    TurnItem::Assistant(summary)
+    bounded_history_excerpt(&summary)
+}
+
+fn bounded_history_excerpt(text: &str) -> String {
+    if text.len() <= COMPACTED_RUN_MAX_BYTES {
+        return text.to_string();
+    }
+    let remaining = COMPACTED_RUN_MAX_BYTES - HISTORY_TRUNCATION_MARKER.len();
+    let mut head = remaining / 2;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - (remaining - head);
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!(
+        "{}{HISTORY_TRUNCATION_MARKER}{}",
+        &text[..head],
+        &text[tail..]
+    )
 }
 
 /// The `RunDisposition`'s own inline text, if it carries any: `Completed`'s
@@ -532,6 +588,168 @@ mod tests {
     }
 
     #[test]
+    fn compacted_history_does_not_repeat_the_final_answer() {
+        let run = RunId::new();
+        let events = vec![
+            event(1, run_started(run, "earlier request")),
+            event(
+                2,
+                EventBody::ModelStreamDelta {
+                    run_id: run,
+                    text: "final answer".into(),
+                    thought: false,
+                },
+            ),
+            event(3, run_completed(run, Some("final answer"))),
+        ];
+        let transcript = session_transcript(&events, 0);
+        let [TurnItem::Assistant(summary)] = transcript.as_slice() else {
+            panic!("one compacted run");
+        };
+        assert_eq!(summary.matches("final answer").count(), 1);
+        assert!(summary.contains("earlier request"));
+    }
+
+    #[test]
+    fn compacted_history_keeps_the_fuller_stream_or_completion_summary() {
+        for (stream, summary, expected) in [
+            (
+                "first finding\nsecond finding\nDone",
+                "Done",
+                "earlier request: first finding\nsecond finding\nDone",
+            ),
+            (
+                "answer",
+                "full answer with details",
+                "earlier request: full answer with details",
+            ),
+            (
+                "first finding",
+                "distinct conclusion",
+                "earlier request: first finding (distinct conclusion)",
+            ),
+        ] {
+            let run = RunId::new();
+            let events = vec![
+                event(1, run_started(run, "earlier request")),
+                event(
+                    2,
+                    EventBody::ModelStreamDelta {
+                        run_id: run,
+                        text: stream.into(),
+                        thought: false,
+                    },
+                ),
+                event(3, run_completed(run, Some(summary))),
+            ];
+            assert_eq!(
+                session_transcript(&events, 0),
+                vec![TurnItem::Assistant(expected.into())]
+            );
+        }
+    }
+
+    #[test]
+    fn compacted_history_bounds_unicode_and_retains_both_ends() {
+        let run = RunId::new();
+        let answer = format!("answer begins {} answer ends", "語".repeat(10_000));
+        let events = vec![
+            event(1, run_started(run, "earlier request")),
+            event(2, run_completed(run, Some(&answer))),
+        ];
+        let transcript = session_transcript(&events, 0);
+        let [TurnItem::Assistant(summary)] = transcript.as_slice() else {
+            panic!("one compacted run");
+        };
+        assert!(summary.len() <= 4 * 1024);
+        assert!(summary.starts_with("earlier request: answer begins"));
+        assert!(summary.contains("truncated"));
+        assert!(summary.ends_with("answer ends"));
+    }
+
+    #[test]
+    fn compacted_history_has_an_aggregate_bound_and_preserves_recent_turns() {
+        let mut events = Vec::new();
+        for index in 0..23 {
+            let run = RunId::new();
+            let sequence = events.len() as u64;
+            events.push(event(
+                sequence + 1,
+                run_started(run, &format!("request {index}")),
+            ));
+            events.push(event(
+                sequence + 2,
+                EventBody::ToolCompleted {
+                    run_id: run,
+                    tool: "workspace.read_file".into(),
+                    outcome: ToolOutcome::Succeeded,
+                    artifact: None,
+                },
+            ));
+            events.push(event(
+                sequence + 3,
+                run_completed(run, Some(&"x".repeat(8 * 1024))),
+            ));
+        }
+        let transcript = session_transcript(&events, 3);
+        let first_recent = transcript
+            .iter()
+            .position(|turn| matches!(turn, TurnItem::Objective(_)))
+            .expect("recent runs retained");
+        let old_bytes: usize = transcript[..first_recent]
+            .iter()
+            .map(|turn| match turn {
+                TurnItem::Assistant(text) => text.len(),
+                _ => panic!("older run summary"),
+            })
+            .sum();
+        assert!(
+            old_bytes <= 16 * 1024,
+            "older history was {old_bytes} bytes"
+        );
+        assert!(
+            matches!(&transcript[0], TurnItem::Assistant(text) if text.contains("earlier runs omitted"))
+        );
+        assert!(transcript[..first_recent].iter().any(
+            |turn| matches!(turn, TurnItem::Assistant(text) if text.starts_with("request 19:"))
+        ));
+        for (index, turns) in transcript[first_recent..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                turns[0],
+                TurnItem::Objective(format!("request {}", index + 20))
+            );
+            assert!(
+                matches!(&turns[1], TurnItem::ToolResult { tool, .. } if tool == "workspace.read_file")
+            );
+        }
+    }
+
+    #[test]
+    fn compacted_history_limits_short_run_message_overhead() {
+        let mut events = Vec::new();
+        for index in 0..32 {
+            let run = RunId::new();
+            let sequence = events.len() as u64;
+            events.push(event(
+                sequence + 1,
+                run_started(run, &format!("request {index}")),
+            ));
+            events.push(event(sequence + 2, run_completed(run, Some("ok"))));
+        }
+        let transcript = session_transcript(&events, 0);
+        assert_eq!(transcript.len(), 17);
+        assert!(matches!(&transcript[0], TurnItem::Assistant(text)
+            if text.starts_with("[16 earlier runs omitted")));
+        assert_eq!(transcript[1], TurnItem::Assistant("request 16: ok".into()));
+        assert_eq!(transcript[16], TurnItem::Assistant("request 31: ok".into()));
+    }
+
+    #[test]
     fn continuation_prior_reconstructs_prior_runs_and_excludes_the_current_run() {
         // A session with one completed prior run, then THIS run's own
         // `RunStarted` already on the ledger (appended by the write path before
@@ -584,6 +802,56 @@ mod tests {
         let current_run = RunId::new();
         let events = vec![event(1, run_started(current_run, "the only objective"))];
         assert!(continuation_prior(events, current_run, 3).is_empty());
+    }
+
+    #[test]
+    fn redrive_reconstructs_the_same_seed_after_later_session_events() {
+        let earlier = RunId::new();
+        let paused = RunId::new();
+        let later = RunId::new();
+        let mut ledger = vec![
+            event(1, run_started(earlier, "original task")),
+            event(
+                2,
+                EventBody::NoteAppended {
+                    run_id: Some(earlier),
+                    text: "=== CONTEXT ===\noriginal evidence".into(),
+                },
+            ),
+            event(3, run_started(paused, "paused task")),
+        ];
+        let original = continuation_prior(ledger.clone(), paused, 3);
+        assert!(original
+            .iter()
+            .any(|turn| matches!(turn, TurnItem::Objective(text) if text == "original task")));
+        ledger.extend([
+            event(
+                4,
+                EventBody::ModelStreamDelta {
+                    run_id: earlier,
+                    text: "late stream from the earlier run".into(),
+                    thought: false,
+                },
+            ),
+            event(5, run_started(later, "later task")),
+            event(
+                6,
+                EventBody::NoteAppended {
+                    run_id: Some(later),
+                    text: "=== CONTEXT ===\nlater evidence".into(),
+                },
+            ),
+            event(
+                7,
+                EventBody::ToolCompleted {
+                    run_id: later,
+                    tool: "workspace.read_file".into(),
+                    outcome: ToolOutcome::Succeeded,
+                    artifact: Some(artifact_ref()),
+                },
+            ),
+        ]);
+        assert_eq!(continuation_prior(ledger, paused, 3), original);
     }
 
     #[test]
@@ -742,7 +1010,7 @@ mod tests {
             Some(TurnItem::ToolResult { tool, output, .. }) => {
                 assert_eq!(tool, CONTEXT_PSEUDO_TOOL);
                 assert!(
-                    output.contains("REPOSITORY MAP") && output.contains("pkg app"),
+                    output.contains("graph.find_symbols") && !output.contains("pkg app"),
                     "the manifest content must ride the head turn: {output}"
                 );
             }
@@ -815,6 +1083,19 @@ mod tests {
             }
             other => panic!("expected a ToolResult, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn legacy_graph_is_removed_before_the_seed_budget_without_losing_tools() {
+        let old = format!("=== CONTEXT ===\n=== REPOSITORY MAP ===\n{}\n=== TOOLS ===\ngraph.find_symbols\n=== MEMORIES ===\nkeep this memory", "private_symbol\n".repeat(2000));
+        let TurnItem::ToolResult { output, .. } = context_turn(&old) else {
+            panic!("context turn")
+        };
+        assert!(!output.contains("private_symbol"));
+        assert!(!output.contains("REPOSITORY MAP"));
+        assert!(output.contains("graph.find_symbols"));
+        assert!(output.contains("keep this memory"));
+        assert!(!output.contains(CONTEXT_TRUNCATION_MARKER));
     }
 
     #[test]

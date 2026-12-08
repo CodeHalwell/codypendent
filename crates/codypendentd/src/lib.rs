@@ -16,6 +16,7 @@
 // The agent document channel and the client mutation seam are `pub` so the
 // crate's own integration tests can drive the SAME production seams the daemon
 // wires (see `tests/docs_agent_it.rs`), rather than re-implementing them.
+mod artifact_access;
 /// The concrete blackboard + task-board seams. Public so an integration test can
 /// drive the SAME channel the `task.*` tools use, rather than reproducing the
 /// board's write rules in test SQL (which would then drift from them).
@@ -32,6 +33,7 @@ pub mod blackboard;
 /// crate's own tests drive the REAL gateway rather than reproducing its
 /// repository scoping in test SQL, which would then drift from it.
 pub mod codegraph_ops;
+mod continuation_workspace;
 pub mod control_plane_credentials;
 pub mod docs_channel;
 mod docs_job;
@@ -42,6 +44,11 @@ mod executor;
 /// dispatches to, a config key to its reader). Public so the integration test
 /// drives the SAME binding the executor wires, not a copy of it.
 pub mod graph_assertions;
+mod hosted_auto;
+mod hosted_critique;
+mod hosted_difficulty;
+#[cfg(test)]
+mod hosted_difficulty_tests;
 mod learning_capture;
 /// Daemon-side handlers for memory inspect/edit/delete and opening a
 /// provenance card's source (2026-08-13 review F3/F4). Public so a future
@@ -49,11 +56,16 @@ mod learning_capture;
 /// crate's own tests exercise the SAME functions rather than reproducing
 /// their scope-visibility check.
 pub mod memory_ops;
+mod model_feedback;
 pub mod model_probe;
+mod model_skills;
 mod promotion;
 mod publish;
 mod retrieval;
+mod retrieval_catalog;
 mod routing;
+#[cfg(unix)]
+mod scoped_artifact_reader;
 // Outcome 11: the writeback that fills a model profile's per-task-class
 // success table — the map the router actually reads.
 mod routing_outcomes;
@@ -142,14 +154,7 @@ pub async fn run_daemon(paths: RuntimePaths) -> anyhow::Result<()> {
         Err(error) => warn!(%error, "failed to register built-in tools"),
     }
 
-    // The indexer worker (rubric 9): reconcile persisted registry vectors at
-    // startup, then drain the `index_outbox` on a timer — the first production
-    // consumer that table has ever had, so it stops growing without bound and
-    // context assembly loads vectors instead of recomputing them per call.
-    // Fire-and-forget after `register_builtins` so the builtins' own outbox rows
-    // are already queued. With no `[embedding]` entry the drain still consumes
-    // rows (nothing to persist for the offline hashing model) and retrieval is
-    // byte-for-byte what it was before.
+    // Warm semantic vectors in the background while clients connect.
     let embedder = retrieval::build_embedder(&paths);
     retrieval::spawn_index_maintenance(pool.clone(), embedder.clone());
 

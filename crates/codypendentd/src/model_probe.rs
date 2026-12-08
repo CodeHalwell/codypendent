@@ -2,8 +2,8 @@
 //!
 //! The verdicts are the ones the TUI's model picker and the desktop's Models
 //! page already computed in-process, moved to the daemon so every client shares
-//! one answer: a local endpoint is asked, a hosted credential is resolved
-//! without the network unless the caller asked for it, and an ACP agent is left
+//! one answer: credentials are resolved without contacting providers, explicit
+//! Test requests may contact their endpoint, and an ACP agent is left
 //! to the check the executor already runs when a run starts.
 //!
 //! # Why the failure is classified
@@ -21,8 +21,53 @@ use codypendent_daemon::models::{
     model_not_configured, ModelProbeFuture, ModelProbeGateway, ProbeModelRequest,
 };
 use codypendent_protocol::discovery::RuntimePaths;
-use codypendent_protocol::{CodypendentError, ModelProbe, ModelReadiness};
-use codypendent_runtime::models::{is_local_base_url, load_models, ModelConfig, ModelRegistry};
+use codypendent_protocol::{
+    CodypendentError, ModelId, ModelProbe, ModelReadiness, HOSTED_CRITIQUE_MODEL_ID,
+};
+use codypendent_runtime::models::{load_models, ModelConfig, ModelRegistry};
+
+use crate::routing::RoutingConfig;
+
+async fn probe_hosted_critique(
+    routing: &RoutingConfig,
+    registry: &ModelRegistry,
+    network: bool,
+) -> ModelProbe {
+    let id = ModelId(HOSTED_CRITIQUE_MODEL_ID.into());
+    let unavailable = |detail, probed| ModelProbe {
+        id: id.clone(),
+        readiness: ModelReadiness::Unavailable {
+            detail,
+            error: None,
+        },
+        probed,
+    };
+    let config = match routing.hosted_critique_for("") {
+        Ok(config) => config,
+        Err(error) => return unavailable(error.to_string(), false),
+    };
+    if let Err(detail) = config.preflight(registry, false).await {
+        return unavailable(detail, false);
+    }
+    let readiness = if network {
+        if let Err(detail) = config.preflight(registry, true).await {
+            return unavailable(detail, true);
+        }
+        ModelReadiness::Ready {
+            detail: "Hosted Critique solver and critic passed the provider availability checks"
+                .into(),
+        }
+    } else {
+        ModelReadiness::Unverified {
+            detail: "Hosted Critique is configured. Both hosted models are checked before the run starts".into(),
+        }
+    };
+    ModelProbe {
+        id,
+        readiness,
+        probed: network,
+    }
+}
 
 /// The host:port a person recognises, for the `Ready` sentence.
 fn endpoint_host(url: &str) -> &str {
@@ -52,12 +97,9 @@ async fn probe_one(registry: &ModelRegistry, config: &ModelConfig, network: bool
             },
             false,
         )
-    // A local server costs nothing to ask, so it is probed even when the
-    // caller did not ask for the network. `is_local_base_url` compares the
-    // PARSED HOST: a substring test would call `https://localhost.example.com`
-    // local and send this model's credential to it during the pass that is
-    // supposed to touch nothing.
-    } else if network || is_local_base_url(&config.base_url) {
+    // A passive refresh must never send credentials to a provider, including
+    // local endpoints. Only an explicit Test authorizes a network request.
+    } else if network {
         let verdict = match registry.check_model(&config.id).await {
             Ok(()) => ModelReadiness::Ready {
                 detail: format!(
@@ -177,6 +219,15 @@ impl ModelProbeOps {
         let configs = configured_models(&self.paths.data_dir)?;
         let registry = self.registry(&configs)?;
         match request.model {
+            Some(id) if id.0 == HOSTED_CRITIQUE_MODEL_ID => {
+                let routing = RoutingConfig::load(&self.paths);
+                if routing.hosted_critique.is_none() && routing.load_error.is_none() {
+                    return Err(model_not_configured(&id));
+                }
+                Ok(vec![
+                    probe_hosted_critique(&routing, &registry, request.network).await,
+                ])
+            }
             Some(id) => {
                 let config = configs
                     .iter()
@@ -188,6 +239,10 @@ impl ModelProbeOps {
                 let mut probes = Vec::with_capacity(configs.len());
                 for config in &configs {
                     probes.push(probe_one(&registry, config, request.network).await);
+                }
+                let routing = RoutingConfig::load(&self.paths);
+                if routing.hosted_critique.is_some() {
+                    probes.push(probe_hosted_critique(&routing, &registry, request.network).await);
                 }
                 Ok(probes)
             }
@@ -235,6 +290,59 @@ mod tests {
             .await
             .expect("an empty list, not an error");
         assert!(probes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hosted_critique_readiness_is_opt_in_and_passive() {
+        let (_dir, paths) = paths_with(
+            r#"
+[[model]]
+id = "draft"
+provider = "openai-compatible"
+provider_id = "hosted-cli-eval"
+base_url = "http://127.0.0.1:1/desktop-hard1-critique/v1"
+model = "gpt-6.2-sol"
+
+[[model]]
+id = "review"
+provider = "openai-compatible"
+provider_id = "hosted-claude-eval"
+base_url = "http://127.0.0.1:1/desktop-hard1-critique/v1"
+model = "claude-sonnet-5-5"
+"#,
+        );
+        let gateway = ModelProbeOps::new(paths.clone());
+        let model_id = ModelId(HOSTED_CRITIQUE_MODEL_ID.into());
+        let request = || ProbeModelRequest {
+            model: Some(model_id.clone()),
+            network: false,
+        };
+        let error = gateway.run(request()).await.unwrap_err();
+        assert_eq!(error.code, "model.not-configured");
+
+        let routing_file = paths.data_dir.join("routing.toml");
+        let write_classification = |classification| {
+            std::fs::write(&routing_file, format!(
+            "data_classification = {{ type = \"{classification}\" }}\n[hosted_critique]\nsolver = 'draft'\ncritic = 'review'\n",
+        )).unwrap()
+        };
+        write_classification("Internal");
+        let available = gateway.run(request()).await.unwrap();
+        assert_eq!(available[0].id, model_id);
+        assert!(!available[0].probed);
+        assert!(matches!(
+            available[0].readiness,
+            ModelReadiness::Unverified { .. }
+        ));
+
+        write_classification("Secret");
+        let blocked = gateway.run(request()).await.unwrap();
+        assert!(!blocked[0].probed);
+        assert!(blocked[0].readiness.is_unavailable());
+        assert!(blocked[0]
+            .readiness
+            .detail()
+            .contains("cannot send Secret data off-device"));
     }
 
     /// Naming a model that is not configured is a refusal, so a client's
@@ -301,6 +409,33 @@ api_key_env = "CODYPENDENT_TEST_KEY_THAT_IS_NOT_SET"
             error.user_action,
             Some(codypendent_protocol::UserAction::Reauthenticate)
         );
+    }
+
+    #[tokio::test]
+    async fn a_passive_local_probe_does_not_attempt_a_connection() {
+        let (_dir, paths) = paths_with(
+            r#"
+[[model]]
+id = "local"
+provider = "openai-compatible"
+base_url = "http://127.0.0.1:9/v1"
+model = "local-model"
+api_key_env = ""
+"#,
+        );
+        let ops = ModelProbeOps::new(paths);
+        let passive = ops
+            .run(ProbeModelRequest {
+                model: None,
+                network: false,
+            })
+            .await
+            .unwrap();
+        assert!(!passive[0].probed);
+        assert!(matches!(
+            passive[0].readiness,
+            ModelReadiness::Unverified { .. }
+        ));
     }
 
     /// A model with no base URL is refused without any lookup, and carries no

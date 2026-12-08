@@ -426,6 +426,7 @@ fn command_vectors() -> Vec<Vector> {
         vec_of(
             "CommandBody_StartWorkflow_inline_manifest",
             CommandBody::StartWorkflow {
+                expected_definition_digest: None,
                 manifest: "schema_version: 1\nid: wf\nversion: 1\nsteps: []\n".to_string(),
                 workflow_id: None,
                 inputs: json!({ "pull_request": 42 }),
@@ -433,8 +434,15 @@ fn command_vectors() -> Vec<Vector> {
             },
         ),
         vec_of(
+            "CommandBody_ListWorkflows",
+            CommandBody::ListWorkflows {
+                repository: Some("/home/user/project".to_string()),
+            },
+        ),
+        vec_of(
             "CommandBody_StartWorkflow_named_workflow",
             CommandBody::StartWorkflow {
+                expected_definition_digest: Some("a".repeat(64)),
                 manifest: String::new(),
                 workflow_id: Some("repair-github-check".to_string()),
                 inputs: json!({ "pull_request": 42 }),
@@ -736,6 +744,32 @@ fn envelope_vectors() -> Vec<Vector> {
             },
         ),
         vec_of(
+            "Payload_WorkflowCatalog",
+            Payload::WorkflowCatalog {
+                command_id: command_id(),
+                catalog: codypendent_protocol::WorkflowCatalog {
+                    repository: Some("/home/user/project".to_string()),
+                    items: vec![codypendent_protocol::WorkflowCatalogEntry {
+                        definition_digest: "a".repeat(64),
+                        id: "pr-review".to_string(),
+                        version: 1,
+                        description: Some("Review a pull request".to_string()),
+                        inputs: std::collections::BTreeMap::from([(
+                            "pull_request".to_string(),
+                            codypendent_protocol::WorkflowCatalogInput {
+                                input_type: "github_pull_request".to_string(),
+                                required: true,
+                            },
+                        )]),
+                        node_count: 4,
+                        source: codypendent_protocol::WorkflowCatalogSource::BuiltIn,
+                    }],
+                    diagnostics: vec![],
+                    truncated: false,
+                },
+            },
+        ),
+        vec_of(
             "Payload_WorkflowEvent",
             Payload::WorkflowEvent {
                 event: WorkflowEvent::NodeTransitioned(workflow_node_view()),
@@ -973,6 +1007,14 @@ fn events_vectors() -> Vec<Vector> {
                 tool: "shell.run".to_string(),
                 args_digest: "abc123".to_string(),
                 label: Some("cargo test --all-features".to_string()),
+            }),
+        ),
+        vec_of(
+            "EventBody_ToolUpdated",
+            event_with(EventBody::ToolUpdated {
+                run_id: run_id(),
+                tool: "acp:tool-7".to_string(),
+                label: Some("Terminal · git status --short".to_string()),
             }),
         ),
         vec_of(
@@ -2274,6 +2316,13 @@ fn usage_vectors() -> Vec<Vector> {
             prompt_tokens: Some(1002),
             completion_tokens: Some(60),
             cost_micros: None,
+            coverage: Some(codypendent_protocol::UsageCoverage {
+                requests: 2,
+                prompt_requests: 1,
+                completion_requests: 2,
+                cost_requests: 0,
+                unmeasured_retries: 1,
+            }),
         }),
     )]
 }
@@ -2472,6 +2521,7 @@ fn codegraph_vectors() -> Vec<Vector> {
             qualified_name: "commands::graph_build".to_string(),
             kind: "function".to_string(),
             revision: "9f1c2ab".to_string(),
+            location: None,
         }],
         edges: vec![
             CodeGraphEdgeView {
@@ -2483,6 +2533,7 @@ fn codegraph_vectors() -> Vec<Vector> {
                 confidence: 0.45,
                 evidence_kind: "syntax_inferred".to_string(),
                 revision: "9f1c2ab".to_string(),
+                call_site: None,
                 // A mechanically-derived edge asserts nothing, so the field
                 // stays off the wire entirely.
                 asserted_by: None,
@@ -2499,6 +2550,7 @@ fn codegraph_vectors() -> Vec<Vector> {
                 confidence: 0.6,
                 evidence_kind: "agent_asserted".to_string(),
                 revision: "9f1c2ab".to_string(),
+                call_site: None,
                 asserted_by: Some(CodeGraphEdgeAssertion {
                     session_id: session_id(),
                     run_id: run_id(),
@@ -2508,6 +2560,7 @@ fn codegraph_vectors() -> Vec<Vector> {
                 }),
             },
         ],
+        related_nodes: Vec::new(),
         total_nodes: 812,
         total_edges: 1904,
         limit: 50,
@@ -2537,6 +2590,19 @@ fn codegraph_vectors() -> Vec<Vector> {
             },
         ),
         vec_of(
+            "CommandBody_ReadCodeGraph_connected_view",
+            CommandBody::ReadCodeGraph {
+                repository: "/home/user/project".to_string(),
+                query: CodeGraphQuery {
+                    connected_view: true,
+                    include_edges: true,
+                    include_nodes: true,
+                    limit: 100,
+                    ..CodeGraphQuery::default()
+                },
+            },
+        ),
+        vec_of(
             "CommandBody_ReadCodeGraph_filtered",
             CommandBody::ReadCodeGraph {
                 repository: "/home/user/project".to_string(),
@@ -2546,6 +2612,8 @@ fn codegraph_vectors() -> Vec<Vector> {
                     kind: Some("function".to_string()),
                     name: Some("graph".to_string()),
                     node_id: Some("90000000-0000-0000-0000-000000000001".to_string()),
+                    connected_view: false,
+                    include_neighbors: false,
                     include_edges: true,
                     include_nodes: true,
                     limit: 50,
@@ -3210,6 +3278,8 @@ fn knowledge_vectors() -> Vec<Vector> {
             Payload::KnowledgePage {
                 command_id: command_id(),
                 page: Box::new(KnowledgePage {
+                    workspace_id: Some(workspace_id()),
+                    repository: Some("/home/user/project".to_owned()),
                     section: KnowledgeSection::Memories,
                     skills: vec![],
                     learnings: vec![],

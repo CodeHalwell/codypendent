@@ -48,9 +48,17 @@ jobs:
       - name: Check migration immutability
         run: |
           python3 .github/scripts/check_migration_immutability.py
+          python3 .github/scripts/check_release_versions.py
           python3 .github/scripts/check_migration_immutability.py --directory crates/control-plane/migrations
       - name: Check release workflow security invariants
         run: python3 .github/scripts/check_release_workflow_security.py
+      - name: Check Apple release tooling
+        run: |
+          python3 apps/desktop/scripts/test_apple_release.py
+          python3 apps/desktop/scripts/test_linux_release.py
+          python3 apps/desktop/scripts/test_prepare_embedding_runtime.py
+          python3 .github/scripts/tests/test_release_install.py
+          bash -n install.sh apps/desktop/scripts/apple-signing-env.sh apps/desktop/scripts/sign-apple-release.sh apps/desktop/scripts/sign-apple-runtime.sh apps/desktop/scripts/package-apple-release.sh
       - name: Lint
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
@@ -104,7 +112,12 @@ jobs:
             /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift \
             /usr/local/lib/node_modules "${AGENT_TOOLSDIRECTORY:-}"
           sudo docker image prune -af || true
+          sudo install -d -o "$(id -u)" -g "$(id -g)" "$RUNNER_TOOL_CACHE"
           df -h /
+      - name: Use the release Node runtime for Remote UI tests
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: "22.23.4"
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -143,19 +156,7 @@ jobs:
       #    up as a failure — it would show up as the first doctest anyone writes
       #    never being executed.
       #
-      # 2. There is a real order race in the suite that a global one-process-
-      #    per-test scheduler is more likely to expose than `cargo test`'s
-      #    binary-at-a-time run. `codypendentd::council_lifecycle_it::
-      #    successful_council_closes_real_member_and_chair_sessions_after_
-      #    terminal_evidence` polls the sessions table until two child sessions
-      #    read `closed`, then asserts each already has a `RunCompleted` event in
-      #    the ledger and that `completed.sequence < closed[0].sequence`
-      #    (crates/codypendentd/tests/council_lifecycle_it.rs:631). Those are two
-      #    separate writes and the poll loop waits for the state flip, not for
-      #    the terminal event, so the assert can land in the gap. That is a bug
-      #    in the test regardless of runner; raising concurrency just raises the
-      #    odds. Fix it — wait for the terminal event, not the state flip —
-      #    before changing how the suite is scheduled.
+      # 2. Runner changes need measured comparisons and stable lifecycle tests.
       #
       # NO SPEED COMPARISON IS RECORDED HERE, and the one that used to be is
       # gone. It asserted 2.6x-3.5x for nextest over `cargo test` with per-run
@@ -189,7 +190,7 @@ jobs:
         # timeout) instead of running to the 6 h job limit. The whole suite runs
         # in well under a minute locally.
         timeout-minutes: 15
-        run: cargo test --workspace --all-features
+        run: cargo test --workspace --all-features --no-fail-fast
 
   test-macos:
     runs-on: macos-latest
@@ -243,10 +244,17 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
+          # Ubuntu 26.04 renamed the package. Both versions provide WebKitWebDriver.
+          webdriver_package=webkit2gtk-driver
+          candidate=$(LC_ALL=C apt-cache policy webkitgtk-webdriver | awk '$1 == "Candidate:" { print $2 }')
+          if [ -n "$candidate" ] && [ "$candidate" != '(none)' ]; then
+            webdriver_package=webkitgtk-webdriver
+          fi
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libgtk-3-dev \
             libsoup-3.0-dev libayatana-appindicator3-dev librsvg2-dev \
-            libssl-dev libxdo-dev build-essential patchelf file xvfb webkit2gtk-driver
+            libssl-dev libxdo-dev build-essential patchelf file xvfb "$webdriver_package"
+          command -v WebKitWebDriver
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
           components: clippy
@@ -268,6 +276,12 @@ jobs:
           npm --prefix sdk/ui run build
           npm --prefix apps/desktop ci
           npm --prefix apps/desktop run build
+      - name: Prepare bundled native runtimes
+        run: |
+          python3 apps/desktop/scripts/prepare-monty-runtime.py
+          python3 apps/desktop/scripts/prepare-embedding-runtime.py
+      - name: Check native fixture isolation and cleanup
+        run: npm --prefix apps/desktop run test:native-support
       - name: Check the complete Tauri bridge and application
         run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --features app --all-targets --locked
       - name: Build native clients for desktop handoff
@@ -276,6 +290,11 @@ jobs:
         run: |
           cargo build --locked -p codypendent-cli --bin codypendent -p codypendent-ui-worker-launcher --bin codypendent-ui-worker-launcher
           cargo build --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --features app,tauri/custom-protocol --bin codypendent-desktop
+      - name: Independent runtime product profiles
+        timeout-minutes: 2
+        env:
+          CODYPENDENT_TEST_BINARY: ${{ github.workspace }}/target/debug/codypendent
+        run: npm --prefix sdk/protocol test -- test/runtime-products.integration.test.ts
       - name: Native desktop disconnect and replay
         if: runner.os == 'Linux'
         timeout-minutes: 5

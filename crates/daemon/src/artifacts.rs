@@ -402,6 +402,25 @@ impl ArtifactStore {
         Ok(file)
     }
 
+    /// Open a regular blob through directory handles, refusing symlink traversal.
+    pub async fn open_regular(
+        &self,
+        pool: &SqlitePool,
+        id: ArtifactId,
+    ) -> anyhow::Result<tokio::fs::File> {
+        let sha256 = self.lookup_sha256(pool, id).await?;
+        anyhow::ensure!(
+            sha256.len() == 64
+                && sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "artifact has an invalid content address"
+        );
+        let root = self.root.clone();
+        let file = tokio::task::spawn_blocking(move || open_regular_blob(&root, &sha256)).await??;
+        Ok(tokio::fs::File::from_std(file))
+    }
+
     /// Read all bytes backing the artifact row `id`.
     pub async fn read_bytes(&self, pool: &SqlitePool, id: ArtifactId) -> anyhow::Result<Vec<u8>> {
         let sha256 = self.lookup_sha256(pool, id).await?;
@@ -499,6 +518,111 @@ impl ArtifactStore {
             .await?;
         row.map(|(sha256,)| sha256)
             .ok_or_else(|| anyhow::anyhow!("no artifact row for id {id}"))
+    }
+}
+
+#[cfg(unix)]
+fn open_regular_blob(root: &Path, sha256: &str) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    let root = root.canonicalize()?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let mut dir = open("/", flags, Mode::empty())?;
+    for part in root.components() {
+        if let std::path::Component::Normal(part) = part {
+            dir = openat(&dir, part, flags, Mode::empty())?;
+        }
+    }
+    for part in ["sha256", &sha256[..2]] {
+        dir = openat(&dir, part, flags, Mode::empty())?;
+    }
+    let fd = openat(
+        &dir,
+        sha256,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?;
+    let file = std::fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "artifact blob is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_regular_blob(_root: &Path, _sha256: &str) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "secure artifact reads are unavailable on this platform",
+    ))
+}
+
+#[cfg(all(test, unix))]
+mod regular_blob_tests {
+    use super::*;
+
+    #[test]
+    fn regular_blob_rejects_symlink_components_and_irregular_files() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("store");
+        let sha = "a".repeat(64);
+        let parent = root.join("sha256/aa");
+        std::fs::create_dir_all(&parent).unwrap();
+        let blob = parent.join(&sha);
+        let target = directory.path().join("target");
+        std::fs::write(&target, b"private").unwrap();
+        symlink(&target, &blob).unwrap();
+        assert!(open_regular_blob(&root, &sha).is_err());
+        std::fs::remove_file(&blob).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&blob)
+            .status()
+            .unwrap()
+            .success());
+        assert!(open_regular_blob(&root, &sha).is_err());
+        std::fs::remove_file(&blob).unwrap();
+        std::fs::write(&blob, b"safe").unwrap();
+        assert!(open_regular_blob(&root, &sha).is_ok());
+        let renamed = root.join("original");
+        std::fs::rename(root.join("sha256"), &renamed).unwrap();
+        symlink(&renamed, root.join("sha256")).unwrap();
+        assert!(open_regular_blob(&root, &sha).is_err());
+    }
+
+    #[tokio::test]
+    async fn regular_blob_allows_configured_root_symlink_and_rejects_bad_hash() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let pool = crate::db::open_database(&directory.path().join("test.db"))
+            .await
+            .unwrap();
+        let root = directory.path().join("real");
+        let store = ArtifactStore::new(root.clone());
+        let artifact = store
+            .put(
+                &pool,
+                "text/plain",
+                DataClassification::Internal,
+                Provenance::system("test"),
+                b"safe",
+            )
+            .await
+            .unwrap();
+        let alias = directory.path().join("alias");
+        symlink(&root, &alias).unwrap();
+        assert!(ArtifactStore::new(alias)
+            .open_regular(&pool, artifact.id)
+            .await
+            .is_ok());
+        sqlx::query("UPDATE artifacts SET sha256 = 'x' WHERE id = ?")
+            .bind(artifact.id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(store.open_regular(&pool, artifact.id).await.is_err());
     }
 }
 

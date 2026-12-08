@@ -40,18 +40,22 @@ mod edit_match;
 mod git;
 mod github;
 mod graph;
+mod graph_traversal;
 mod label;
+mod list_directory;
 mod memory;
 mod plan;
+mod project_graph;
 mod question;
 mod read_file;
 mod registry_search;
 mod repository;
 pub mod salient;
 mod search;
-mod secure_fs;
+pub(crate) mod secure_fs;
 mod shell;
 mod task;
+mod text_page;
 mod unified_exec;
 mod web_search;
 mod workflow_control;
@@ -63,7 +67,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use codypendent_daemon::artifacts::Provenance;
-use codypendent_protocol::{ArtifactId, ArtifactRef};
+use codypendent_protocol::{ArtifactId, ArtifactRef, RunId, SessionId};
 
 pub use artifact::{parse_artifact_read, ArtifactRead, ArtifactReadInput};
 pub use blackboard::{
@@ -94,19 +98,27 @@ pub use github::{
 pub use graph::{
     assertable_relation_names, graph_assert_action, graph_proposed_action, parse_assert_edge,
     parse_symbol_question, parse_tests_covering, relation_name, render_edge_assertions,
-    summarize_assertions, summarize_graph_question, AssertedEdge, CodeGraphAssertions,
-    EdgeAssertionOutcome, EdgeAssertionRequest, GraphAssertEdge, GraphBlastRadius, GraphCallersOf,
-    GraphTestsCovering, ASSERTABLE_RELATIONS, MAX_ASSERTED_EDGES,
+    render_graph_answer, summarize_assertions, summarize_graph_question, AssertedEdge,
+    CodeGraphAssertions, EdgeAssertionOutcome, EdgeAssertionRequest, GraphAssertEdge,
+    GraphBlastRadius, GraphCallersOf, GraphTestsCovering, ASSERTABLE_RELATIONS, MAX_ASSERTED_EDGES,
+};
+pub use graph_traversal::{
+    graph_traversal_schema, parse_graph_traversal, traversal_kind, GRAPH_TRAVERSAL_TOOLS,
 };
 pub use label::tool_label;
+pub use list_directory::{
+    DirectoryEntry, DirectoryEntryKind, DirectoryListing, ListDirectory, ListDirectoryInput,
+    DEFAULT_DIRECTORY_LIMIT, MAX_DIRECTORY_ENTRIES,
+};
 pub use memory::{parse_memory_remember, MemoryRemember, MemoryRememberInput};
 pub use plan::{PlanEnter, PlanExit};
+pub(crate) use project_graph::ProjectGraph;
 pub use question::{parse_ask_user, render_answers, render_rejection, AskUser};
-pub use read_file::{FileExcerpt, ReadFile, ReadFileInput};
+pub use read_file::{FileExcerpt, FilePage, ReadFile, ReadFileInput};
 pub use registry_search::{
     parse_skills_search, render_registry_search, RegistryCard, RegistrySearch,
     RegistrySearchOutcome, RegistrySearchRequest, SkillDocument, SkillsSearch, SkillsSearchInput,
-    SEARCH_CARD_LIMIT, SKILL_DOCUMENT_MAX_BYTES,
+    ToolSchema, SEARCH_CARD_LIMIT, SKILL_DOCUMENT_MAX_BYTES,
 };
 pub use repository::{RepositoryTest, RepositoryTestOutcome};
 pub use salient::{SalientStream, SalientView};
@@ -117,6 +129,7 @@ pub use task::{
     task_write_action, TaskCreateInput, TaskCreateTool, TaskListInput, TaskListTool, TaskMoveTool,
     TaskUpdateInput, TaskUpdateTool,
 };
+pub use text_page::{decode_byte_page, BytePage, DEFAULT_PAGE_BYTES, MAX_PAGE_BYTES};
 pub use unified_exec::{ShellExec, ShellWriteStdin};
 pub use web_search::{parse_web_search, render_search_outcome, WebSearch, WebSearchInput};
 pub use workflow_control::{
@@ -176,6 +189,12 @@ pub enum ToolError {
     /// The working directory is not inside the granted path scope.
     #[error("working directory is outside the granted scope: {0}")]
     CwdOutOfScope(PathBuf),
+    /// Git's tracked diff reads the index and worktree together. A partial read
+    /// grant cannot authorise rendering a repository-wide patch.
+    #[error(
+        "tracked diff omitted because the read policy does not cover the entire Git working tree"
+    )]
+    PartialDiffReadScope,
     /// The program is not in the granted command allow-list (no process spawned).
     #[error("program `{0}` is not in the command allow-list")]
     ProgramNotAllowed(String),
@@ -220,14 +239,14 @@ pub enum ToolError {
     /// in the current buffer, so the target occurrence is ambiguous. Nothing
     /// is written — the whole call fails atomically.
     #[error(
-        "edit {index}: search text is ambiguous ({count} matches) — include more surrounding context so it is unique",
+        "edit {index}: search text is ambiguous (at least {count} matches) — include more surrounding context so it is unique",
         )]
     SearchAmbiguous {
         /// The file being edited.
         path: PathBuf,
         /// 1-based index of the failing edit.
         index: usize,
-        /// The number of non-overlapping matches found.
+        /// Lower bound on the number of possible match positions.
         count: usize,
     },
     /// `workspace.edit_file`: the closest match the fallback cascade found spans
@@ -297,6 +316,7 @@ impl ToolError {
             ToolError::PathOutOfScope(_) => "tool.path-out-of-scope",
             ToolError::PathDenied(_) => "tool.path-denied",
             ToolError::CwdOutOfScope(_) => "tool.cwd-out-of-scope",
+            ToolError::PartialDiffReadScope => "tool.partial-diff-read-scope",
             ToolError::ProgramNotAllowed(_) => "tool.program-not-allowlisted",
             ToolError::EnvironmentNotAllowed(_) => "tool.environment-not-allowlisted",
             ToolError::ProgramNotFound(_) => "tool.program-not-found",
@@ -346,7 +366,17 @@ pub trait ArtifactSink: Send + Sync {
 pub trait ArtifactReader: Send + Sync {
     /// Load the stored bytes (and their media type) for `id`, or `None` when
     /// no such artifact exists / it may not be disclosed.
-    async fn load(&self, id: ArtifactId) -> anyhow::Result<Option<LoadedArtifact>>;
+    async fn load(&self, request: ArtifactReadRequest) -> anyhow::Result<Option<LoadedArtifact>>;
+}
+
+/// Trusted run identity and a bounded range for the artifact reader.
+#[derive(Debug, Clone, Copy)]
+pub struct ArtifactReadRequest {
+    pub session_id: SessionId,
+    pub run_id: RunId,
+    pub id: ArtifactId,
+    pub offset: u64,
+    pub max_bytes: usize,
 }
 
 /// An artifact's stored bytes plus the media type they were stored under —
@@ -355,8 +385,9 @@ pub trait ArtifactReader: Send + Sync {
 pub struct LoadedArtifact {
     /// The media type recorded when the artifact was stored.
     pub media_type: String,
-    /// The full stored bytes (bounded rendering is the TOOL's job, so the
-    /// reader stays a dumb byte fetch).
+    /// The occurrence's full stored byte length.
+    pub total_bytes: u64,
+    /// Requested bytes plus at most three bytes of UTF-8 lookahead.
     pub bytes: Vec<u8>,
 }
 
@@ -368,11 +399,11 @@ pub struct ClosureReader<F>(pub F);
 #[async_trait]
 impl<F, Fut> ArtifactReader for ClosureReader<F>
 where
-    F: Fn(ArtifactId) -> Fut + Send + Sync,
+    F: Fn(ArtifactReadRequest) -> Fut + Send + Sync,
     Fut: std::future::Future<Output = anyhow::Result<Option<LoadedArtifact>>> + Send,
 {
-    async fn load(&self, id: ArtifactId) -> anyhow::Result<Option<LoadedArtifact>> {
-        (self.0)(id).await
+    async fn load(&self, request: ArtifactReadRequest) -> anyhow::Result<Option<LoadedArtifact>> {
+        (self.0)(request).await
     }
 }
 

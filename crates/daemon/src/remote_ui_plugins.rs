@@ -1532,7 +1532,12 @@ fn bundled_ui_runtime() -> Result<Option<UiWorkerRuntime>, RemoteUiPluginStoreEr
         if !executable.starts_with(&root) || !trusted_runtime_permissions(&root, &executable) {
             return Err(RemoteUiPluginStoreError::Authentication);
         }
+        let verification_started = std::time::Instant::now();
         verify_bundled_runtime_root(&root)?;
+        tracing::info!(
+            elapsed_ms = verification_started.elapsed().as_millis(),
+            "bundled Node runtime integrity verified"
+        );
         return UiWorkerRuntime::new(executable, root)
             .map(Some)
             .map_err(Into::into);
@@ -2278,6 +2283,20 @@ targets = ["terminal"]"#,
         assert!(!targets.contains(&UiTarget::Shared));
     }
 
+    /// Whether a renderer-facing message carries the contribution whose
+    /// broker-attested renderer is `renderer`. Registration ids are namespaced
+    /// by the broker (`contribution-<uuid>`), so the declared renderer is the
+    /// stable way to recognise a contribution on the renderer side.
+    fn declared_contribution(message: &UiWireMessage, renderer: &str) -> bool {
+        message.contributions.iter().any(|registration| {
+            registration
+                .metadata
+                .get("renderer")
+                .and_then(serde_json::Value::as_str)
+                == Some(renderer)
+        })
+    }
+
     #[tokio::test]
     async fn terminal_and_web_attach_launch_only_their_verified_real_contributions() {
         let (runtime, supervisor) = match system_remote_ui_runtime() {
@@ -2390,9 +2409,7 @@ targets = ["terminal"]
                 let mut snapshot = false;
                 while !contribution || !snapshot {
                     let frame = renderer.receiver.recv().await.unwrap();
-                    contribution |= frame.message.contributions.iter().any(|registration| {
-                        registration.id.as_str() == "fallback-ui.terminal-panel"
-                    });
+                    contribution |= declared_contribution(&frame.message, "fallback.TerminalPanel");
                     snapshot |= frame.message.snapshot.is_some();
                 }
                 (contribution, snapshot)
@@ -2426,12 +2443,7 @@ targets = ["terminal"]
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 let frame = web_renderer.receiver.recv().await.unwrap();
-                if frame
-                    .message
-                    .contributions
-                    .iter()
-                    .any(|registration| registration.id.as_str() == "fallback-ui.web-panel")
-                {
+                if declared_contribution(&frame.message, "fallback.WebPanel") {
                     break;
                 }
             }

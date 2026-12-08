@@ -40,6 +40,17 @@ use crate::types::{
     GitRevision, LanguageId, SymbolKey, AGENT_ASSERTED_CONFIDENCE, SYNTAX_CALL_CONFIDENCE,
 };
 
+mod import_resolution;
+mod project;
+pub(crate) use project::project_facts;
+mod test_syntax;
+pub use test_syntax::python_test_fingerprints;
+mod traversal;
+pub use traversal::{
+    GraphDirection, GraphTraversal, GraphTraversalKind, GraphTraversalMetadata, TraversalEdge,
+    TRAVERSAL_DEFAULT_LIMIT, TRAVERSAL_MAX_LIMIT, TRAVERSAL_MAX_OFFSET,
+};
+
 // --------------------------------------------------------------------------
 // Language dispatch — the single definition of "a file the graph can hold"
 // --------------------------------------------------------------------------
@@ -313,7 +324,8 @@ where
     let mut folded = Vec::with_capacity(files.len());
     let mut scanned: HashSet<&str> = HashSet::with_capacity(files.len());
     for (path, source) in &files {
-        let delta = upsert_file_graph(pool, repository, revision, path, source).await?;
+        let delta =
+            upsert_file_graph_inner(pool, repository, revision, path, source, false).await?;
         folded.push(FoldedFile {
             nodes: delta.nodes.len(),
             edges: delta.edges.len(),
@@ -327,6 +339,9 @@ where
     //    look at those paths and therefore cannot say they are gone.
     let mut retired = RetiredFiles::default();
     if coverage == ScanCoverage::Truncated {
+        for (path, source) in &files {
+            import_resolution::reconcile_file(pool, repository, path, source).await?;
+        }
         let after = non_syntax_edge_count(pool, repository).await?;
         return Ok(RepositoryRebuild {
             folded,
@@ -351,6 +366,11 @@ where
         }
     }
 
+    // Resolve only after all definitions and retirements are visible, so file
+    // ordering cannot hide a target or bind a call to a deleted file.
+    for (path, source) in &files {
+        import_resolution::reconcile_file(pool, repository, path, source).await?;
+    }
     let after = non_syntax_edge_count(pool, repository).await?;
     Ok(RepositoryRebuild {
         folded,
@@ -751,6 +771,60 @@ pub async fn upsert_file_graph(
     path: &str,
     source: &str,
 ) -> Result<GraphDelta, CodeGraphError> {
+    upsert_file_graph_inner(pool, repository, revision, path, source, true).await
+}
+
+/// Importer paths to reparse after changing a source file.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AffectedImporters {
+    pub paths: Vec<String>,
+    pub truncated: bool,
+}
+
+/// Capture importers before retiring changed definitions. Changed files are
+/// excluded because their own parse already refreshes their outgoing edges.
+pub async fn affected_importers(
+    pool: &SqlitePool,
+    repository: RepositoryId,
+    changed_paths: &[String],
+    limit: usize,
+) -> Result<AffectedImporters, CodeGraphError> {
+    affected_importers_page(pool, repository, changed_paths, None, limit).await
+}
+
+/// Read a stable, sorted page of explicit importers. Continue with the last
+/// returned path as `after` while `truncated`; each page holds at most 2000 paths.
+/// The caller holds the repository writer gate across capture and mutation.
+pub async fn affected_importers_page(
+    pool: &SqlitePool,
+    repository: RepositoryId,
+    changed_paths: &[String],
+    after: Option<&str>,
+    limit: usize,
+) -> Result<AffectedImporters, CodeGraphError> {
+    import_resolution::affected_importers_page(pool, repository, changed_paths, after, limit).await
+}
+
+/// Reparse one unchanged importer after its dependencies changed. The caller
+/// supplies current, repository-relative source under the repository writer gate.
+pub async fn reconcile_imports_for_file(
+    pool: &SqlitePool,
+    repository: RepositoryId,
+    revision: &GitRevision,
+    path: &str,
+    source: &str,
+) -> Result<GraphDelta, CodeGraphError> {
+    upsert_file_graph(pool, repository, revision, path, source).await
+}
+
+async fn upsert_file_graph_inner(
+    pool: &SqlitePool,
+    repository: RepositoryId,
+    revision: &GitRevision,
+    path: &str,
+    source: &str,
+    resolve_imports: bool,
+) -> Result<GraphDelta, CodeGraphError> {
     let built = build_file_graph(repository, path, source)?;
     let now = Utc::now();
     let created_at = now.to_rfc3339();
@@ -866,11 +940,30 @@ pub async fn upsert_file_graph(
     //    `graph.callers_of` returned twice. A reparsed syntax edge supersedes a
     //    strictly weaker incumbent and yields to a stronger one, exactly as an
     //    asserted or LSP edge does.
+    let imported = if resolve_imports {
+        import_resolution::resolve(&mut tx, repository, path, source).await?
+    } else {
+        import_resolution::Resolution::default()
+    };
     let mut edge_records = Vec::with_capacity(built.edges.len());
     for edge in &built.edges {
         let record = CodeEdge {
             from: ids[edge.from],
-            to: ids[edge.to],
+            to: if edge.relation == CodeRelation::Calls {
+                imported
+                    .calls
+                    .get(&(edge.site_start, edge.site_end))
+                    .copied()
+                    .unwrap_or(ids[edge.to])
+            } else if edge.relation == CodeRelation::Imports {
+                imported
+                    .imports
+                    .get(&built.nodes[edge.to].key.qualified_name)
+                    .copied()
+                    .unwrap_or(ids[edge.to])
+            } else {
+                ids[edge.to]
+            },
             relation: edge.relation,
             confidence: edge.confidence,
             evidence_kind: edge.evidence_kind,
@@ -884,6 +977,14 @@ pub async fn upsert_file_graph(
             edge_records.push(record);
         }
     }
+
+    edge_records.extend(
+        import_resolution::add_relations(&mut tx, repository, path, source, &imported.relations)
+            .await?,
+    );
+    let pruned = import_resolution::prune_references(&mut tx, repository, path).await?;
+    node_records.retain(|node| !pruned.contains(&node.id));
+    created_node_ids.retain(|id| !pruned.contains(id));
 
     // 4. One SymbolChanged event per durable node, in the SAME transaction.
     for id in &owned_ids {
@@ -1045,6 +1146,97 @@ pub fn parse_symbols(path: &str, source: &str) -> Result<Vec<ParsedSymbol>, Code
         .collect())
 }
 
+/// Whether a Python module explicitly defines a discoverable stdlib TestCase.
+/// Inspect declarations without importing or executing repository code.
+pub fn has_unittest_case(source: &str) -> bool {
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&Language::Python.grammar()).is_err() {
+        return false;
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return false;
+    };
+    let module = tree.root_node();
+    let text = |node: tree_sitter::Node<'_>| &source[node.byte_range()];
+    let mut bases = Vec::new();
+    for item in module.named_children(&mut module.walk()) {
+        let item = item.child_by_field_name("definition").unwrap_or(item);
+        match item.kind() {
+            "import_statement" | "import_from_statement" => {
+                let module = item.child_by_field_name("module_name").map(text);
+                for leaf in item.children_by_field_name("name", &mut item.walk()) {
+                    let name = leaf.child_by_field_name("name").unwrap_or(leaf);
+                    let bound = text(leaf.child_by_field_name("alias").unwrap_or(name));
+                    match (module, text(name)) {
+                        (None, "unittest") => bases.push(format!("{bound}.TestCase")),
+                        (Some("unittest"), "TestCase") => bases.push(bound.to_owned()),
+                        _ => {}
+                    }
+                }
+            }
+            "class_definition" => {
+                let (Some(parents), Some(body)) = (
+                    item.child_by_field_name("superclasses"),
+                    item.child_by_field_name("body"),
+                ) else {
+                    continue;
+                };
+                if parents
+                    .named_children(&mut parents.walk())
+                    .any(|parent| bases.iter().any(|base| base == text(parent)))
+                    && body.named_children(&mut body.walk()).any(|member| {
+                        let member = member.child_by_field_name("definition").unwrap_or(member);
+                        member.kind() == "function_definition"
+                            && member
+                                .child_by_field_name("name")
+                                .is_some_and(|name| text(name).starts_with("test"))
+                    })
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod unittest_discovery_tests {
+    use super::has_unittest_case;
+
+    #[test]
+    fn resolves_decorated_cases_and_import_bindings() {
+        for (imports, base) in [
+            ("import os, unittest as ut", "ut.TestCase"),
+            ("from unittest import TestCase, skip", "TestCase"),
+            (
+                "from unittest import (\n    skip,\n    TestCase as Case,\n)",
+                "Case",
+            ),
+        ] {
+            let source = format!(
+                "{imports}\n@dec(True)\nclass Suite({base}):\n    @dec(False)\n    def test_item(self): pass\n"
+            );
+            assert!(has_unittest_case(&source), "{source}");
+        }
+    }
+
+    #[test]
+    fn rejects_unrelated_classes_and_unused_import_names() {
+        for (imports, base) in [
+            ("from .unittest import TestCase", "TestCase"),
+            ("from other import TestCase, skip", "TestCase"),
+            ("import unittest as ut", "unittest.TestCase"),
+            ("from unittest import TestCase as Case", "TestCase"),
+        ] {
+            let source =
+                format!("{imports}\nclass Suite({base}):\n    def test_item(self): pass\n");
+            assert!(!has_unittest_case(&source), "{source}");
+        }
+    }
+}
+
 // --------------------------------------------------------------------------
 // Semantic layer — LSP/compiler edge supersession (STEP 4.5)
 // --------------------------------------------------------------------------
@@ -1082,8 +1274,8 @@ pub struct SemanticUpsertOutcome {
 }
 
 /// One edge the agent claims exists that no parser can see — a route handler to
-/// the service it dispatches to, a config key to its reader. Endpoints are named
-/// the way they appear in the source, not by the `symbol_key` composite.
+/// the service it dispatches to, a config key to its reader. Each endpoint accepts
+/// a node ID from the repository or a symbol name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentEdgeAssertion {
     pub from_symbol: String,
@@ -1130,8 +1322,8 @@ pub enum AssertionResult {
 
 /// Fold agent-asserted edges into the graph at [`AGENT_ASSERTED_CONFIDENCE`].
 ///
-/// Endpoints are resolved with [`find_symbols`] — the same three-tier lookup
-/// `graph.callers_of` uses — so the agent names symbols as it read them. A name
+/// Node IDs resolve exactly within the repository. Names use [`find_symbols`],
+/// the same three-tier lookup `graph.callers_of` uses. A name
 /// that matches nothing, or matches more than one symbol, is refused rather than
 /// guessed at, and **no node is ever created**: an assertion is a claim about
 /// the graph, never an addition to it.
@@ -1193,6 +1385,18 @@ async fn resolve_asserted_endpoint(
     repository: RepositoryId,
     name: &str,
 ) -> Result<Result<String, AssertionResult>, CodeGraphError> {
+    if let Ok(id) = name.trim().parse::<CodeNodeId>() {
+        let key =
+            sqlx::query_scalar("SELECT symbol_key FROM code_nodes WHERE repository = ? AND id = ?")
+                .bind(repository.to_string())
+                .bind(id.to_string())
+                .fetch_optional(pool)
+                .await?;
+        return Ok(key.ok_or_else(|| AssertionResult::Unresolved {
+            symbol: name.to_owned(),
+            candidates: Vec::new(),
+        }));
+    }
     let matches = find_symbols(pool, repository, name, GRAPH_CANDIDATE_LIMIT).await?;
     match matches.as_slice() {
         [only] => Ok(Ok(only.key.stable_key())),
@@ -1813,6 +2017,8 @@ pub const GRAPH_CANDIDATE_LIMIT: usize = 10;
 /// A question the code graph can answer about a repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphQuestion {
+    /// A bounded, paginated query reached through the existing graph seam.
+    Traverse(GraphTraversal),
     /// Who calls this symbol directly (`graph.callers_of`).
     CallersOf { symbol: String },
     /// Everything that transitively reaches this symbol (`graph.blast_radius`).
@@ -1822,8 +2028,13 @@ pub enum GraphQuestion {
 }
 
 /// One disclosed symbol in a [`GraphAnswer`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GraphHit {
+    /// Stable identity accepted by the next traversal query.
+    pub id: CodeNodeId,
+    pub reached_by: Option<TraversalEdge>,
+    /// Validated by the daemon against the current source, when available.
+    pub location: Option<codypendent_protocol::CodeGraphSourceLocation>,
     pub qualified_name: String,
     pub kind: CodeNodeKind,
     pub source_path: String,
@@ -1832,10 +2043,49 @@ pub struct GraphHit {
     pub revision: String,
 }
 
+impl GraphHit {
+    fn render_into(&self, out: &mut String, show_details: bool) {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            out,
+            "  {} {} — {} @{}",
+            kind_label(self.kind),
+            self.qualified_name,
+            self.source_path,
+            self.revision
+        );
+        if !show_details {
+            return;
+        }
+        let _ = writeln!(out, "    node_id: {}", self.id);
+        if let Some(edge) = &self.reached_by {
+            let _ = writeln!(
+                out,
+                "    reached by: {} --{}--> {} [{}; confidence {:.2}; revision {}]",
+                edge.from_name,
+                edge.relation,
+                edge.to_name,
+                edge.evidence_kind,
+                edge.confidence,
+                edge.edge_revision
+            );
+        }
+        if let Some(location) = &self.location {
+            let _ = writeln!(
+                out,
+                "    definition: {}:{}:{}",
+                location.source_path, location.line, location.column
+            );
+        }
+    }
+}
+
 /// The answer to one [`GraphQuestion`]: what was asked, what it resolved to, and
 /// the (bounded) symbols found — plus the candidates to try when nothing matched.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GraphAnswer {
+    /// Absent for legacy query variants; never an invented pagination state.
+    pub traversal: Option<GraphTraversalMetadata>,
     /// A one-line rendering of the question, so the answer stands alone.
     pub question: String,
     /// The symbols/files the question actually resolved to. Empty means the
@@ -1870,32 +2120,73 @@ impl GraphAnswer {
             out.push_str(&format!("resolved to: {}\n", self.targets.join(", ")));
         }
         if self.hits.is_empty() {
-            out.push_str("no results\n");
+            out.push_str(if self.traversal.is_some() && self.total > 0 {
+                "no results at this offset\n"
+            } else {
+                "no results\n"
+            });
             if !self.candidates.is_empty() {
                 out.push_str(&format!("did you mean: {}\n", self.candidates.join(", ")));
             }
+            self.render_traversal(&mut out);
             return out;
         }
         out.push_str(&format!(
             "{} result{}{}\n",
             self.total,
             if self.total == 1 { "" } else { "s" },
-            if self.truncated() {
-                format!(" (showing the first {})", self.hits.len())
-            } else {
-                String::new()
-            }
+            self.page_summary()
         ));
         for hit in &self.hits {
-            out.push_str(&format!(
-                "  {} {} — {} @{}\n",
-                kind_label(hit.kind),
-                hit.qualified_name,
-                hit.source_path,
-                hit.revision
-            ));
+            hit.render_into(&mut out, self.traversal.is_some());
         }
+        self.render_traversal(&mut out);
         out
+    }
+
+    fn page_summary(&self) -> String {
+        if let Some(page) = &self.traversal {
+            format!(
+                " (showing {} at offset {}{})",
+                self.hits.len(),
+                page.offset,
+                if page.total_is_exact {
+                    ""
+                } else {
+                    "; count is a lower bound"
+                }
+            )
+        } else if self.truncated() {
+            format!(" (showing the first {})", self.hits.len())
+        } else {
+            String::new()
+        }
+    }
+
+    fn render_traversal(&self, out: &mut String) {
+        if let Some(page) = &self.traversal {
+            out.push_str(&format!(
+                "page: offset {}, limit {}",
+                page.offset, page.limit
+            ));
+            if let Some(next) = page.next_offset {
+                out.push_str(&format!(", next_offset {next}"));
+            }
+            out.push('\n');
+            if !page.resolved_ids.is_empty() {
+                out.push_str(&format!(
+                    "resolved node IDs: {}\n",
+                    page.resolved_ids
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !page.total_is_exact {
+                out.push_str("Traversal budget reached; result count is a lower bound. Narrow the symbol/path or follow one returned node.\n");
+            }
+        }
     }
 }
 
@@ -1995,6 +2286,7 @@ pub async fn answer(
     question: &GraphQuestion,
 ) -> Result<GraphAnswer, CodeGraphError> {
     match question {
+        GraphQuestion::Traverse(request) => traversal::answer(pool, repository, request).await,
         GraphQuestion::CallersOf { symbol } => {
             let (targets, seeds, candidates) = resolve_seeds(pool, repository, symbol).await?;
             let mut reached = Vec::new();
@@ -2183,6 +2475,9 @@ fn assemble(
         .into_iter()
         .take(GRAPH_ANSWER_LIMIT)
         .map(|node| GraphHit {
+            id: node.id,
+            reached_by: None,
+            location: None,
             qualified_name: node.key.qualified_name,
             kind: node.key.kind,
             source_path: node.key.source_path,
@@ -2190,6 +2485,7 @@ fn assemble(
         })
         .collect();
     GraphAnswer {
+        traversal: None,
         question,
         targets,
         candidates,
@@ -2495,6 +2791,14 @@ fn build_file_graph(
     path: &str,
     source: &str,
 ) -> Result<BuiltGraph, CodeGraphError> {
+    build_file_graph_with_tree(repository, path, source).map(|(graph, _)| graph)
+}
+
+fn build_file_graph_with_tree(
+    repository: RepositoryId,
+    path: &str,
+    source: &str,
+) -> Result<(BuiltGraph, tree_sitter::Tree), CodeGraphError> {
     let language =
         language_for(Path::new(path)).ok_or_else(|| CodeGraphError::UnsupportedLanguage {
             path: path.to_owned(),
@@ -2548,11 +2852,14 @@ fn build_file_graph(
     builder.visit_items(tree.root_node(), &root_ctx);
     builder.resolve_calls();
 
-    Ok(BuiltGraph {
-        file_artifact,
-        nodes: builder.nodes,
-        edges: builder.edges,
-    })
+    Ok((
+        BuiltGraph {
+            file_artifact,
+            nodes: builder.nodes,
+            edges: builder.edges,
+        },
+        tree,
+    ))
 }
 
 impl Builder<'_> {

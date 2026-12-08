@@ -72,7 +72,7 @@ use crate::transcription::Transcriber;
 use crate::workflow_stream::{ReadWorkflowRunRequest, WorkflowHub, WorkflowReader};
 use crate::workflows::{
     CancelWorkflowRequest, PauseWorkflowRequest, ResumeWorkflowRequest, RetryWorkflowNodeRequest,
-    StartWorkflowRequest, WorkflowLifecycle, WorkflowStarter,
+    StartWorkflowRequest, WorkflowCatalogRequest, WorkflowLifecycle, WorkflowStarter,
 };
 
 /// Heartbeat cadence advertised in `ServerHello` and used to probe idle clients.
@@ -408,8 +408,6 @@ pub async fn run_with_executor_on_and_health(
     executor: Option<Arc<dyn RunExecutor>>,
     integration_health: IntegrationHealth,
 ) -> anyhow::Result<()> {
-    info!(socket = %paths.socket_path.display(), pid = std::process::id(), "daemon listening");
-
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     // One shared fan-out drives both the command processor (publisher) and the
@@ -679,6 +677,7 @@ pub async fn run_with_executor_on_and_health(
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
+    info!(socket = %paths.socket_path.display(), pid = std::process::id(), "daemon listening");
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -2277,12 +2276,55 @@ async fn handle_request(
                     };
                     send(writer, &reply).await?;
                 }
+                CommandBody::ListWorkflows { repository } => {
+                    // Match StartWorkflow admission before inspecting any local source.
+                    if conn.role == ClientRole::Observer {
+                        let reply = Envelope::reply_to(
+                            &request,
+                            Payload::CommandRejected(codypendent_protocol::CodypendentError::new(
+                                "protocol.role-denied",
+                                "an Observer may not discover workflows",
+                                false,
+                            )),
+                        );
+                        send(writer, &reply).await?;
+                        return Ok(false);
+                    }
+                    let result = match state.starter.as_ref() {
+                        Some(starter) => {
+                            starter
+                                .catalog(WorkflowCatalogRequest {
+                                    repository: repository.clone(),
+                                    owner_uid: conn.principal.uid(),
+                                    client_id: conn.client_id_or(request.client_id),
+                                })
+                                .await
+                        }
+                        None => Err(codypendent_protocol::CodypendentError::new(
+                            "workflow.catalog-unavailable",
+                            "workflow discovery is not enabled on this daemon",
+                            false,
+                        )),
+                    };
+                    let reply = Envelope::reply_to(
+                        &request,
+                        match result {
+                            Ok(catalog) => Payload::WorkflowCatalog {
+                                command_id: command.command_id,
+                                catalog,
+                            },
+                            Err(error) => Payload::CommandRejected(error),
+                        },
+                    );
+                    send(writer, &reply).await?;
+                }
                 // A `StartWorkflow` creates a durable run in the workflow store,
                 // which lives outside the session ledger — so, like `MutateDocument`,
                 // it is intercepted here and applied through the assembly's
                 // `WorkflowStarter` seam rather than the event write path (Phase 5
                 // STEP 5.2). Driving the created run is a later step.
                 CommandBody::StartWorkflow {
+                    expected_definition_digest,
                     manifest,
                     workflow_id,
                     inputs,
@@ -2338,6 +2380,7 @@ async fn handle_request(
                         return Ok(false);
                     }
                     let start = StartWorkflowRequest {
+                        expected_definition_digest: expected_definition_digest.clone(),
                         manifest: manifest.clone(),
                         workflow_id: workflow_id.clone(),
                         inputs: inputs.clone(),
@@ -6672,6 +6715,13 @@ fn daemon_store_unavailable(
         ),
         codypendent_protocol::DaemonStore::CodeGraph => code_graph_unavailable(),
         codypendent_protocol::DaemonStore::Models => crate::models::probe_unavailable(),
+        codypendent_protocol::DaemonStore::Workflows => {
+            codypendent_protocol::CodypendentError::new(
+                "workflow.catalog-unavailable",
+                "workflow discovery is not enabled on this daemon",
+                false,
+            )
+        }
         codypendent_protocol::DaemonStore::Marketplace => {
             codypendent_protocol::CodypendentError::new(
                 "marketplace.transport-unavailable",
@@ -7709,6 +7759,7 @@ fn event_run_id(event: &SessionEvent) -> Option<codypendent_protocol::RunId> {
         // single run saw the safe actions and none of the refused ones.
         | ToolDenied { run_id, .. }
         | ToolStarted { run_id, .. }
+        | ToolUpdated { run_id, .. }
         | ToolCompleted { run_id, .. }
         | PatchProposed { run_id, .. }
         | SteeringQueued { run_id }
@@ -8512,6 +8563,7 @@ mod tests {
                 prompt_tokens: Some(1002),
                 completion_tokens: Some(60),
                 cost_micros: None,
+                coverage: None,
             })
         };
 

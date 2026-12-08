@@ -1,7 +1,7 @@
 # Codypendent CLI & TUI User Guide
 
 > **Product:** Codypendent — The local-first agentic developer environment
-> **Version:** 0.5.1
+> **Version:** 0.14.0
 > **Documentation Target:** CLI reference, Ratatui TUI shortcuts, environment setup, and workflow operations.
 
 ---
@@ -22,10 +22,17 @@
 codypendent
 # When startup is ready, press Enter to open the workspace (Esc quits).
 
+# Open a checkout directly from an IDE task or another terminal directory
+codypendent -C /path/to/repository
+# Long form: codypendent --working-directory /path/to/repository
+
 # Use the cooked, line-oriented accessibility client
 codypendent --accessible # --plain is an equivalent alias
 
-# Run a headless agent run with JSONL event streaming
+# Run an agent with readable streaming output
+codypendent run --objective "Fix failing unit tests in crates/runtime" --mode build
+
+# Use JSONL event streaming for scripts
 codypendent run --objective "Fix failing unit tests in crates/runtime" --mode build --jsonl
 
 # Validate a multi-agent declarative workflow manifest
@@ -44,7 +51,7 @@ codypendent update --check
 
 # Install the newest published release, or pin an exact tag.
 codypendent update
-codypendent update v0.5.1
+codypendent update <release-tag>
 ```
 
 Updating never kills an active run. An idle daemon restarts immediately; a busy
@@ -63,7 +70,7 @@ preserve existing sessions and configuration.
 > |---|---|
 > | `v0.1.0-build.42` | `a29143289fa4` (6661 bytes) |
 > | `v0.1.0-build.43`, `.44`, `.45` | **`a5c81199c24b` (6828 bytes)** |
-> | `v0.1.0-build.46` and every release since, including v0.5.1 | `a29143289fa4` (6661 bytes) |
+> | `v0.1.0-build.46`, `v0.5.1`, and the current 0.14.0 source | `a29143289fa4` (6661 bytes) |
 >
 > (Verified 2026-08-13 by downloading the file at each published tag and hashing
 > it; sqlx's own record is a SHA-384, so these are file identities for
@@ -71,13 +78,14 @@ preserve existing sessions and configuration.
 > clarification — which `sqlx` cannot distinguish from a schema change.) If your
 > database was created by **`v0.1.0-build.43`, `.44` or `.45`**,
 > upgrading to any later release makes the daemon fail to start with a migration
-> checksum error. There is no in-product repair for it yet: the practical
-> options are to re-create the data directory from scratch, or to keep the build
-> that created it. Every other upgrade path is unaffected.
+> checksum error. The current database opener still uses the embedded migration
+> history without an automatic repair. Preserve that database and use its
+> compatible build until a verified migration path is available; deleting the
+> data directory would discard its history.
 >
 > Schema changes otherwise always ship as a *new* numbered migration.
-> `migrations/README.md` records the incident in full; if you maintain this
-> project, treat it as a standing bug, not a documentation nit.
+> `migrations/README.md` explains the immutability requirement; the checksum
+> manifest and CI check protect the current history from further edits.
 
 ---
 
@@ -97,6 +105,12 @@ codypendent daemon stop          # Gracefully shut down the daemon
 ## 3. Interactive TUI Reference (`codypendent`)
 
 Running `codypendent` with no subcommands opens the interactive Ratatui terminal user interface attached to the current directory's repository session. Startup finishes on a welcome screen so you can read any diagnostics and confirm the workspace; press `Enter` to proceed or `Esc` to quit.
+
+The welcome screen pairs a linked-agent emblem with a theme-aware block wordmark.
+Highlights move during startup and settle when ready, without adding a startup
+delay. On smaller terminals, decoration gives way to the current status,
+warnings, and Enter prompt; excess warnings are counted and remain available
+in Issues.
 
 If no saved profile is runnable, Codypendent opens guided setup after the
 splash. Choose a hosted API, local endpoint, or ACP coding agent, then choose a
@@ -139,6 +153,18 @@ money, rather than a `$0.00` that would read as "this run was free". When
 nothing was measured at all the field falls back to the run's cost budget, and
 if there is no budget either it renders `—`. A dash means *not measured*, never
 *free*.
+
+New run records also carry measurement coverage. A `partial` label means one
+or more displayed totals are measured subtotals; some requests or retries have
+no measurement. Older records show `coverage unknown`. Small nonzero costs
+retain six decimals when four would round them down to zero. Measured zero
+remains distinct from missing usage.
+
+Model readiness comes from the running daemon. Passive picker refreshes resolve
+configuration and credentials without calling provider endpoints. Explicit
+`models check` and key verification ask the daemon to probe the configured
+model. ACP validation happens in the agent handshake. An older daemon that
+cannot probe models is reported as a compatibility limitation, not a bad key.
 
 The composer reserves at least three visible text rows at normal terminal
 heights and grows with Unicode-aware wrapping. Tiny terminals use a compact
@@ -187,6 +213,13 @@ Every mouse gesture the TUI recognizes has a keyboard equivalent; the reverse
 is not claimed — some keys (steering, run switching, cursor motion) have no
 mouse gesture at all, and the table below says so with `-`.
 
+In a browsed patch, `Alt-O` opens the selected file or hunk in the originating
+run's checkout and attaches the editor to the same session. It chooses an
+installed VS Code, Cursor or VS Code Insiders; set `CODYPENDENT_EDITOR=cursor`
+(or `code` / `code-insiders`) to choose one explicitly. The editor confirms the
+handoff and honours workspace trust. A deleted file or retired checkout reports
+an error without opening the base repository in its place.
+
 ```mermaid
 graph LR
     InputMode["Input Mode"] --> Normal["Normal Mode (Navigation & Shortcuts)"]
@@ -213,13 +246,18 @@ equivalent and the key is the only way in.
 | | `Ctrl-↑` / `Ctrl-↓` | Switch to previous / next active run | - |
 | | `Alt-↑` / `Alt-↓` | Browse transcript folds (tool cards, diffs, long notes) | Click a fold line |
 | | `Alt-Enter` | Expand / collapse the browsed fold, else insert a line break | Click a fold line |
+| | `Alt-N` / `Alt-P` | Next / previous hunk in the browsed patch preview | - |
+| | `Alt-Shift-N` / `Alt-Shift-P` | Next / previous changed file | - |
+| | `Alt-O` | Open the reviewed file or hunk in VS Code / Cursor, with the same session and run checkout | - |
+| | `Shift-Enter` | Insert a line break (terminals with enhanced keyboard reporting) | - |
 | | `Alt-Y` | Copy the focused transcript card's safe projection | Click the focused card's copy chip, or Shift-drag to select terminal text |
 | | `Alt-R` / `Alt-A` | Retry a focused failed run / show re-authentication guidance | Click the corresponding failure-card chip |
 | | `Alt-M` / `Alt-D` | Choose another model / open guarded model disable | Click the corresponding failure-card chip |
 | **Composer** | `←` / `→` / `Home` / `End` | Move the draft cursor (within its own line) | - |
-| | `Ctrl-←` / `Ctrl-→` (or `Alt-←` / `Alt-→`) | Move the draft cursor a word at a time | - |
+| | `Ctrl-←` / `Ctrl-→` (or `Alt-←` / `Alt-→`, `Option-B` / `Option-F`) | Move the draft cursor a word at a time | - |
 | | `Ctrl-A` / `Ctrl-E` | Jump to the start / end of the draft's current line | - |
 | | `Ctrl-W` / `Ctrl-U` / `Ctrl-K` | Delete the word before the cursor / to the line start / to the line end | - |
+| | `Option-Backspace` / `Ctrl-D` | Delete the previous word / the character after the draft cursor | - |
 | | `Delete` | Delete the character under the cursor | - |
 | | `↑` / `↓` | Move between the draft's lines; recall history at its edges | - |
 | | `Ctrl-R` / `Ctrl-G` | Search prompt history (older / newer match) | Click a result row in the history popup |
@@ -233,19 +271,21 @@ equivalent and the key is the only way in.
 | | `Tab` / `Shift-Tab` | Move through controls across all mounted documents | Click a control |
 | | `Enter` / `Space` | Activate the focused extension control | Click the control |
 | | `Esc` | Return to the conversation composer | - |
-| **Run Control** | `n` | Start a new run | Palette row "New run" |
-| | `p` | Pause current run | Palette row "Pause / resume run" |
-| | `c` | Cancel active run | Palette row "Cancel run" |
-| | `s` | Steer / add prompt to running agent | Palette row "Steer run" |
-| | `q` | Close the open view or overlay (never quits) | Click outside it, or its `Esc close` chip |
+| **Run Control** | `F7` | Open a steering prompt for the selected run; Enter sends immediate steering | Click the `F7 steer` footer chip or palette row "Steer run" |
+| | `F8` | Pause / resume the selected run when its state allows it | Click the `F8 pause` / `F8 resume` footer chip |
+| | `F9` | Confirm interruption of the named run; later selection changes do not retarget it | Click the `F9 interrupt` footer chip |
+| | `Enter` with a live run and a composer draft | Queue the message as a follow-up | Click the composer send chip |
+| | `n` / `p` / `c` / `s` in Normal mode | New run / pause or resume / confirmed interruption / steering; printable keys remain text in the composer | Corresponding palette row |
+| | `q` | Close a Normal-mode view or browser (never quits); in text filters, including Help, it types `q` | Click outside it, or its `Esc close` chip |
 | | `Ctrl-C` | Detach the TUI (the run continues in the daemon) | Palette row "Detach" |
-| **Approvals** | `a` | Approve requested action **once** | Click the `a once` footer chip |
+| **Approvals** | `/auto` / `/ask` in the palette | Save Auto safety review / manual Ask for approval-gated actions | Select the corresponding palette row |
+| | `a` | Approve requested action **once** | Click the `a once` footer chip |
 | | `A` | Approve requested action **for the whole run** | Click the `A run` footer chip |
 | | `p` / `P` | Approve the matching **pattern** / approve for the whole **repository** (when the gate offers those scopes) | Click the corresponding footer chip |
 | | `r` | Reject proposed action | Click the `r reject` footer chip |
 | **Question cards** | `1`-`9` | Pick (or, with multi-select, toggle) the numbered option | Click the option row |
 | | `↑` / `↓`, `Space`, `Enter` | Move the highlight, toggle a multi-select option, confirm | Click an option row / the confirm row |
-| | `r` | Write a custom reply instead (typing into the highlighted custom row also works) | Click the custom-reply row |
+| | `r` | Open rejection feedback; `Enter` submits the rejection | Click the reject control |
 | | `PgUp` / `PgDn` | Page a question body too tall for the modal | Scroll wheel |
 | **Studios & Views** | `/` | Open searchable Command Palette | Click the `/ commands` footer chip |
 | | `Delete` / `Ctrl-D` in `/model` | Remove the highlighted configured model after confirmation; its provider remains available in `/provider` | - |
@@ -262,6 +302,7 @@ equivalent and the key is the only way in.
 | | `/theme` | Switch the colour theme (previews live) | Palette row "/theme  Theme picker" |
 | | `/setup` | Guided model setup: a hosted API, a local endpoint, or an ACP coding agent. Also opens from `Enter` on an empty composer whenever no configured model can run | Palette row "/setup  Guided setup" |
 | | `Ctrl-T` in `/model` or `/keys` | Ask the provider whether the highlighted model answers (the `unverified` badge becomes `ready` or an error) | - |
+| | `Ctrl-E` in `/model` | Edit the highlighted local Ollama model's context length for new runs | Palette row `/model-context  Local context size` |
 | | `?` (empty composer) / `F1` | Toggle Help Overlay (`F1` works even mid-draft; `?` in a draft is ordinary text) | Palette row "Help" |
 | | `Delete` | Dismiss the selected diagnostic (issues browser) or delete the selected queued prompt | - |
 | | `Esc` | Clear draft (`Ctrl-Z` restores it), exit prompt, or close overlay | Click outside an overlay, or its `Esc close` chip |
@@ -282,6 +323,67 @@ surface of the Docs Studio (`D` sends you there) and the whole plugin
 enable/revoke surface were undocumented. Derived from `map_normal_char`
 (`crates/tui/src/input.rs`); the overlay-scoped keys are inert elsewhere,
 which is why they are grouped by the overlay that gives them meaning.
+
+In Help, type to filter by shortcut, description, or mouse action. Every word
+must match, in any order and without case sensitivity. `Backspace` edits the
+filter, `Ctrl-W` removes a word, and `Ctrl-U` clears it. Arrow keys, Page Up/Down,
+and Home/End scroll the matching rows; `Esc`, `?`, or `F1` closes Help. The
+composer draft is preserved. The accessible client supports `type`,
+`backspace`, `clear`, and the same navigation through its line commands.
+
+Approval details show the proposed command and working directory, affected
+paths, or other action-specific evidence, together with the supplied risk
+reasons. GitHub changes include the repository and summary; checkpoint restores
+include the commit and worktree that will be reset. If the client cannot
+interpret the action type, it explains that limitation and offers rejection
+only. Update the client before approving that action.
+
+### Auto and Ask approvals
+
+In the desktop composer, use **Tool approvals** to choose **Auto approvals** or
+**Ask for approval**. In the TUI, open `/` and choose `/auto  Approvals: Auto` or
+`/ask  Approvals: Ask`. The accessible client accepts `/auto` and `/ask`
+directly. These save the shared approval preference; an already pending
+approval still needs a decision. Approval Ask is separate from the Ask agent
+mode selected through `/mode`.
+
+Auto is the default. It separately reviews eligible commands that already
+require approval, runs approved commands once, and asks when uncertain. Ask
+keeps those requests manual. Actions already allowed by policy continue
+normally. Hard denials, fresh-approval requirements and existing reusable user
+permissions keep their existing behavior in both settings.
+
+A new in-run instruction, question answer or human rejection makes further
+classifier candidates in that run require manual review. This does not revoke
+standing user permissions. External ACP agent permission requests remain
+manual, and unavailable or unsupported reviewers fall back to a visible
+approval request with the reason.
+
+The authoritative preference is in `<config_dir>/policy.toml`:
+
+```toml
+[approvals]
+mode = "auto" # or "ask"
+reviewer_model = "configured-native-model-id" # choose a configured reviewer for Auto
+```
+
+With no reviewer model configured, eligible commands wait for manual approval.
+
+A repository policy can require Ask but cannot weaken trusted Ask or choose a
+reviewer. The clients display the effective setting; failed reads show it as
+unavailable rather than assuming Auto.
+
+When a run is cancelled, fails or completes, its outstanding runtime approvals
+expire and leave the pending inbox. They cannot be approved later. This does
+not revoke earlier approvals, dismiss another run's requests or prevent an
+explicit checkpoint restore after the run finishes.
+
+The front question in the TUI queue owns the answer editor. New questions and
+resolutions in the background preserve its draft and scroll position. A reissued
+front question starts with fresh answers, including when it has the same number
+of prompts or options; previous selections never carry into a new issue. Resolving
+the front question opens the next one at the top. To enter a custom answer, move
+to the custom-reply row and type.
 
 The prefilled prompt editors (session rename, learning edit, doc-block edit)
 share the composer's cursor keys: `←`/`→`, `Home`/`End`, word motion, and the
@@ -316,6 +418,7 @@ Input is one command per line:
 | `pageup`, `pagedown` | Page the palette/approval selection or conversation, or forward the semantic key to Remote UI; ignored by text-entry and confirmation dialogs |
 | `home`, `end` | Move to the first/last palette item, move within a composer line, or forward the key to Remote UI |
 | `delete` | In `/model` or `/keys`, open the highlighted item's removal confirmation; in Remote UI, forward the semantic Delete key |
+| `/model-context` / `edit-context` | Edit the selected local model's context length; enter a positive token count and submit with `enter` |
 | `copy` / `alt-y` | Copy the selected council synthesis or focused transcript card; cooked mode prints a sanitized fallback when no clipboard is available |
 | `alt-r`, `alt-a`, `alt-m`, `alt-d` | Retry, show re-authentication guidance, choose a model, or open guarded disable for the focused failure card |
 | `yes`, `no` | Confirm or cancel the open confirmation dialog. Only where a dialog owns the input — in the composer and other text surfaces they are ordinary words and are sent as written |
@@ -342,19 +445,53 @@ they never edit or submit a composer hidden behind the dialog.
 
 ### 4.1 Headless Execution & Event Attaching
 
-Run agents headlessly or stream events directly into JSON pipelines:
+Run agents headlessly with readable answers, or stream events into JSON pipelines:
 
 ```bash
-# Start a headless run
+# Stream the answer to stdout, with progress and diagnostics on stderr
 codypendent run \
   --objective "Add unit tests for workspace.read_file" \
   --mode build \
-  --repo /path/to/repo \
-  --jsonl
+  --repo /path/to/repo
+
+# Preserve the full event-envelope stream for automation
+codypendent run --objective "Explain the test failures" --jsonl > events.jsonl
 
 # Attach to an existing session from a specific event sequence cursor
 codypendent attach <SESSION_ID> --from-sequence 42 --events jsonl
 ```
+
+Readable output contains answer text from the run this command started; private
+thought deltas and concurrent runs in the same session are omitted. If no answer
+was streamed, the completion summary is printed when available. Terminal control
+sequences are stripped from readable output. `--jsonl` (also `--json`) preserves
+the complete subscribed event stream and its existing envelope format.
+
+Both output modes return `0` for completion, `2` for a failed run, and `130` for
+cancellation. `Ctrl-C` detaches the client while the daemon continues the run.
+Measured usage appears on stderr too: `1,200 in · $0.000011 · partial`.
+Missing dimensions are omitted, measured zero remains zero, and older events
+without completeness metadata say `coverage unknown`. Redirecting stdout keeps
+just the answer. A bounded compatibility drain retains usage that older daemons
+send immediately after completion.
+
+In readable mode, the session ID and reattach command appear on stderr. When a run needs an
+approval or answer, open that session in the TUI or desktop to respond.
+
+Session and bundle exports write verified files:
+
+```bash
+codypendent session export <SESSION_ID> --out transcript.md --format markdown
+codypendent bundle export --out support.tar --session <SESSION_ID> --include-transcripts
+```
+
+Downloads stream in bounded chunks to a private temporary file beside the
+destination. The client verifies artifact identity, length, and SHA-256 before
+replacing an existing file. Interrupted, incomplete, or corrupt downloads leave
+the previous export intact. Parent directories are created as needed, and a
+relative filename such as `--out transcript.md` works. The TUI Session Library
+uses the same transfer and verification path. Artifact bodies and internal
+sessions remain opt-in for session exports.
 
 ### 4.2 Declarative Workflows (`codypendent workflow` & `codypendent fix-ci`)
 
@@ -436,15 +573,35 @@ codypendent docs publish <DOCUMENT_ID> --target doc-pr --title "Docs update"
 
 ### 4.5 Model Benchmarking, Evaluation & Promotion (`codypendent eval`, `models`, `promote`)
 
-The built-in catalog `codypendent models list-providers` reads ships **386**
+The built-in catalog `codypendent models list-providers` reads ships **393**
 curated `[[model]]` rows
-<!-- doc-count:match sources="crates/providers/builtin_catalog.toml" pattern="^\[\[model\]\]$" expect=386 label="curated model rows" -->
-across **39** providers
-<!-- doc-count:match sources="crates/providers/builtin_catalog.toml" pattern="^\[\[provider\]\]$" expect=39 label="catalog providers" -->
+<!-- doc-count:match sources="crates/providers/builtin_catalog.toml" pattern="^\[\[model\]\]$" expect=393 label="curated model rows" -->
+across **42** providers
+<!-- doc-count:match sources="crates/providers/builtin_catalog.toml" pattern="^\[\[provider\]\]$" expect=42 label="catalog providers" -->
 (both re-derived from `crates/providers/builtin_catalog.toml` on every PR by
 `.github/scripts/check_doc_test_counts.py`, so they cannot go stale here).
 Live `/models` discovery is merged on top when a provider offers a listing
 endpoint.
+
+#### Set a local model's context length
+
+In the desktop **Models** page, choose **Context length** beside a local Ollama
+model. In the TUI, open `/model`, highlight the model and press `Ctrl-E`, or
+choose `/model-context  Local context size` from the command palette. The
+accessible client accepts `/model-context` directly. Enter the token count and
+save; errors keep the requested value available to correct or retry.
+
+This saves the exact positive `context_tokens` value for that profile in
+`<data_dir>/models.toml`. The maximum is 2,000,000 tokens, with a smaller limit
+when the provider catalog documents one; values above a known limit are
+rejected. The setting applies to new runs. A running run keeps the context
+length it started with, and the selected model does not change. Hosted models
+and external ACP agents manage context elsewhere, so they do not offer this
+local control.
+
+The displayed setting is a configured limit, not a measurement of context
+actually used or memory allocated by the model server. Live usage remains
+separate and is shown only when measured.
 
 Benchmark local models, run evaluation suites, and drive learnable artifacts through human-gated promotion:
 
@@ -764,11 +921,210 @@ and an optimistic revision so concurrent edits fail rather than overwrite.
 codypendent index rebuild
 ```
 
-This command does **not** rebuild the tree-sitter code graph, and running it
-will not fix stale `graph.*` answers. The code graph
-(`code_nodes`/`code_edges`) is scanned per repository when you open a session
-or start a run. `codypendent index --help` says the same thing; if the two ever
-disagree again, the `--help` text is the one derived from the code.
+The daemon indexes code symbols when you open a repository or start a run.
+Use `codypendent graph build` for an explicit rebuild and `codypendent graph status`
+to inspect the indexed revision. The agent can query that index and the current
+worktree independently.
+
+### 4.9 Exploring a project with an agent
+
+On Unix, local models, hosted models and ACP agents connected to the tool bridge
+can call `graph.project`. The desktop app and TUI use the same runtime. An empty
+request returns a paged overview of the agent's readable worktree. It includes
+untracked files, path-based roles and the number of files covered by each syntax
+grammar. Each directory includes an `example_file` from the matching files that
+the agent can open or use in a relationships query. The response reports skipped
+entries and whether the scan was complete.
+
+| What the agent needs | Tool and example arguments |
+| --- | --- |
+| Project layout | `graph.project {}` |
+| Tests under a subtree | `graph.project {"view":"files","path":"crates/runtime","role":"test","limit":10}` |
+| Declarations and imports in a file | `graph.project {"view":"relationships","path":"src/main.rs"}` |
+| Dependencies declared by a manifest | `graph.project {"view":"relationships","path":"Cargo.toml"}` |
+| Callers of an indexed symbol | Use `graph.find_symbols` with its name and path, then pass the returned node ID to `graph.callers_of`. |
+
+Each live relationship identifies its evidence. A test directory or nearby
+manifest is a path convention. A parsed declaration carries a file and line.
+Manifest declarations carry a key. For the persisted graph, each neighbour
+shows the stored relationship used to reach it, including direction, evidence
+type, confidence and revision. The agent can use `graph.assert_edge` to record
+source-backed relationships such as “tests” or “configures” between indexed
+symbols. Use the exact node IDs from a path-filtered symbol search when names
+repeat across files. Such edges retain the agent's rationale and carry the
+`agent_asserted` evidence type.
+
+Use `next_offset` to page within a result. On a large checkout, finish that
+batch of files, then use `scan.next_scan_after` as `scan_after` with the
+same filters and reset `offset` to zero. For code that has just changed in
+a run, query the file in the live worktree and read the cited lines.
+
+The [project graph acceptance results](reviews/2026-12-01-project-graph-acceptance.json)
+include the checkout inventory check and the answers local and hosted models
+gave to the same project questions.
+
+Workspace reads, directory listings and searches return checkout-relative paths
+for files inside the working directory. The graph can also accept an absolute
+path inside that checkout. For a single selected source file in a small project,
+a listing may include `import_locations`. Each entry pairs the import site
+(`at`, as `file:line`) with its resolved `implementation_file`. A full
+relationships query provides the underlying evidence and handles larger files.
+
+The harness supplies short procedures automatically when the objective, mode
+and available tools match. A navigation question gets guidance on finding
+files and tracing imports. Selecting an exact file in the graph offers a
+relationships query, which includes the source line for parsed imports.
+Build tasks can receive a repair procedure, and test requests can receive
+guidance on checking the command, exit status and number of tests. These
+procedures add model context and require no user setup. Tool calls still use
+the ordinary approval and activity reporting paths. The
+[background skills comparison](reviews/2026-12-01-background-skills.md)
+records the model answers, test commands and independently graded patches.
+
+### Per-model harness profile
+
+Native runs in the desktop app and TUI use the concise prompt and on-demand
+tools for Codex model IDs and `gpt-6.2-sol` served directly by `api.openai.com`.
+The signed-in Codex evaluation relay uses the same defaults. Other native
+models use the full prompt and tool list by default. The meter is off by
+default for every model.
+
+To select the full profile for hosted Codex, add a table in
+`<data_dir>/models.toml` using the same ID as the model's `[[model]]` entry.
+The desktop app and TUI load the settings on the next native run.
+
+```toml
+[harness_profiles."hosted-default"]
+prompt = "current"
+tools = "current"
+meter = false
+```
+
+Each setting works independently. Omitted settings use the model's defaults.
+
+- `concise` shortens the standard system prompt and tool guide. The user's
+  objective, workspace instructions, mode and applicable model skills
+  still guide the run.
+- `on-demand` starts with core coding tools, the project graph overview
+  and any available tools named in the request. The agent can use
+  `skills.search` to find and open another tool's schema. The current mode,
+  scopes and approval policy govern every call.
+- The meter shows estimated context usage, observed tokens, remaining
+  runtime and an estimated spend subtotal when pricing is available. If
+  only some requests report usage, the meter shows the coverage. Each
+  model step gets a fresh reading.
+
+External ACP agents manage their own prompts, tools and usage.
+
+### Hosted Auto
+
+Choose **Hosted Auto** in the desktop model picker or the TUI's `/model`
+picker. In `<data_dir>/routing.toml`, declare the data classification and
+list distinct native hosted IDs from `models.toml` in preference order.
+Each tier accepts one ID or a list. Restart the daemon after editing routing settings.
+
+```toml
+data_classification = { type = "Internal" }
+
+[hosted_auto]
+primary = ["hosted-fast", "opencode-go/kimi-k3.1-pro"]
+stronger = ["anthropic/claude-sonnet-5", "hosted-codex"]
+```
+
+Hosted Auto starts a short, bounded edit or focused lookup on the first
+available primary. Detailed specifications, multi-file changes, planning and
+review go directly to the first available stronger model. Unclear scope also
+uses the stronger tier. A simple task can start on the stronger tier when its
+primary tier is unavailable. Harder tasks require an available stronger model.
+The run records the chosen tier and reason. The routing policy's off-device
+ceiling applies. Choosing an
+individual model keeps it pinned. Hosted Auto uses the concise prompt,
+on-demand tools and meter off. It uses offline context retrieval and skips
+the background model used for memory extraction. Workflow and council launches
+use separate model settings and are unavailable to a Hosted Auto turn.
+
+Add hosted Claude profiles from Anthropic, or add OpenCode Console and Go
+profiles through Models or `codypendent models add`. The catalog entries are
+`anthropic`, `opencode-console`, `opencode-console-claude` and `opencode-go`.
+OpenCode uses its Console or Go provider key for native inference. External
+Claude Code and OpenCode ACP sessions own their own tools and model selection.
+
+In Build mode, a primary attempt can use one stronger retry when a recognised test
+fails, an explicitly requested command has no passing result after the last
+recorded workspace edit, or the patch removes or replaces supplied tests.
+Additive regression tests can stay in the existing files. Explicit requests
+to update existing tests are honoured. The daemon checkpoints the isolated
+worktree before switching models. The retry must restore protected tests and
+pass the required and previously failed checks after its final edit. A run
+that starts in the stronger tier still checks the same requirements before
+accepting the result. The transcript shows the selection, verification reason
+and any switch.
+
+### Hosted Critique
+
+In Build mode, choose **Hosted Critique** in the desktop or TUI model picker.
+Add two native hosted profile IDs from `models.toml` to `<data_dir>/routing.toml`
+and restart the daemon. The solver must be GPT-6.2 Sol and the critic must be from
+another model family. Both profiles must be eligible under the off-device policy.
+
+```toml
+data_classification = { type = "Internal" }
+
+[hosted_critique]
+solver = "hosted-codex"
+critic = "anthropic/claude-sonnet-5-5"
+```
+
+State the exact test commands in the task. Sol drafts in the run's isolated
+worktree. The critic receives the objective, the saved draft diff and its test
+receipts in one tool-less request. It returns feedback bound to the draft's hash.
+Sol then gets one revision phase, including fresh tests of its final candidate.
+The run chronicle records the verified final patch and its test receipts.
+Applying changes to the original checkout is a separate user action. Hosted
+Critique uses the concise prompt, on-demand tools and meter off.
+
+### Per-model background skills
+
+The daemon learns which procedures to include for each configured model as you
+use it across projects in the desktop app and TUI. Two navigation runs that
+finish without inspecting anything, for example, activate a reminder to look
+up the implementation and cite the importing file and line. A repair that
+edits code and omits the requested follow-up check provides evidence for the
+verification procedure. A switch after a malformed native Qwen call provides
+evidence for the tool-call procedure.
+
+For repairs, the agent derives expected results from the request and traces
+boundary inputs through transformations and early returns. When the request
+specifies an integer bound with “exactly”, “at least” or “at most”, the
+harness generates candidate sizes for a table-driven public-interface check.
+It enumerates small ranges and samples the endpoints and neighbours of larger
+bounds. The agent derives the expected outcomes from the request.
+When the model's verification procedure is active in Build mode, a
+successful edit with a conditional that only advances to the next item can
+trigger a one-time review. The agent receives the location in its own edit
+and checks whether each generated input receives the outcome the contract
+specifies. The first passing test
+receipt after an edit prompts one more look at the least-tested branch of
+the public interface. The agent can use an existing regression or exercise
+a missing case within the user's testing limits. Failed tests and tests run
+before an edit leave this reminder pending.
+
+Two consecutive runs with evidence of the same difficulty activate that
+procedure. Two consecutive clean observations retire it. Inconclusive runs
+cast no vote, and cancelled runs are skipped. Each procedure is included
+only when its tools and task match. These observations measure tool use, so
+a successfully executed read alone cannot establish that the answer was right.
+
+Look under `model-skills/` in the daemon data directory. Each model has a
+directory keyed by its provider, provider ID, configured model name and
+endpoint. Profile aliases for the same route share evidence. Open
+`navigation.md`, `verification.md` or `tool-calls.md` to see the procedure,
+its status and up to 32 recent decisive run IDs. A file appears on the first
+decisive observation for that family. From the data directory, run
+`rg -l --fixed-strings '<run ID>' model-skills` to find the files that
+recorded a particular run. The daemon supplies the procedure text
+from its bundled library. The records store outcomes and run IDs, so they can
+be inspected without duplicating chat transcripts or repository content.
 
 ---
 

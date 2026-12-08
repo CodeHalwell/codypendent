@@ -395,6 +395,11 @@ export type Payload =
       type: "SessionEventsPage";
     }
   | {
+      catalog: WorkflowCatalog;
+      command_id: string;
+      type: "WorkflowCatalog";
+    }
+  | {
       command_id: string;
       snapshot: WorkflowRunSnapshot;
       type: "WorkflowRunSnapshot";
@@ -834,6 +839,14 @@ type CommandBody =
       type: "PublishDocument";
     }
   | {
+      repository?: string | null;
+      type: "ListWorkflows";
+    }
+  | {
+      /**
+       * Optional precondition binding a new launcher to the selected parsed definition. A mismatch rejects before creating a run; legacy callers may omit it.
+       */
+      expected_definition_digest?: string | null;
       inputs?: JsonValue;
       /**
        * The workflow manifest YAML (the content of a `workflow.yaml`). Empty when [`workflow_id`](CommandBody::StartWorkflow::workflow_id) names a workflow the daemon resolves from its own sources instead.
@@ -2384,6 +2397,12 @@ type EventBody =
       type: "ToolStarted";
     }
   | {
+      label?: string | null;
+      run_id: string;
+      tool: string;
+      type: "ToolUpdated";
+    }
+  | {
       /**
        * Bulk output, if any, as an artifact reference.
        */
@@ -2470,6 +2489,7 @@ type EventBody =
   | {
       completion_tokens?: number | null;
       cost_micros?: number | null;
+      coverage?: UsageCoverage | null;
       prompt_tokens?: number | null;
       run_id: string;
       type: "RunUsage";
@@ -3024,6 +3044,19 @@ type MemoryEvidence =
   | {
       type: "Unknown";
     };
+type WorkflowCatalogSource =
+  | {
+      type: "BuiltIn";
+    }
+  | {
+      type: "User";
+    }
+  | {
+      type: "Repository";
+    }
+  | {
+      type: "Unknown";
+    };
 /**
  * The lifecycle state of one workflow node, projected for a client. Mirrors `codypendent_workflow`'s `NodeState` across the wire; a value from a newer peer deserializes to [`Unknown`](WorkflowNodeState::Unknown) rather than failing the frame.
  */
@@ -3218,9 +3251,11 @@ interface KnowledgePage {
   learnings?: LearningCard[];
   memories?: MemoryCard[];
   next_offset?: number | null;
+  repository?: string | null;
   section: KnowledgeSection;
   skills?: SkillCard[];
   warnings?: string[];
+  workspace_id?: string | null;
 }
 /**
  * `crates/tui/src/state.rs` `DocCard`.
@@ -3806,9 +3841,17 @@ interface BlackboardItemDraft {
  */
 interface CodeGraphQuery {
   /**
+   * An unfiltered visual overview follows one recorded connected neighbourhood, including endpoint metadata.
+   */
+  connected_view?: boolean;
+  /**
    * Include the edges incident to the selected nodes — **every** node the filter selects, not only the ones this page of nodes happens to show. The two row kinds are paged independently (see [`limit`](Self::limit)), so an edge between two nodes that both fall past the node page is still returned and still counted.
    */
   include_edges?: boolean;
+  /**
+   * Return metadata for endpoints of the returned edges in `related_nodes`, separately from the matching node page and its total. At most twice the edge limit can be returned; other query filters still select the main page.
+   */
+  include_neighbors?: boolean;
   /**
    * Include the nodes themselves. Both false is treated as both true — a query that selects nothing is a client bug, not a legal request. Both flags default to `false`, so this is exactly what the default `{}` query asks for: everything.
    */
@@ -4028,6 +4071,16 @@ interface CodypendentError {
    * A suggested next step the client can surface as an affordance.
    */
   user_action?: UserAction | null;
+}
+/**
+ * Completeness of the measured subtotal. Requests count calls to the model driver, including failed/cancelled calls; each measured dimension counts the calls that reported it. Retries without their own usage leave the subtotal partial even when the final attempt reports a measurement. Absent metadata on older events means coverage is unknown.
+ */
+interface UsageCoverage {
+  completion_requests: number;
+  cost_requests: number;
+  prompt_requests: number;
+  requests: number;
+  unmeasured_retries?: number;
 }
 /**
  * One question as asked. `custom` is carried on the wire but deliberately NOT advertised in the tool schema — the model can never disable free-text answers (opencode's Prompt/Info split).
@@ -4421,6 +4474,50 @@ interface BlackboardItemView {
   workflow_run_id: string;
 }
 /**
+ * Bounded workflow discovery metadata. No manifest, prompt, or environment is exposed.
+ */
+interface WorkflowCatalog {
+  diagnostics: WorkflowCatalogDiagnostic[];
+  items: WorkflowCatalogEntry[];
+  /**
+   * Canonical repository used for resolution; reuse it when starting the selected workflow.
+   */
+  repository?: string | null;
+  /**
+   * Some sources could not be inspected completely. No potentially shadowed entries are offered.
+   */
+  truncated: boolean;
+}
+/**
+ * Static diagnostics intentionally exclude parser context and manifest scalar values.
+ */
+interface WorkflowCatalogDiagnostic {
+  code: string;
+  message: string;
+  workflow_id?: string | null;
+}
+interface WorkflowCatalogEntry {
+  /**
+   * SHA-256 of the canonical parsed definition, including its inputs and budget.
+   */
+  definition_digest: string;
+  description?: string | null;
+  id: string;
+  inputs: {
+    [k: string]: WorkflowCatalogInput | undefined;
+  };
+  node_count: number;
+  source: WorkflowCatalogSource;
+  version: number;
+}
+/**
+ * Input types are domain names, not JSON Schema or an invented control/default.
+ */
+interface WorkflowCatalogInput {
+  input_type: string;
+  required: boolean;
+}
+/**
  * A workflow run's full observable state — the catch-up baseline a mid-run subscriber reads (via [`ReadWorkflowRun`](crate::command::CommandBody::ReadWorkflowRun)) before folding the live [`WorkflowEvent`] stream on top. Reconstructed from the durable store, so a late subscriber after a daemon restart still gets a truthful baseline.
  */
 interface WorkflowRunSnapshot {
@@ -4640,6 +4737,10 @@ interface CodeGraphPage {
   limit: number;
   nodes: CodeGraphNodeView[];
   /**
+   * Optional endpoint metadata requested by `include_neighbors`. These are not additional filter matches and do not change `total_nodes`.
+   */
+  related_nodes?: CodeGraphNodeView[];
+  /**
    * Edges incident to the filter's nodes, likewise **before** the limit and likewise over the whole filtered node set — a client renders it as the `M` in "showing N of M", so a total clamped to the page, or narrowed to the nodes one page showed, is a wrong number presented as a fact.
    */
   total_edges: number;
@@ -4656,6 +4757,10 @@ interface CodeGraphEdgeView {
    * Present exactly when this edge's stored evidence is an agent assertion — i.e. for an `agent_asserted` edge written by `graph.assert_edge`. Absent for every mechanically-derived edge (whose evidence points at bytes, not a judgement), so the common case stays byte-identical on the wire.
    */
   asserted_by?: CodeGraphEdgeAssertion | null;
+  /**
+   * The recorded call occurrence, verified against its parsed source bytes. Repeated calls may share one stored edge; this is not an exhaustive list.
+   */
+  call_site?: CodeGraphSourceLocation | null;
   confidence: number;
   evidence_kind: string;
   from_id: string;
@@ -4685,6 +4790,16 @@ interface CodeGraphEdgeAssertion {
   session_id: string;
 }
 /**
+ * A location in the parsed repository source. Lines and Unicode-character columns are one-based; the optional end position is exclusive.
+ */
+interface CodeGraphSourceLocation {
+  column: number;
+  end_column?: number | null;
+  end_line?: number | null;
+  line: number;
+  source_path: string;
+}
+/**
  * One node, projected for display.
  */
 interface CodeGraphNodeView {
@@ -4694,6 +4809,10 @@ interface CodeGraphNodeView {
   id: string;
   kind: string;
   language: string;
+  /**
+   * Recorded definition span, present only when the source still matches the parser's evidence. Unresolved references have no definition location.
+   */
+  location?: CodeGraphSourceLocation | null;
   package?: string | null;
   qualified_name: string;
   revision: string;
@@ -4728,6 +4847,7 @@ interface SessionProjection {
 interface PendingApprovalProjection {
   action: ProposedAction;
   approval_id: string;
+  pattern?: string | null;
   risk: Risk;
   run_id: string;
 }

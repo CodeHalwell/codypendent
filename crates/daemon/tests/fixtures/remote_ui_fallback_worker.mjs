@@ -16,7 +16,7 @@ function handle(message) {
     send({
       type: "capabilities",
       messageId: `fallback-${target}-capabilities`,
-      capabilities: message.capabilities,
+      capabilities: { ...message.capabilities, capabilities: [] },
     });
     return;
   }

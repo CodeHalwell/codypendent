@@ -9,6 +9,7 @@
 //! inline composer, and one contextual status row. Secondary inspectors and
 //! approvals draw on top only while requested.
 
+use crate::usage::{format_cost_micros, format_usage as usage_label, thousands};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -22,20 +23,23 @@ use unicode_width::UnicodeWidthStr;
 
 use codypendent_protocol::{
     AgentMode, ApprovalScope, BudgetDimension, ProposedAction, Risk, RiskLevel, RunDisposition,
-    RunState, BUILD_ID,
+    RunState, HOSTED_AUTO_MODEL_ID, HOSTED_CRITIQUE_MODEL_ID,
 };
 
 use crate::action::{Action, KeyTarget};
+use crate::approval::{can_review, describe_action};
 use crate::dag::DagLayout;
 use crate::reduce::capability_label;
 use crate::remote_ui_host::{TERMINAL_CENTRAL_SLOTS, TERMINAL_OVERLAY_SLOTS};
 use crate::state::{
     filter_council_member_models, filter_key_rows, filter_model_names, filter_models, filter_modes,
-    filter_onboard_providers, filter_providers, filter_themes, filter_unsloth_quants,
-    filter_unsloth_repos, AddModelRow, AppState, CouncilBuilderState, CouncilBuilderStep, DocFocus,
-    DocLeaseState, KeyStatus, LayoutMode, Link, ModelCard, ModelListOrigin, ModelLocationLabel,
-    ModelReadiness, OnboardProviderClass, OnboardStep, Overlay, Pane, PatchSummary, ProviderCard,
-    RunActivity, RunView, ToolCard, ToolStatus, TranscriptEntry, UnslothQuantCard, UnslothRepoCard,
+    filter_onboard_providers, filter_providers, filter_run_models, filter_themes,
+    filter_unsloth_quants, filter_unsloth_repos, AddModelRow, AppState, CouncilBuilderState,
+    CouncilBuilderStep, DocFocus, DocLeaseState, KeyStatus, LayoutMode, Link, ModelCard,
+    ModelListOrigin, ModelLocationLabel, ModelReadiness, OnboardProviderClass, OnboardStep,
+    Overlay, Pane, PatchSummary, ProviderCard, RunActivity, RunView, ToolCard, ToolStatus,
+    TranscriptEntry, UnslothQuantCard, UnslothRepoCard, HOSTED_AUTO_DESCRIPTION, HOSTED_AUTO_LABEL,
+    HOSTED_AUTO_ROW, HOSTED_CRITIQUE_DESCRIPTION, HOSTED_CRITIQUE_LABEL, HOSTED_CRITIQUE_ROW,
     NOTE_INLINE_LINE_THRESHOLD,
 };
 use crate::theme::{Theme, Tone};
@@ -325,6 +329,14 @@ pub(crate) fn context_severity_color(percent: Option<u16>, theme: &Theme) -> Col
     }
 }
 
+fn model_selection_label(model_id: &str) -> &str {
+    match model_id {
+        HOSTED_AUTO_MODEL_ID => HOSTED_AUTO_LABEL,
+        HOSTED_CRITIQUE_MODEL_ID => HOSTED_CRITIQUE_LABEL,
+        _ => model_id,
+    }
+}
+
 fn render_run_telemetry(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let status = state.status();
     // A newly staged model is the user's current selection for the next run.
@@ -332,9 +344,13 @@ fn render_run_telemetry(frame: &mut Frame, area: Rect, state: &AppState, theme: 
     // strip never appears to ignore a successful picker action.
     let model = state.pending_model.as_ref().or(status.model.as_ref());
     let model_card = model.and_then(|id| state.models.iter().find(|card| card.id == *id));
-    let model_label = model.map_or("none", |id| id.0.as_str());
+    let model_label = model.map_or("none", |id| model_selection_label(&id.0));
     let provider_label = model_card.map_or("—", |card| card.provider.as_str());
-    let context_window = model_card.and_then(|card| card.context_tokens);
+    let context_window = state
+        .selected_run()
+        .and_then(|run| run.context_breakdown)
+        .map(|context| context.window_tokens)
+        .or_else(|| model_card.and_then(|card| card.context_tokens));
     let context = match (status.context_percent, context_window) {
         (Some(percent), Some(tokens)) => format!(
             "{percent}% used/{}% left/{}",
@@ -471,6 +487,15 @@ fn render_run_telemetry(frame: &mut Frame, area: Rect, state: &AppState, theme: 
     ];
     let verbose = area.width >= 160;
     let mut optional: Vec<TelemetryItem> = Vec::new();
+    // A session with no known approval mode (never configured, load failed)
+    // stays silent: the committed contract keeps zero-approval sessions free
+    // of approval noise in the primary shell.
+    if state.approval_mode.is_some() || state.approval_mode_pending {
+        optional.push(TelemetryItem {
+            text: format!("new approvals:{}", state.approval_mode_label()),
+            color: theme.text.secondary,
+        });
+    }
     optional.push(TelemetryItem {
         text: format!("via {}", truncate_display_width(provider_label, 18)),
         color: theme.text.secondary,
@@ -480,6 +505,7 @@ fn render_run_telemetry(frame: &mut Frame, area: Rect, state: &AppState, theme: 
         status.prompt_tokens,
         status.completion_tokens,
         status.cost_micros,
+        status.usage_coverage,
     );
     if let Some(usage) = measured_usage {
         optional.push(TelemetryItem {
@@ -615,7 +641,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
         .pending_model
         .as_ref()
         .or(status.model.as_ref())
-        .map(|model| truncate(&model.0, 22));
+        .map(|model| truncate(model_selection_label(&model.0), 22));
     // The measured figure when there is one, else the budget projection. The
     // gate is "is anything known", so a run whose provider reported tokens but
     // no price still gets a chip.
@@ -623,6 +649,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
         status.prompt_tokens,
         status.completion_tokens,
         status.cost_micros,
+        status.usage_coverage,
     )
     .or_else(|| status.cost_minor.map(|minor| format_cost(Some(minor))));
     let mut show_title = title.is_some();
@@ -725,249 +752,10 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
     );
 }
 
-/// The startup welcome, drawn by the CLI harness on the same alternate screen
-/// while boot proceeds and held after boot until the user presses Enter. It
-/// combines the `CODYPENDENT` block-letter wordmark, a short product promise,
-/// the build id, and either the current animated boot stage or a clear ready
-/// call-to-action. `warnings` carries the boot
-/// diagnostics collected so far (reconcile warnings, best-effort loader
-/// failures) — rendered as extra lines UNDER the stage line, warning-tinted,
-/// capped at [`MAX_SPLASH_WARNINGS`] with a `+N more` overflow line so a
-/// chatty boot can't push the wordmark off a short terminal. Pure projection
-/// onto the frame — theme tokens only, no I/O.
-///
-/// Degradation: under 70 columns (or 12 rows) the block wordmark collapses to
-/// a plain `codypendent` line; under 8 rows the supporting copy drops too,
-/// leaving just name + status + the Enter call-to-action when ready.
-pub fn render_splash(
-    frame: &mut Frame,
-    tick: u64,
-    stage: &str,
-    warnings: &[String],
-    ready: bool,
-    needs_setup: bool,
-    theme: &Theme,
-) {
-    // Braille-dot spinner frames (the ten glyphs CLI spinners conventionally
-    // use, e.g. pnpm's); cycled by tick so the stage line animates while boot
-    // waits on the daemon.
-    const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+pub use crate::splash::render_splash;
 
-    let area = frame.area();
-    frame.render_widget(
-        Block::default().style(Style::default().bg(theme.surface.background)),
-        area,
-    );
-
-    let expanded = area.width >= 70 && area.height >= 12;
-    let mut lines: Vec<Line> = Vec::new();
-    if expanded {
-        lines.push(Line::styled(
-            "◈   C O O R D I N A T E   ·   C O L L A B O R A T E   ·   S H I P   ◈",
-            Style::default()
-                .fg(theme.text.heading)
-                .add_modifier(Modifier::BOLD),
-        ));
-        lines.push(Line::raw(""));
-        for line in wordmark_lines_with_shine("CODYPENDENT", tick, theme) {
-            lines.push(line);
-        }
-        lines.push(Line::raw(""));
-    } else {
-        lines.push(Line::styled(
-            "codypendent",
-            Style::default()
-                .fg(theme.text.heading)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    if area.height >= 8 {
-        lines.push(Line::styled(
-            "Many agents. One shared workspace. You stay in control.",
-            Style::default()
-                .fg(theme.text.secondary)
-                .add_modifier(Modifier::BOLD),
-        ));
-        lines.push(Line::from(vec![
-            Span::styled("✦ ", Style::default().fg(theme.text.heading)),
-            Span::styled(
-                format!("v{BUILD_ID}"),
-                Style::default().fg(theme.text.muted),
-            ),
-            Span::styled(
-                "  ·  AUTONOMOUS AGENT RUNTIME",
-                Style::default().fg(theme.text.muted),
-            ),
-        ]));
-        lines.push(Line::raw(""));
-    }
-    if ready {
-        // Boot finished; whether that is good news depends on whether a model
-        // can run. A green tick beside "set up a model to continue" read as
-        // success attached to a failure message.
-        let (glyph, color) = if needs_setup {
-            ("▲ ", theme.status.warning)
-        } else {
-            ("✓ ", theme.status.success)
-        };
-        lines.push(Line::from(vec![
-            Span::styled(
-                glyph,
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                stage,
-                Style::default()
-                    .fg(theme.text.heading)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-    } else {
-        let spinner = SPINNER[(tick % SPINNER.len() as u64) as usize];
-        lines.push(Line::from(vec![
-            Span::styled(
-                spinner.to_string(),
-                Style::default()
-                    .fg(theme.text.heading)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("  {stage}"),
-                Style::default()
-                    .fg(theme.text.primary)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-    }
-    for warning in warnings.iter().take(MAX_SPLASH_WARNINGS) {
-        lines.push(Line::from(vec![
-            Span::styled("! ", Style::default().fg(theme.status.warning)),
-            Span::styled(warning.clone(), Style::default().fg(theme.status.warning)),
-        ]));
-    }
-    let overflow = warnings.len().saturating_sub(MAX_SPLASH_WARNINGS);
-    if overflow > 0 {
-        lines.push(Line::styled(
-            format!("… +{overflow} more"),
-            Style::default().fg(theme.text.muted),
-        ));
-    }
-
-    if ready {
-        lines.push(Line::raw(""));
-        lines.push(Line::from(vec![
-            Span::styled(
-                " ENTER ",
-                Style::default()
-                    .fg(theme.surface.background)
-                    .bg(theme.text.heading)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                if needs_setup {
-                    "  connect a model"
-                } else {
-                    "  open workspace"
-                },
-                Style::default()
-                    .fg(theme.text.heading)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        if area.height >= 16 {
-            lines.push(Line::raw(""));
-            lines.push(Line::styled(
-                "/ commands   ·   F2 workspace   ·   F6 extension UI   ·   Esc quit",
-                Style::default().fg(theme.text.muted),
-            ));
-        }
-    }
-
-    // A restrained, centered card makes the opening state read as a deliberate
-    // welcome rather than transient debug output. It safely collapses to the
-    // available terminal dimensions without clipping the outer border.
-    let card_width = 82.min(area.width.saturating_sub(4)).max(1);
-    let card_height = (lines.len() as u16 + 2)
-        .min(area.height.saturating_sub(2))
-        .max(1);
-    let card = Rect {
-        x: area.x + area.width.saturating_sub(card_width) / 2,
-        y: area.y + area.height.saturating_sub(card_height) / 2,
-        width: card_width,
-        height: card_height,
-    };
-    let border = if ready {
-        theme.text.heading
-    } else {
-        theme.surface.border
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border))
-        .style(Style::default().bg(theme.surface.panel));
-    let content = block.inner(card);
-    frame.render_widget(block, card);
-    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), content);
-}
-
-/// The most boot diagnostics [`render_splash`] draws under the stage line
-/// before collapsing the rest into a `+N more` overflow line.
-const MAX_SPLASH_WARNINGS: usize = 4;
-
-/// The splash wordmark's per-glyph height in rows.
-const WORDMARK_GLYPH_ROWS: usize = 5;
-
-/// One 5×5 block-letter glyph of the splash wordmark (hand-drawn — no figlet
-/// dependency). Only the letters of `CODYPENDENT` are defined.
-fn wordmark_glyph(ch: char) -> [&'static str; WORDMARK_GLYPH_ROWS] {
-    match ch {
-        'C' => [" ███ ", "█   █", "█    ", "█   █", " ███ "],
-        'O' => [" ███ ", "█   █", "█   █", "█   █", " ███ "],
-        'D' => ["████ ", "█   █", "█   █", "█   █", "████ "],
-        'Y' => ["█   █", "█   █", " █ █ ", "  █  ", "  █  "],
-        'P' => ["████ ", "█   █", "████ ", "█    ", "█    "],
-        'E' => ["█████", "█    ", "████ ", "█    ", "█████"],
-        'N' => ["█   █", "██  █", "█ █ █", "█  ██", "█   █"],
-        'T' => ["█████", "  █  ", "  █  ", "  █  ", "  █  "],
-        _ => ["     "; WORDMARK_GLYPH_ROWS],
-    }
-}
-
-/// Renders `text`'s block-letter wordmark with an animated white chrome shine
-/// beam sweeping across the glyphs as `tick` progresses.
-fn wordmark_lines_with_shine(text: &str, tick: u64, theme: &Theme) -> Vec<Line<'static>> {
-    let chars: Vec<char> = text.chars().collect();
-    let num_letters = chars.len();
-    // A traveling shine beam sweeping left-to-right every ~18 ticks
-    let shine_head = ((tick / 2) % (num_letters as u64 + 6)) as usize;
-
-    let mut lines = Vec::with_capacity(WORDMARK_GLYPH_ROWS);
-    for row_idx in 0..WORDMARK_GLYPH_ROWS {
-        let mut spans = Vec::new();
-        for (letter_idx, &ch) in chars.iter().enumerate() {
-            if letter_idx > 0 {
-                spans.push(Span::raw(" "));
-            }
-            let glyph_row = wordmark_glyph(ch)[row_idx];
-            let is_shine =
-                letter_idx == shine_head || (shine_head > 0 && letter_idx == shine_head - 1);
-            let style = if is_shine {
-                Style::default()
-                    .fg(theme.selection.foreground)
-                    .bg(theme.surface.overlay)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-                    .fg(theme.text.heading)
-                    .add_modifier(Modifier::BOLD)
-            };
-            spans.push(Span::styled(glyph_row.to_string(), style));
-        }
-        lines.push(Line::from(spans));
-    }
-    lines
-}
+#[cfg(test)]
+use crate::splash::MAX_SPLASH_WARNINGS;
 
 /// The workspace layout: a runs pane, the conversation, and an approvals + run
 /// detail pane. The panes are at-a-glance context — interaction stays the same
@@ -1217,7 +1005,7 @@ fn render_context_pane(frame: &mut Frame, area: Rect, state: &AppState, theme: &
         ));
         lines.push(field(
             "cost",
-            cost_field(run.cost_micros, run.cost_minor),
+            cost_field(run.cost_micros, run.cost_minor, run.usage_coverage),
             theme.status.warning,
         ));
         lines.push(field(
@@ -1732,8 +1520,18 @@ fn for_each_row_filtered<'a>(
         }
         let is_last_run = Some(run_idx) == last_run_idx;
         let last_entry_idx = run.transcript.len().checked_sub(1);
+        let run_model = run
+            .model
+            .as_ref()
+            .filter(|model| !model.0.trim().is_empty());
         let mut produced = false;
         let mut prev_was_agent_cell = false;
+        // The model of the most recent response entry, used as the baseline a
+        // new response is compared against: an unattributed reply inside a run
+        // that HAS a model context starts a new header (it must not inherit
+        // the previous response's identity), while a run that has never named
+        // a model keeps one header per turn.
+        let mut last_response_model: Option<Option<&codypendent_protocol::ModelId>> = None;
         for (idx, entry) in run.transcript.iter().enumerate() {
             let streaming_tail = is_last_run
                 && last_entry_idx == Some(idx)
@@ -1741,9 +1539,15 @@ fn for_each_row_filtered<'a>(
             let is_agent_cell = matches!(
                 entry,
                 TranscriptEntry::Model { .. }
+                    | TranscriptEntry::Reasoning { .. }
                     | TranscriptEntry::Tool(_)
                     | TranscriptEntry::Patch(_)
             );
+            let response_model = matches!(
+                entry,
+                TranscriptEntry::Model { .. } | TranscriptEntry::Reasoning { .. }
+            )
+            .then(|| entry.response_model());
             // One blank before the first backstage/note entry that follows an
             // agent reply, so the dim "memory updated"/"context carried"
             // notes don't jam straight onto the model's text. `prev_was_agent_cell`
@@ -1765,7 +1569,15 @@ fn for_each_row_filtered<'a>(
                 }
                 seen_user_turn = true;
                 awaiting_header = true;
-            } else if is_agent_cell && awaiting_header {
+            } else if is_agent_cell
+                && (awaiting_header
+                    || match &response_model {
+                        Some(entry_model) => {
+                            *entry_model != last_response_model.unwrap_or(run_model)
+                        }
+                        None => false,
+                    })
+            {
                 if produced {
                     visit(Row::built(Line::raw("")));
                 }
@@ -1780,9 +1592,12 @@ fn for_each_row_filtered<'a>(
                         Style::default().fg(accent),
                     ));
                 }
-                if let Some(model) = &run.model {
+                if let Some(model) = response_model {
                     spans.push(Span::styled(
-                        format!(" · {model}"),
+                        model.map_or_else(
+                            || " · model unreported".to_owned(),
+                            |model| format!(" · {model}"),
+                        ),
                         Style::default().fg(theme.text.muted),
                     ));
                 }
@@ -1790,15 +1605,21 @@ fn for_each_row_filtered<'a>(
                 visit(Row::built(Line::from(spans)));
                 produced = true;
                 awaiting_header = false;
+                if response_model.is_some() {
+                    last_response_model = response_model;
+                }
             }
+            let selected = browsed == Some((run_idx, idx));
             match entry {
-                TranscriptEntry::Model { text, rendered } => {
+                TranscriptEntry::Model { text, rendered, .. } => {
                     let accent = mode_accent(run.mode, theme);
                     match rendered {
                         // RICH: finalized and not the live tail → borrow cached lines.
                         Some(lines) if !streaming_tail => {
                             for rl in lines {
-                                visit(Row::rich(rl).with_rail(accent));
+                                let mut row = Row::rich(rl).with_rail(accent);
+                                row.selected = selected;
+                                visit(row);
                                 produced = true;
                             }
                         }
@@ -1812,10 +1633,11 @@ fn for_each_row_filtered<'a>(
                             let style = Style::default().fg(theme.agent.model_text);
                             for (i, l) in rows.into_iter().enumerate() {
                                 let prefix = if i == 0 { "▌ " } else { "  " };
-                                visit(
+                                let mut row =
                                     Row::model(prefix, l, streaming_tail && i == last, style)
-                                        .with_rail(accent),
-                                );
+                                        .with_rail(accent);
+                                row.selected = selected;
+                                visit(row);
                                 produced = true;
                             }
                         }
@@ -1826,7 +1648,6 @@ fn for_each_row_filtered<'a>(
                     // Highlighted only while the transcript is being BROWSED
                     // (`Alt-↑`/`Alt-↓`); a stale `transcript_selected` from an
                     // earlier click must not paint a selection nobody asked for.
-                    let selected = browsed == Some((run_idx, idx));
                     entry_lines_with_run(other, run, theme, selected, false, &mut scratch);
                     // Every run's fold heads are click targets, not just the
                     // selected run's: each follow-up message opens a new run, so
@@ -2132,8 +1953,9 @@ fn hash_run_rows(run: &RunView, hash: &mut MeasureHash) {
         cost_minor: _,
         prompt_tokens: _,     // status row only
         completion_tokens: _, // status row only
-        cost_micros: _,       // status row only
-        disposition: _,       // status row only; `Completed` carries its own
+        cost_micros: _,
+        usage_coverage: _, // status row only
+        disposition: _,    // status row only; `Completed` carries its own
         launch_checkpoint: _,
         transcript,
         entry_times,            // the turn clock on user/agent headers
@@ -2193,8 +2015,13 @@ fn hash_entry(entry: &TranscriptEntry, hash: &mut MeasureHash) {
             hash.add(0x01);
             hash.text(text);
         }
-        TranscriptEntry::Model { text, rendered } => {
+        TranscriptEntry::Model {
+            text,
+            rendered,
+            model,
+        } => {
             hash.add(0x02);
+            hash.debug(model);
             // BOTH forms, always: which one the walk reads depends on whether
             // this entry is the streaming tail, and hashing only the live one
             // would tie this function to that rule.
@@ -2241,7 +2068,7 @@ fn hash_entry(entry: &TranscriptEntry, hash: &mut MeasureHash) {
             match output_preview {
                 Some(preview) => {
                     hash.add(1);
-                    hash.text(preview);
+                    hash.debug(preview);
                 }
                 None => hash.add(0),
             }
@@ -2258,6 +2085,7 @@ fn hash_entry(entry: &TranscriptEntry, hash: &mut MeasureHash) {
                 preview,
                 preview_truncated,
                 expanded,
+                review,
             } = patch;
             hash.debug(changeset_id);
             hash.debug(artifact);
@@ -2270,6 +2098,7 @@ fn hash_entry(entry: &TranscriptEntry, hash: &mut MeasureHash) {
             hash.text(preview);
             hash.add(u64::from(*preview_truncated));
             hash.add(u64::from(*expanded));
+            hash.debug(review);
         }
         TranscriptEntry::Steering { applied } => {
             hash.add(0x05);
@@ -2298,10 +2127,15 @@ fn hash_entry(entry: &TranscriptEntry, hash: &mut MeasureHash) {
             hash.text(text);
             hash.add(u64::from(*expanded));
         }
-        TranscriptEntry::Reasoning { text, expanded } => {
+        TranscriptEntry::Reasoning {
+            text,
+            expanded,
+            model,
+        } => {
             // Own discriminant: reasoning and a note with identical text must
             // not collide in the render cache, or one would paint as the other.
             hash.add(0x0b);
+            hash.debug(model);
             hash.text(text);
             hash.add(u64::from(*expanded));
         }
@@ -2380,6 +2214,8 @@ struct TranscriptLayout {
     content_rows: u32,
     browsed_span: Option<(u32, u32)>,
     runs: Vec<RunPlacement>,
+    #[cfg(test)]
+    measured_runs: Vec<usize>,
 }
 
 /// A run whose measurement is being walked out right now.
@@ -2422,18 +2258,16 @@ fn measure_transcript(
 ) -> TranscriptLayout {
     let mut memo = cache.map(crate::state::TranscriptMeasureCache::entries);
     if let Some(memo) = memo.as_deref_mut() {
-        // A run appended or a session swapped: the slots no longer line up with
-        // the runs, so start over rather than trust an index.
-        if memo.len() != runs.len() {
-            memo.clear();
-            memo.resize(runs.len(), None);
-        }
+        // Keep valid prefix slots; each run's full key rejects shifted or changed content.
+        memo.resize(runs.len(), None);
     }
     let total = std::cell::Cell::new(0u32);
     let span = std::cell::Cell::new(None::<(u32, u32)>);
     let pending = std::cell::Cell::new(None::<PendingRun>);
     let mut placements = vec![RunPlacement::default(); runs.len()];
     let last_run_idx = runs.len().checked_sub(1);
+    #[cfg(test)]
+    let measured_runs = std::cell::RefCell::new(Vec::new());
 
     let carry_out = for_each_row_filtered(
         runs,
@@ -2497,6 +2331,8 @@ fn measure_transcript(
                 }
                 RunWalk::Skip(hit.carry_out)
             } else {
+                #[cfg(test)]
+                measured_runs.borrow_mut().push(run_idx);
                 pending.set(Some(PendingRun {
                     run_idx,
                     key,
@@ -2527,6 +2363,8 @@ fn measure_transcript(
         content_rows: total.get(),
         browsed_span: span.get(),
         runs: placements,
+        #[cfg(test)]
+        measured_runs: measured_runs.into_inner(),
     }
 }
 
@@ -2705,6 +2543,17 @@ fn build_transcript_window_placed<'a>(
     (out, scroll, hits)
 }
 
+fn browsed_entry_starts_at_top(state: &AppState) -> bool {
+    let Some(run) = state.fold_focus() else {
+        return false;
+    };
+    match run.transcript.get(run.transcript_selected) {
+        Some(TranscriptEntry::Model { .. }) => true,
+        Some(TranscriptEntry::Patch(patch)) => patch.review.is_some(),
+        _ => false,
+    }
+}
+
 /// Every run in the session as one continuous, unboxed conversation. Session,
 /// model, mode, and cost live in the project header; this surface is reserved
 /// for the task, agent activity, and results.
@@ -2817,7 +2666,7 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState, theme: &
     // offset moves — `run.scroll`/`run.follow` are untouched, so the view
     // returns to the tail the moment browsing ends.
     if let Some((start, end)) = browsed_span {
-        if start < offset {
+        if browsed_entry_starts_at_top(state) || start < offset {
             offset = start;
         } else if end > offset.saturating_add(u32::from(inner.height)) {
             offset = end.saturating_sub(u32::from(inner.height)).min(max_scroll);
@@ -3015,7 +2864,7 @@ fn render_pending_prompts(frame: &mut Frame, area: Rect, state: &AppState, theme
 }
 
 /// The persistent composer: an always-present input line. Empty, it shows a
-/// context-aware placeholder (start a run vs. steer the live one); with a draft,
+/// context-aware placeholder (start a run vs. queue a follow-up); with a draft,
 /// it shows the text and a cursor.
 fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let steering = state.selected_run_is_active();
@@ -3027,7 +2876,7 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
         .borders(Borders::TOP)
         .title(Span::styled(
             if steering {
-                " STEER · Enter queues "
+                " FOLLOW-UP · Enter queues "
             } else {
                 " MESSAGE · Enter sends "
             },
@@ -3043,7 +2892,7 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
         .add_modifier(Modifier::BOLD);
     let lines: Vec<Line> = if state.composer.is_empty() {
         let hint = if steering {
-            "Add guidance while the agent works…"
+            "Queue a follow-up while the agent works…"
         } else {
             "Ask Codypendent to build, fix, explain, or explore…"
         };
@@ -3422,7 +3271,12 @@ fn lifecycle_status_line(run: &RunView, theme: &Theme) -> Option<Line<'static>> 
     // header: the header shows the SELECTED run, and a stacked conversation
     // has many. This is the row that used to be followed by
     // `? unsupported event` — the same measurement, thrown away.
-    if let Some(usage) = usage_label(run.prompt_tokens, run.completion_tokens, run.cost_micros) {
+    if let Some(usage) = usage_label(
+        run.prompt_tokens,
+        run.completion_tokens,
+        run.cost_micros,
+        run.usage_coverage,
+    ) {
         spans.push(Span::styled(
             format!("  ·  {usage}"),
             Style::default().fg(theme.text.muted),
@@ -3600,7 +3454,7 @@ fn entry_lines_with_model<'a>(
         TranscriptEntry::Note { text, expanded } => {
             note_lines(text, *expanded, theme, selected, out)
         }
-        TranscriptEntry::Reasoning { text, expanded } => {
+        TranscriptEntry::Reasoning { text, expanded, .. } => {
             reasoning_lines(text, *expanded, theme, selected, out)
         }
         TranscriptEntry::Backstage {
@@ -3839,10 +3693,14 @@ fn tool_card_lines<'a>(card: &'a ToolCard, theme: &Theme, selected: bool, out: &
         ToolStatus::Running => ("running", theme.status.running),
         ToolStatus::Completed => match &card.outcome {
             Some(codypendent_protocol::ToolOutcome::Failed { .. }) => ("✗", theme.status.error),
+            None => ("finished · result unavailable", theme.text.muted),
             _ => ("✓", theme.status.success),
         },
     };
-    let name = if card.tool.is_empty() {
+    let acp = card.tool.starts_with("acp:") || card.tool.starts_with("toolu_");
+    let name = if acp {
+        card.label.as_deref().unwrap_or("Tool")
+    } else if card.tool.is_empty() {
         card.action.as_ref().map_or("tool", action_kind)
     } else {
         card.tool.as_str()
@@ -3859,7 +3717,7 @@ fn tool_card_lines<'a>(card: &'a ToolCard, theme: &Theme, selected: bool, out: &
     // `⏺ codypendent · <model>` convention the turn header already uses.
     const LABEL_RENDER_MAX_CHARS: usize = 48;
     let mut head = vec![Span::styled(format!("{marker} ⏺ {name} "), head_style)];
-    if let Some(label) = card.label.as_deref().filter(|l| !l.is_empty()) {
+    if let Some(label) = card.label.as_deref().filter(|l| !l.is_empty() && !acp) {
         head.push(Span::styled(
             format!("· {} ", truncate(label, LABEL_RENDER_MAX_CHARS)),
             Style::default().fg(theme.text.muted),
@@ -3895,8 +3753,18 @@ fn tool_card_lines<'a>(card: &'a ToolCard, theme: &Theme, selected: bool, out: &
                 Style::default().fg(theme.status.error),
             ));
         }
-        if let Some(preview) = &card.output_preview {
-            let pieces = bounded_head_tail(preview, TOOL_OUTPUT_MAX_LINES);
+        if let Some(crate::state::ToolOutputPreview::Ready(preview)) = &card.output_preview {
+            out.push(Line::styled(
+                "    Stored output preview",
+                Style::default().fg(theme.text.muted),
+            ));
+            if preview.truncated {
+                out.push(Line::styled(
+                    "    First 16 KiB only · more output is stored",
+                    Style::default().fg(theme.text.muted),
+                ));
+            }
+            let pieces = bounded_head_tail(&preview.text, TOOL_OUTPUT_MAX_LINES);
             for piece in pieces {
                 match piece {
                     HeadTail::Line(l) => {
@@ -3913,14 +3781,37 @@ fn tool_card_lines<'a>(card: &'a ToolCard, theme: &Theme, selected: bool, out: &
                     }
                 }
             }
-        } else if let Some(artifact) = &card.artifact {
+        } else if let Some(crate::state::ToolOutputPreview::Loading { .. }) = &card.output_preview {
             out.push(Line::styled(
-                format!(
-                    "    output: {} ({} bytes)",
-                    artifact.media_type, artifact.byte_length
-                ),
+                "    Loading stored output…",
                 Style::default().fg(theme.text.muted),
             ));
+        } else if let Some(crate::state::ToolOutputPreview::Failed(error)) = &card.output_preview {
+            out.push(Line::styled(
+                format!("    Output could not be loaded: {error}"),
+                Style::default().fg(theme.status.error),
+            ));
+            out.push(Line::styled(
+                "    Collapse and expand to retry",
+                Style::default().fg(theme.focus.active),
+            ));
+        }
+        // The stored-output size stays visible in every preview state: while
+        // the preview loads, fails, or when none was requested, the artifact
+        // summary is the only honest description of what the run produced.
+        if !matches!(
+            &card.output_preview,
+            Some(crate::state::ToolOutputPreview::Ready(_))
+        ) {
+            if let Some(artifact) = &card.artifact {
+                out.push(Line::styled(
+                    format!(
+                        "    output: {} ({} bytes)",
+                        artifact.media_type, artifact.byte_length
+                    ),
+                    Style::default().fg(theme.text.muted),
+                ));
+            }
         }
         out.push(Line::styled(
             "    Alt-Y copy card · Alt-Enter collapse",
@@ -3964,7 +3855,21 @@ fn patch_lines<'a>(
     out.push(Line::from(head));
 
     if patch.expanded {
-        if patch.files.len() > 1 {
+        out.push(Line::styled(
+            if patch.review.is_some() {
+                "    Alt-N/P hunks · Alt-Shift-N/P files · Alt-O open in IDE · Alt-Enter full preview"
+            } else {
+                "    Alt-N/P hunks · Alt-Shift-N/P files · Alt-O open in IDE · Alt-Enter close"
+            },
+            Style::default().fg(theme.focus.active),
+        ));
+        if let Some(review) = &patch.review {
+            out.push(Line::styled(
+                format!("    {}", review.label),
+                Style::default().fg(theme.diff.header),
+            ));
+        }
+        if patch.review.is_none() && patch.files.len() > 1 {
             for file in &patch.files {
                 out.push(Line::styled(
                     format!("    {file}"),
@@ -3973,7 +3878,10 @@ fn patch_lines<'a>(
             }
             out.push(Line::raw(""));
         }
-        for line in patch.preview.lines() {
+        let (start, count) = patch.review.as_ref().map_or((0, usize::MAX), |review| {
+            (review.start, review.end.saturating_sub(review.start))
+        });
+        for line in patch.preview.lines().skip(start).take(count) {
             let (color, bg) = if line.starts_with('+') && !line.starts_with("+++") {
                 (theme.diff.added, theme.diff.added_bg)
             } else if line.starts_with('-') && !line.starts_with("---") {
@@ -4162,19 +4070,27 @@ fn run_state_chips(run_state: Option<RunState>) -> Vec<Chip> {
             | RunState::WaitingForApproval
             | RunState::WaitingForUserInput
             | RunState::Recovering),
-        ) => vec![
-            Chip::new("s", "steer", Action::Steer),
-            Chip::new(
-                "p",
-                if matches!(run_state, RunState::Paused) {
-                    "resume"
-                } else {
-                    "pause"
-                },
-                Action::Pause,
-            ),
-            Chip::new("c", "interrupt", Action::Cancel),
-        ],
+        ) => {
+            let mut chips = vec![Chip::new("F9", "interrupt", Action::Cancel)];
+            // Match the states accepted by `pause_or_resume`: waiting and
+            // recovering runs must not advertise a control that does nothing.
+            if matches!(
+                run_state,
+                RunState::Queued | RunState::Preparing | RunState::Running | RunState::Paused
+            ) {
+                chips.push(Chip::new(
+                    "F8",
+                    if matches!(run_state, RunState::Paused) {
+                        "resume"
+                    } else {
+                        "pause"
+                    },
+                    Action::Pause,
+                ));
+            }
+            chips.push(Chip::new("F7", "steer", Action::Steer));
+            chips
+        }
         _ => vec![
             Chip::new("n", "new", Action::NewRun),
             Chip::new("/", "commands", Action::OpenPalette),
@@ -4198,11 +4114,18 @@ fn render_status_line(frame: &mut Frame, area: Rect, state: &AppState, theme: &T
     // supersede it.)
     let (left, right): (Vec<Span>, Vec<Chip>) = if state.voice.recording {
         let right = if status.pending_approvals > 0 {
-            vec![
-                Chip::new("a", "once", Action::Approve(ApprovalScope::Once)),
-                Chip::new("A", "run", Action::Approve(ApprovalScope::Run)),
-                Chip::new("r", "reject", Action::Reject),
-            ]
+            if state
+                .focused_approval()
+                .is_some_and(|approval| can_review(&approval.action))
+            {
+                vec![
+                    Chip::new("a", "once", Action::Approve(ApprovalScope::Once)),
+                    Chip::new("A", "run", Action::Approve(ApprovalScope::Run)),
+                    Chip::new("r", "reject", Action::Reject),
+                ]
+            } else {
+                vec![Chip::new("r", "reject", Action::Reject)]
+            }
         } else if !state.issues.is_empty() {
             vec![Chip::new("/", "diagnostics", Action::OpenIssues)]
         } else {
@@ -4299,11 +4222,18 @@ fn render_status_line(frame: &mut Frame, area: Rect, state: &AppState, theme: &T
                         .add_modifier(Modifier::BOLD),
                 ),
             ],
-            vec![
-                Chip::new("a", "once", Action::Approve(ApprovalScope::Once)),
-                Chip::new("A", "run", Action::Approve(ApprovalScope::Run)),
-                Chip::new("r", "reject", Action::Reject),
-            ],
+            if state
+                .focused_approval()
+                .is_some_and(|approval| can_review(&approval.action))
+            {
+                vec![
+                    Chip::new("a", "once", Action::Approve(ApprovalScope::Once)),
+                    Chip::new("A", "run", Action::Approve(ApprovalScope::Run)),
+                    Chip::new("r", "reject", Action::Reject),
+                ]
+            } else {
+                vec![Chip::new("r", "reject", Action::Reject)]
+            },
         )
     } else if !state.issues.is_empty() {
         state.register_hit(area, Action::OpenIssues);
@@ -4353,7 +4283,7 @@ fn render_status_line(frame: &mut Frame, area: Rect, state: &AppState, theme: &T
                 Span::styled("● ", Style::default().fg(theme.focus.active)),
                 Span::styled(
                     if steering {
-                        "Steering draft ready"
+                        "Follow-up draft ready"
                     } else {
                         "Message ready"
                     },
@@ -4362,9 +4292,9 @@ fn render_status_line(frame: &mut Frame, area: Rect, state: &AppState, theme: &T
             ],
             if steering {
                 vec![
-                    Chip::new("Enter", "queue steer", Action::InputSubmit),
+                    Chip::new("F9", "interrupt", Action::Cancel),
+                    Chip::new("Enter", "queue message", Action::InputSubmit),
                     Chip::new("Alt+Enter", "newline", Action::InputNewline),
-                    Chip::new("c", "interrupt", Action::Cancel),
                 ]
             } else {
                 vec![
@@ -4540,7 +4470,7 @@ fn render_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
             "Post open question to Blackboard (evidence, decisions, artifacts)",
             buffer,
         ),
-        Overlay::ConfirmCancel => render_confirm(frame, area, state, theme),
+        Overlay::ConfirmCancel { run_id } => render_confirm(frame, area, state, theme, *run_id),
         Overlay::ConfirmWorkflowCancel { workflow_run_id } => render_confirm_box(
             frame,
             area,
@@ -4863,6 +4793,7 @@ fn render_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
                 buffer,
             );
         }
+        Overlay::ModelContextEdit(edit) => render_model_context_editor(frame, area, state, theme, edit),
         Overlay::AddModelKey { buffer, .. } => {
             render_masked_prompt(
                 frame,
@@ -5191,11 +5122,11 @@ fn render_onboard_provider_picker(
     let inner = modal_surface(
         frame,
         rect,
-        format!(
-            "{} providers  ·  {} of {}",
-            onboard_class_label(class),
+        provider_catalog_title(
+            state,
+            &format!("{} providers", onboard_class_label(class)),
             matches.len(),
-            class_total
+            class_total,
         ),
         state,
         theme,
@@ -5212,13 +5143,13 @@ fn render_onboard_provider_picker(
     let first = first_visible_row(selected, matches.len(), visible_rows);
     let mut items = Vec::new();
     if matches.is_empty() {
-        let message = if query.trim().is_empty() {
-            "  no available providers were discovered for this route"
-        } else {
-            "  no provider in this route matches the search"
-        };
+        let message = provider_catalog_empty_message(
+            state,
+            query,
+            "no available providers were discovered for this route",
+        );
         items.push(ListItem::new(Line::styled(
-            message,
+            format!("  {message}"),
             Style::default().fg(theme.text.muted),
         )));
     }
@@ -5877,7 +5808,16 @@ fn render_model_picker(
     query: &str,
     selected: usize,
 ) {
-    let matches = filter_models(&state.models, query);
+    let matches = filter_run_models(
+        &state.models,
+        query,
+        state.default_mode,
+        state.hosted_critique.is_some(),
+    );
+    let auto_selected = matches.get(selected) == Some(&HOSTED_AUTO_ROW);
+    let critique_selected = matches.get(selected) == Some(&HOSTED_CRITIQUE_ROW);
+    let additional_routes =
+        1 + usize::from(state.default_mode == AgentMode::Build && state.hosted_critique.is_some());
     let rect = centered_modal(area, 124, 34);
     let ready = state
         .models
@@ -5890,7 +5830,7 @@ fn render_model_picker(
         format!(
             "Model picker  ·  {} of {}  ·  {ready} ready",
             matches.len(),
-            state.models.len()
+            state.models.len() + additional_routes
         ),
         state,
         theme,
@@ -5915,27 +5855,28 @@ fn render_model_picker(
     let visible_rows = (list_area.height as usize / ROW_LINES).max(1);
     let first = first_visible_row(selected, matches.len(), visible_rows);
     let mut items: Vec<ListItem> = Vec::new();
-    if state.models.is_empty() {
-        // The genuinely-empty state names the next step, instead of leaving a
-        // first-run operator staring at a bare box.
-        items.push(ListItem::new(Line::styled(
-            "  no models configured yet \u{2014} open /provider to add one",
-            Style::default().fg(theme.text.muted),
-        )));
-    } else if matches.is_empty() {
+    if matches.is_empty() {
         items.push(ListItem::new(Line::styled(
             "  no matching model",
             Style::default().fg(theme.text.muted),
         )));
     }
     for (row, &idx) in matches.iter().enumerate().skip(first).take(visible_rows) {
-        let card = &state.models[idx];
+        let card = state.models.get(idx);
+        let route_label = if idx == HOSTED_CRITIQUE_ROW {
+            HOSTED_CRITIQUE_LABEL
+        } else {
+            HOSTED_AUTO_LABEL
+        };
+        let label = card.map_or(route_label, |card| card.id.0.as_str());
+        let provider = card.map_or("Hosted routing", |card| card.provider.as_str());
         let is_selected = row == selected;
-        let is_current = current == Some(&card.id);
-        let (readiness, readiness_color) = match &card.readiness {
-            ModelReadiness::Ready => ("✓ ", theme.status.success),
-            ModelReadiness::Unverified => ("? ", theme.status.warning),
-            ModelReadiness::Unavailable(_) => ("! ", theme.status.error),
+        let is_current = card.is_some_and(|card| current == Some(&card.id));
+        let (readiness, readiness_color) = match card.map(|card| &card.readiness) {
+            Some(ModelReadiness::Ready) => ("✓ ", theme.status.success),
+            Some(ModelReadiness::Unverified) => ("? ", theme.status.warning),
+            Some(ModelReadiness::Unavailable(_)) => ("! ", theme.status.error),
+            None => ("  ", theme.text.muted),
         };
         let head = Line::from(vec![
             Span::styled(
@@ -5951,12 +5892,12 @@ fn render_model_picker(
                 theme.selection_aware_text_style(is_selected, readiness_color),
             ),
             Span::styled(
-                truncate_display_width(&card.id.0, usize::from(list_area.width.saturating_sub(6))),
+                truncate_display_width(label, usize::from(list_area.width.saturating_sub(6))),
                 theme.selection_aware_text_style(is_selected, theme.text.primary),
             ),
         ]);
         let provider_line = picker_sub_line(
-            format!("      {}", card.provider),
+            format!("      {provider}"),
             list_area.width,
             theme.selection_aware_text_style(is_selected, theme.text.muted),
         );
@@ -5995,7 +5936,21 @@ fn render_model_picker(
     // Right: the detail panel for the focused model.
     let detail_block = modal_panel("Model details", theme);
     let mut lines: Vec<Line> = Vec::new();
-    if let Some(card) = state.focused_model() {
+    if auto_selected {
+        lines.push(Line::styled(HOSTED_AUTO_LABEL, theme.heading()));
+        lines.push(Line::styled(HOSTED_AUTO_DESCRIPTION, theme.secondary()));
+    } else if critique_selected {
+        lines.push(Line::styled(HOSTED_CRITIQUE_LABEL, theme.heading()));
+        lines.push(Line::styled(HOSTED_CRITIQUE_DESCRIPTION, theme.secondary()));
+        if let Some(status) = state.hosted_critique.as_ref() {
+            let color = if status.is_unavailable() {
+                theme.status.error
+            } else {
+                theme.text.muted
+            };
+            lines.push(Line::styled(status.detail(), Style::default().fg(color)));
+        }
+    } else if let Some(card) = state.focused_model() {
         let is_current = current == Some(&card.id);
         lines.push(Line::from(vec![
             Span::styled(
@@ -6085,14 +6040,33 @@ fn render_model_picker(
             detail_area,
         );
     }
-    let submit_hint = state
-        .focused_model()
+    let focused_card = if auto_selected {
+        None
+    } else {
+        state.focused_model()
+    };
+    let submit_hint = focused_card
         .and_then(ModelCard::acp_supplier)
         .map_or("Enter stage", |_| "Enter browse/test");
+    let context_hint = if focused_card.is_some_and(|card| {
+        state
+            .local_context_models
+            .iter()
+            .any(|(id, _)| id == &card.id)
+    }) {
+        " · Ctrl-E context size"
+    } else {
+        ""
+    };
+    let remove_hint = if auto_selected {
+        ""
+    } else {
+        " · Ctrl-D remove"
+    };
     frame.render_widget(
         Paragraph::new(Line::styled(
             format!(
-                "↑/↓ or wheel · PgUp/PgDn · Home/End · {submit_hint} · Ctrl-D remove · Esc close"
+                "↑/↓ or wheel · PgUp/PgDn · Home/End · {submit_hint}{context_hint}{remove_hint} · Esc close"
             ),
             Style::default().fg(theme.text.muted),
         ))
@@ -6148,6 +6122,70 @@ fn cost_label(cost_per_1k_usd: Option<f64>) -> String {
     }
 }
 
+fn render_model_context_editor(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    edit: &crate::state::ModelContextEdit,
+) {
+    // A 12-row minimum clipped the "Saving… / Enter save · Esc cancel" footer
+    // (and any error) below the modal at small terminal sizes; 14 keeps the
+    // content rows plus footer and error line visible.
+    let rect = centered_rect_min(80, 35, 56, 14, area);
+    shield_modal(state, rect);
+    frame.render_widget(Clear, rect);
+    let current = edit
+        .current
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "not set (provider default)".into());
+    let saving = state.model_context_saving.as_ref() == Some(&edit.model_id);
+    let cursor = edit.cursor.min(edit.buffer.len());
+    let (before, after) = edit.buffer.split_at(cursor);
+    let mut lines = vec![
+        Line::styled(format!("Model: {}", edit.model_id.0), theme.heading()),
+        Line::styled(format!("Saved context: {current}"), theme.secondary()),
+        Line::styled(
+            "Changes apply to new runs; running runs keep their size.",
+            theme.muted(),
+        ),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("Tokens: ", theme.key()),
+            Span::styled(before.to_owned(), theme.text()),
+            Span::styled("█", theme.key()),
+            Span::styled(after.to_owned(), theme.text()),
+        ]),
+        Line::styled(
+            "Use a positive whole number; local model limits are checked on save.",
+            theme.muted(),
+        ),
+    ];
+    if let Some(error) = &edit.error {
+        lines.push(Line::styled(error.clone(), theme.status_fg(Tone::Danger)));
+    }
+    lines.push(Line::styled(
+        if saving {
+            "Saving… · Esc returns while the save finishes"
+        } else {
+            "Enter save · Esc cancel · Ctrl-U clear · ←/→ · Home/End"
+        },
+        theme.muted(),
+    ));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title("Local context size")
+                    .borders(Borders::ALL)
+                    .border_style(theme.border_style(true))
+                    .style(theme.overlay_style()),
+            )
+            .wrap(Wrap { trim: false }),
+        rect,
+    );
+}
+
 fn context_label(context_tokens: Option<u64>) -> String {
     match context_tokens {
         Some(tokens) => format!("{}k", tokens / 1000),
@@ -6162,6 +6200,24 @@ fn price_per_1m_label(cost_per_1m_usd: Option<f64>) -> String {
     match cost_per_1m_usd {
         Some(cost) => format!("${cost}"),
         None => "—".to_owned(),
+    }
+}
+
+fn provider_catalog_title(state: &AppState, label: &str, matching: usize, total: usize) -> String {
+    match state.provider_catalog_status.message() {
+        Some(message) => format!("{label} · {message}"),
+        None => format!("{label} · {matching} of {total}"),
+    }
+}
+
+fn provider_catalog_empty_message<'a>(state: &AppState, query: &str, empty: &'a str) -> &'a str {
+    if let Some(message) = state.provider_catalog_status.message() {
+        return message;
+    }
+    if query.trim().is_empty() {
+        empty
+    } else {
+        "no matching provider"
     }
 }
 
@@ -6183,10 +6239,11 @@ fn render_provider_picker(
     let inner = modal_surface(
         frame,
         rect,
-        format!(
-            "Provider catalog · Step 1 of 2 · {} of {} adapters",
+        provider_catalog_title(
+            state,
+            "Provider catalog · Step 1 of 2",
             matches.len(),
-            state.providers.len()
+            state.providers.len(),
         ),
         state,
         theme,
@@ -6210,14 +6267,10 @@ fn render_provider_picker(
     let visible_rows = (list_area.height as usize / ROW_LINES).max(1);
     let first = first_visible_row(selected, matches.len(), visible_rows);
     let mut items: Vec<ListItem> = Vec::new();
-    if state.providers.is_empty() {
+    if matches.is_empty() {
+        let message = provider_catalog_empty_message(state, query, "no providers configured");
         items.push(ListItem::new(Line::styled(
-            "  no providers configured",
-            Style::default().fg(theme.text.muted),
-        )));
-    } else if matches.is_empty() {
-        items.push(ListItem::new(Line::styled(
-            "  no matching provider",
+            format!("  {message}"),
             Style::default().fg(theme.text.muted),
         )));
     }
@@ -9198,7 +9251,10 @@ fn render_approval_modal(frame: &mut Frame, area: Rect, state: &AppState, theme:
 
     lines.push(section("Requested capabilities", theme));
     lines.push(Line::styled(
-        format!("  {}", capability_label(&approval.action)),
+        format!(
+            "  {}",
+            crate::remote_ui::sanitize_terminal_text(&capability_label(&approval.action))
+        ),
         Style::default().fg(theme.text.primary),
     ));
     lines.push(Line::raw(""));
@@ -9282,7 +9338,21 @@ fn render_approval_modal(frame: &mut Frame, area: Rect, state: &AppState, theme:
         rect.width.saturating_sub(2),
         1,
     );
-    if approval.pattern.is_some() {
+    if !can_review(&approval.action) {
+        let controls = " [r] reject · update Codypendent to review this action";
+        frame.render_widget(
+            Paragraph::new(controls).style(Style::default().fg(theme.status.warning)),
+            controls_area,
+        );
+        register_text_hit(
+            state,
+            controls_area,
+            controls,
+            controls_area.y,
+            "[r] reject",
+            Action::Reject,
+        );
+    } else if approval.pattern.is_some() {
         let controls = " [a] once · [A] run · [p] pattern · [P] repo · [r] reject";
         frame.render_widget(
             Paragraph::new(Line::from(vec![
@@ -9621,6 +9691,7 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     shield_modal(state, rect);
     frame.render_widget(Clear, rect);
     let inner_width = usize::from(rect.width.saturating_sub(2)).max(1);
+    let bindings = crate::input::filtered_key_bindings(&state.help_query);
     let mut lines: Vec<Line> = Vec::new();
     for row in wrap_display_width(
         "Keys — every mouse action has a keyboard equivalent",
@@ -9629,16 +9700,34 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         lines.push(Line::styled(row, theme.heading()));
     }
     for row in wrap_display_width(
-        "Single-letter keys apply inside their overlay. / is the always-on front door.",
+        "Type to filter shortcuts. Ctrl-U clears. Esc or ? closes help.",
         inner_width,
     ) {
         lines.push(Line::styled(row, theme.muted()));
+    }
+    lines.push(Line::styled(
+        format!(
+            "  Filter: {}  ·  {} shortcuts",
+            if state.help_query.is_empty() {
+                "all"
+            } else {
+                &state.help_query
+            },
+            bindings.len()
+        ),
+        theme.secondary(),
+    ));
+    if bindings.is_empty() {
+        lines.push(Line::styled(
+            "No matching shortcuts. Try a key, action or view name.",
+            theme.muted(),
+        ));
     }
     lines.push(Line::raw(""));
     // Pad to the widest binding actually in the table. A fixed 12 silently
     // stopped padding for every longer key, so those rows ran their label
     // straight into their description ("Delete / Ctrl-Dremove a model").
-    let widest_key = crate::input::KEY_BINDINGS
+    let widest_key = bindings
         .iter()
         .map(|b| UnicodeWidthStr::width(b.keys))
         .max()
@@ -9659,7 +9748,7 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         GUTTER * 2 + widest_key
     };
     let description_width = inner_width.saturating_sub(indent).max(8);
-    for binding in crate::input::KEY_BINDINGS {
+    for binding in bindings {
         let mut description = binding.description.to_owned();
         if let Some(mouse) = binding.mouse {
             description.push_str(&format!("  (mouse: {mouse})"));
@@ -10499,37 +10588,36 @@ fn render_backtrack(
     frame.render_widget(list, list_area);
 }
 
-fn render_confirm(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    let rect = centered_rect_min(60, 20, 48, 7, area);
-    shield_modal(state, rect);
-    frame.render_widget(Clear, rect);
-    let lines = vec![
-        Line::styled(
-            "Cancel this run?",
-            Style::default()
-                .fg(theme.text.heading)
-                .add_modifier(Modifier::BOLD),
+fn render_confirm(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    run_id: codypendent_protocol::RunId,
+) {
+    let (title, detail) = match state.runs.iter().find(|run| run.run_id == run_id) {
+        Some(run) => (
+            format!("Cancel run: {}?", run.objective),
+            format!(
+                "Run {run_id}\n{} · {}\n{}",
+                mode_label(run.mode),
+                run_state_label(run.state),
+                if matches!(
+                    run.state,
+                    RunState::Completed | RunState::Failed | RunState::Cancelled
+                ) {
+                    "This run has already finished; no cancellation will be sent."
+                } else {
+                    "Cancelling stops this run; its chronicle and artifacts are kept."
+                }
+            ),
         ),
-        Line::styled(
-            "Cancelling stops the run; a chronicle and any artifacts are kept.",
-            Style::default().fg(theme.text.secondary),
+        None => (
+            "Cancel run?".to_owned(),
+            format!("Run {run_id}\nThis run is no longer available; no cancellation will be sent."),
         ),
-        Line::from(vec![
-            Span::styled("[y] yes, cancel   ", theme.status_fg(Tone::Danger)),
-            Span::styled("[n] no", theme.status_fg(Tone::Success)),
-        ]),
-    ];
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" Confirm ")
-        .border_style(theme.status_fg(Tone::Danger))
-        .style(theme.overlay_style());
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        rect,
-    );
+    };
+    render_confirm_box(frame, area, state, theme, &title, &detail);
 }
 
 fn section(title: &str, theme: &Theme) -> Line<'static> {
@@ -10580,119 +10668,11 @@ fn risk_lines<'a>(risk: &'a Risk, theme: &Theme) -> Vec<Line<'a>> {
     ])];
     for reason in &risk.reasons {
         lines.push(Line::styled(
-            format!("  - {reason}"),
+            format!("  - {}", crate::remote_ui::sanitize_terminal_text(reason)),
             Style::default().fg(theme.text.secondary),
         ));
     }
     lines
-}
-
-/// Verbatim rendering of a proposed action's fields (approval modal).
-fn describe_action(action: &ProposedAction) -> Vec<String> {
-    match action {
-        ProposedAction::ReadFiles { paths } => {
-            let mut v = vec!["read files:".to_owned()];
-            v.extend(paths.iter().map(|p| format!("  {p}")));
-            v
-        }
-        ProposedAction::WritePatch { patch } => vec![format!("apply patch: {patch}")],
-        ProposedAction::ExecuteCommand {
-            program,
-            args,
-            environment,
-            cwd,
-        } => {
-            // Render the FULL environment and cwd: an unshown binding could
-            // smuggle an execution-hijacking variable past a benign-looking
-            // command line, so the approver must see every one verbatim.
-            let mut v = vec![format!("command: {program} {}", args.join(" "))];
-            if let Some(cwd) = cwd {
-                v.push(format!("cwd: {cwd}"));
-            }
-            for (name, value) in environment {
-                v.push(format!("env: {name}={value}"));
-            }
-            v
-        }
-        ProposedAction::NetworkRequest { destination } => {
-            vec![format!("network request: {destination}")]
-        }
-        ProposedAction::GitCommit { repository } => vec![format!("git commit: {repository}")],
-        ProposedAction::GitPush { remote, branch } => {
-            vec![format!("git push: {remote} {branch}")]
-        }
-        // STEP 4.4.2: every publish displays target, changed files, and the
-        // resulting Git action before approval — render all three verbatim
-        // from the plan, exactly as computed (never re-derived here).
-        ProposedAction::PublishDocument {
-            target,
-            changed_files,
-            git_action,
-            ..
-        } => {
-            let mut v = vec![format!("publish document: {target}")];
-            v.push("changed files:".to_owned());
-            v.extend(changed_files.iter().map(|f| format!("  {f}")));
-            v.push(format!("git action: {git_action}"));
-            v
-        }
-        // PR B (MCP client): the approver must see WHICH server and tool, the
-        // human summary, and the `args` string VERBATIM — it is canonical JSON,
-        // already auditable — exactly as ExecuteCommand renders program/args/env
-        // verbatim.
-        ProposedAction::McpToolCall {
-            server,
-            tool,
-            summary,
-            args,
-        } => vec![
-            format!("mcp tool: {server}.{tool}"),
-            format!("summary: {summary}"),
-            format!("args: {args}"),
-        ],
-        ProposedAction::AcpToolCall {
-            agent,
-            title,
-            details,
-        } => vec![
-            format!("ACP agent: {agent}"),
-            format!("tool: {title}"),
-            format!("details: {details}"),
-        ],
-        ProposedAction::CouncilCreate { name, summary } => vec![
-            format!("create council: {name}"),
-            format!("preview: {summary}"),
-        ],
-        ProposedAction::CouncilRun { name, summary } => vec![
-            format!("run council: {name}"),
-            format!("preview: {summary}"),
-        ],
-        ProposedAction::WorkflowCreate {
-            workflow_id,
-            summary,
-        } => vec![
-            format!("create workflow: {workflow_id}"),
-            format!("preview: {summary}"),
-        ],
-        ProposedAction::WorkflowRun {
-            workflow_id,
-            kind,
-            summary,
-        } => vec![
-            format!("run {kind} workflow: {workflow_id}"),
-            format!("preview: {summary}"),
-        ],
-        // Adoption 09: stdin to a live process carries the same authority as
-        // spawning a command, so the approver must see which process and how
-        // many bytes. The bytes themselves are never carried (no echoed secret).
-        ProposedAction::WriteProcessStdin {
-            process_id,
-            byte_len,
-        } => vec![format!(
-            "write to process {process_id}: {byte_len} bytes to stdin"
-        )],
-        _ => vec!["unsupported action".to_owned()],
-    }
 }
 
 /// A short kind label for a proposed action (list rows).
@@ -10704,6 +10684,8 @@ fn action_kind(action: &ProposedAction) -> &'static str {
         ProposedAction::NetworkRequest { .. } => "network",
         ProposedAction::GitCommit { .. } => "git commit",
         ProposedAction::GitPush { .. } => "git push",
+        ProposedAction::GitHubMutation { .. } => "GitHub write",
+        ProposedAction::RestoreCheckpoint { .. } => "restore checkpoint",
         ProposedAction::PublishDocument { .. } => "publish document",
         ProposedAction::McpToolCall { .. } => "mcp tool",
         ProposedAction::AcpToolCall { .. } => "acp tool",
@@ -12414,60 +12396,13 @@ fn format_cost(cost_minor: Option<u64>) -> String {
     }
 }
 
-/// A MEASURED cost, in USD millionths (`EventBody::RunUsage.cost_micros`).
-///
-/// Four decimals, matching `crates/cli/src/commands.rs`'s `render_cost` — a run
-/// against a cheap model costs a fraction of a cent, and a two-decimal figure
-/// would report almost every one of them as `$0.00`.
-fn format_cost_micros(micros: u64) -> String {
-    format!("${}.{:04}", micros / 1_000_000, (micros % 1_000_000) / 100)
-}
-
-/// `1234` → `1,234`. Token counts are the one place in the shell where the
-/// magnitude is the message; unseparated digits make 10000 and 100000 read
-/// alike at a glance.
-fn thousands(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-/// The measured-usage chip: `1,234 in · 567 out · $0.0034`.
-///
-/// Only measured dimensions appear. An absent one means the provider did not
-/// report it, never zero — so a run with tokens and no price (every unpriced
-/// local model) shows its tokens and no money, rather than a dash that reads as
-/// "this run was free". `None` here means nothing at all was measured.
-fn usage_label(
-    prompt_tokens: Option<u64>,
-    completion_tokens: Option<u64>,
-    cost_micros: Option<u64>,
-) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(tokens) = prompt_tokens {
-        parts.push(format!("{} in", thousands(tokens)));
-    }
-    if let Some(tokens) = completion_tokens {
-        parts.push(format!("{} out", thousands(tokens)));
-    }
-    if let Some(micros) = cost_micros {
-        parts.push(format_cost_micros(micros));
-    }
-    (!parts.is_empty()).then(|| parts.join(" · "))
-}
-
 /// The same measurement packed for the header, where every column is contested:
 /// total tokens, abbreviated, plus the price when one was measured.
 fn usage_label_compact(
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     cost_micros: Option<u64>,
+    coverage: Option<codypendent_protocol::UsageCoverage>,
 ) -> Option<String> {
     let total = match (prompt_tokens, completion_tokens) {
         (None, None) => None,
@@ -12479,6 +12414,18 @@ fn usage_label_compact(
     }
     if let Some(micros) = cost_micros {
         parts.push(format_cost_micros(micros));
+    }
+    if !parts.is_empty() {
+        if let Some(label) = crate::state::usage_coverage_label(
+            coverage,
+            [
+                prompt_tokens.is_some(),
+                completion_tokens.is_some(),
+                cost_micros.is_some(),
+            ],
+        ) {
+            parts.push(label.to_string());
+        }
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
@@ -12496,9 +12443,16 @@ fn abbreviate_count(value: u64) -> String {
 /// one, else the budget-projected cost, else a dash. Two inputs, one field —
 /// `format_cost` alone could only ever see the budget projection, which nothing
 /// in the workspace emits.
-fn cost_field(cost_micros: Option<u64>, cost_minor: Option<u64>) -> String {
+fn cost_field(
+    cost_micros: Option<u64>,
+    cost_minor: Option<u64>,
+    coverage: Option<codypendent_protocol::UsageCoverage>,
+) -> String {
     match cost_micros {
-        Some(micros) => format_cost_micros(micros),
+        Some(micros) => match crate::state::usage_coverage_label(coverage, [false, false, true]) {
+            Some(label) => format!("{} ({label})", format_cost_micros(micros)),
+            None => format_cost_micros(micros),
+        },
         None => format_cost(cost_minor),
     }
 }
@@ -12530,6 +12484,61 @@ mod tests {
     use super::*;
     use crate::action::Action;
     use crate::reduce::reduce;
+
+    #[test]
+    fn provider_discovery_pending_and_failed_are_not_empty_catalogs() {
+        for overlay in [
+            Overlay::ProviderPicker {
+                query: String::new(),
+                selected: 0,
+            },
+            Overlay::OnboardProviderPicker {
+                class: OnboardProviderClass::AcpAgent,
+                query: String::new(),
+                selected: 0,
+            },
+        ] {
+            let mut state = AppState::new();
+            state.overlay = overlay;
+            reduce(&mut state, Action::ProviderCatalogLoading);
+            let screen = render_to_string(&state, 120, 40);
+            assert!(screen.contains("Discovering installed providers"));
+            assert!(!screen.contains("no providers configured"));
+            assert!(!screen.contains("no available providers"));
+            let accessible = crate::accessible_snapshot(&state);
+            assert!(accessible.contains("Discovering installed providers"));
+            assert!(!accessible.contains("No matching"));
+
+            reduce(
+                &mut state,
+                Action::ProviderCatalogFailed("synthetic failure".to_owned()),
+            );
+            let screen = render_to_string(&state, 120, 40);
+            assert!(screen.contains("Provider discovery failed"));
+            assert!(!screen.contains("no providers configured"));
+            assert!(!screen.contains("no available providers"));
+            assert!(crate::accessible_snapshot(&state).contains("Provider discovery failed"));
+        }
+    }
+
+    #[test]
+    fn configured_composer_remains_usable_during_provider_discovery() {
+        let mut state = AppState::new();
+        let model = codypendent_protocol::ModelId("configured-model".to_owned());
+        state.pending_model = Some(model.clone());
+        state.runnable_models = vec![model.clone()];
+        state.default_mode = AgentMode::Ask;
+        reduce(&mut state, Action::ProviderCatalogLoading);
+        for character in "unsent startup draft".chars() {
+            reduce(&mut state, Action::InputChar(character));
+        }
+        let screen = render_to_string(&state, 100, 30);
+        assert!(screen.contains("unsent startup draft"));
+        assert!(!screen.contains("Connect a runnable model"));
+        assert_eq!(state.pending_model, Some(model));
+        assert_eq!(state.default_mode, AgentMode::Ask);
+        assert_eq!(state.overlay, Overlay::None);
+    }
 
     #[test]
     fn first_visible_row_keeps_the_selection_in_view() {
@@ -14972,7 +14981,12 @@ mod tests {
         let text = render_to_string(&state, 110, 34);
         assert!(text.contains("Help"));
         assert!(text.contains("command palette"));
-        assert!(text.contains("detach"));
+        state.help_query = "detach".to_owned();
+        let filtered = render_to_string(&state, 110, 34);
+        assert!(
+            filtered.contains("Ctrl-C") && filtered.contains("detach"),
+            "{filtered}"
+        );
     }
 
     #[test]
@@ -15157,7 +15171,7 @@ mod tests {
     #[test]
     fn conversation_shell_shows_transcript_composer_and_footer() {
         // A live run: the transcript is the main surface, the composer offers to
-        // steer it, and the status footer spans the bottom.
+        // queue a follow-up, and the status footer spans the bottom.
         let state = running_build_state();
         let text = render_to_string(&state, 100, 30);
 
@@ -15168,11 +15182,11 @@ mod tests {
             text.contains("diagnose the failing test"),
             "run objective:\n{text}"
         );
-        // The persistent composer + its steering placeholder (the run is live).
+        // The persistent composer + its follow-up placeholder (the run is live).
         assert!(text.contains("❯"), "composer prompt:\n{text}");
         assert!(
-            text.contains("Add guidance while the agent works"),
-            "steer placeholder:\n{text}"
+            text.contains("Queue a follow-up while the agent works"),
+            "follow-up placeholder:\n{text}"
         );
         assert!(text.contains("Running"), "context footer:\n{text}");
     }
@@ -15309,7 +15323,7 @@ mod tests {
         }
         let drafting = render_to_string(&state, 120, 30);
         assert!(
-            drafting.contains("Steering draft ready") && drafting.contains("queue steer"),
+            drafting.contains("Follow-up draft ready") && drafting.contains("queue message"),
             "draft actions in the footer:\n{drafting}"
         );
     }
@@ -15493,7 +15507,7 @@ mod tests {
     }
 
     #[test]
-    fn composer_has_three_text_rows_and_explicit_send_and_steer_semantics() {
+    fn composer_has_three_text_rows_and_explicit_send_and_queue_semantics() {
         let idle = AppState::new();
         for width in [40, 60, 80, 120] {
             assert_eq!(composer_box_height("", width), 4);
@@ -15508,9 +15522,12 @@ mod tests {
             let height = composer_box_height(&live.composer, width);
             assert!((4..=COMPOSER_MAX_HEIGHT).contains(&height));
             let text = render_to_string(&live, width, 24);
-            assert!(text.contains("STEER · Enter queues"), "{width}:\n{text}");
+            assert!(
+                text.contains("FOLLOW-UP · Enter queues"),
+                "{width}:\n{text}"
+            );
             if width >= 80 {
-                assert!(text.contains("queue steer"), "{width}:\n{text}");
+                assert!(text.contains("queue message"), "{width}:\n{text}");
                 assert!(text.contains("interrupt"), "{width}:\n{text}");
             }
         }
@@ -16210,16 +16227,16 @@ mod tests {
         };
         let text = render_to_string(&state, 120, 30);
         assert!(
-            !text.contains("3 of 3 available"),
+            !text.contains("4 of 4 available"),
             "filter matches must not be labelled available:\n{text}"
         );
         assert!(
             text.contains("1 ready"),
-            "the title should report how many models can actually be staged:\n{text}"
+            "the title should report how many models are verified ready:\n{text}"
         );
         assert!(
-            text.contains("3 of 3"),
-            "the title should still say how many rows are listed:\n{text}"
+            text.contains("4 of 4") && text.contains("Hosted Auto"),
+            "the title should count configured models and Hosted Auto:\n{text}"
         );
     }
 
@@ -16324,7 +16341,7 @@ mod tests {
     fn antigravity_consent_names_third_party_terms_and_verified_install() {
         let mut state = running_build_state();
         state.overlay = Overlay::ConfirmCommunityAcpInstall {
-            provider_id: "antigravity-acp".to_owned(),
+            provider_id: "antigravity-community".to_owned(),
             query: "anti".to_owned(),
             selected: 0,
             onboard_class: None,
@@ -16350,7 +16367,7 @@ mod tests {
     fn the_consent_dialog_never_clips_its_own_decision_controls() {
         let mut state = running_build_state();
         state.overlay = Overlay::ConfirmCommunityAcpInstall {
-            provider_id: "antigravity-acp".to_owned(),
+            provider_id: "antigravity-community".to_owned(),
             query: "anti".to_owned(),
             selected: 0,
             onboard_class: None,
@@ -16381,7 +16398,7 @@ mod tests {
     fn a_clipped_consent_notice_says_so() {
         let mut state = running_build_state();
         state.overlay = Overlay::ConfirmCommunityAcpInstall {
-            provider_id: "antigravity-acp".to_owned(),
+            provider_id: "antigravity-community".to_owned(),
             query: String::new(),
             selected: 0,
             onboard_class: None,
@@ -16690,6 +16707,70 @@ mod tests {
         assert!(
             !text.contains("sk-live-test-key"),
             "no key material in the confirm:\n{text}"
+        );
+    }
+
+    #[test]
+    fn cancel_confirmation_names_the_pinned_run_and_keeps_compact_decisions_visible() {
+        let mut state = running_build_state();
+        let original = state.runs[0].run_id;
+        reduce(&mut state, Action::Cancel);
+        reduce(
+            &mut state,
+            system_ev(EventBody::RunStarted {
+                run_id: RunId::new(),
+                objective: "different selected run".to_owned(),
+                mode: AgentMode::Plan,
+            }),
+        );
+        let text = render_to_string(&state, 100, 24);
+        assert!(
+            text.contains("Cancel run: diagnose the failing test?"),
+            "{text}"
+        );
+        assert!(text.contains(&original.to_string()), "{text}");
+        assert!(text.contains("Build · Running"), "{text}");
+        assert!(
+            !text.contains("Cancel run: different selected run"),
+            "{text}"
+        );
+
+        state.runs[0].objective =
+            "A long reviewed objective with 日本語 and enough words to wrap across many lines. "
+                .repeat(8);
+        for (width, height) in [(80, 24), (48, 12), (32, 10), (20, 10)] {
+            let text = render_to_string(&state, width, height);
+            assert!(
+                text.contains("[y] yes"),
+                "confirm missing at {width}x{height}:\n{text}"
+            );
+            assert!(
+                text.contains("[n] no"),
+                "decline missing at {width}x{height}:\n{text}"
+            );
+        }
+        for (width, height) in [(0, 0), (1, 1), (18, 4)] {
+            let _ = render_to_string(&state, width, height);
+        }
+    }
+
+    #[test]
+    fn cancel_confirmation_explains_when_its_target_has_finished_or_disappeared() {
+        let mut state = running_build_state();
+        reduce(&mut state, Action::Cancel);
+        state.runs[0].state = RunState::Completed;
+        let finished = render_to_string(&state, 120, 24);
+        assert!(finished.contains("already finished"), "{finished}");
+        assert!(
+            finished.contains("no cancellation will be sent"),
+            "{finished}"
+        );
+        state.runs.clear();
+        let missing = render_to_string(&state, 120, 24);
+        assert!(missing.contains("no longer available"), "{missing}");
+        assert!(
+            missing.contains("no cancellation will be sent"),
+            "{missing}"
         );
     }
 
@@ -17587,6 +17668,141 @@ mod tests {
             );
         }
         s
+    }
+
+    fn assert_measure_matches_full(
+        state: &AppState,
+        view: TranscriptView<'_>,
+        cached: &TranscriptLayout,
+    ) {
+        let fresh = measure_transcript(&state.runs, view, None);
+        assert_eq!(cached.content_rows, fresh.content_rows);
+        assert_eq!(cached.browsed_span, fresh.browsed_span);
+        assert_eq!(cached.runs, fresh.runs);
+    }
+
+    fn search_transcript(state: &mut AppState, query: &str) {
+        reduce(state, Action::TranscriptSearchOpen);
+        for character in query.chars() {
+            reduce(state, Action::InputChar(character));
+        }
+        reduce(state, Action::InputSubmit);
+    }
+
+    #[test]
+    fn transcript_search_reveals_late_model_without_changing_history_or_draft() {
+        for rich in [false, true] {
+            let mut state = mixed_session(16);
+            let run = state.runs.last_mut().expect("late run");
+            run.activity = RunActivity::Idle;
+            let reply = run
+                .transcript
+                .iter_mut()
+                .find(|entry| matches!(entry, TranscriptEntry::Model { .. }))
+                .expect("model reply");
+            if let TranscriptEntry::Model { text, rendered, .. } = reply {
+                *text = format!(
+                    "LATE MODEL SEARCH TARGET 日本語\n{}",
+                    "later line\n".repeat(80)
+                );
+                *rendered = rich.then(|| crate::markdown::parse(text, 74));
+            }
+            state.composer = "unsent inspection draft".to_owned();
+            state.composer_cursor = state.composer.len();
+            let history = state.runs.clone();
+            render_to_string(&state, 80, 24);
+            search_transcript(&mut state, "Reply 0:");
+            assert!(render_to_string(&state, 80, 24).contains("Reply 0:"));
+
+            search_transcript(&mut state, "LATE MODEL SEARCH TARGET");
+            let screen = render_to_string(&state, 80, 24);
+            assert!(
+                screen.contains("LATE MODEL SEARCH TARGET"),
+                "rich={rich}:\n{screen}"
+            );
+            assert!(!screen.contains("Reply 0:"));
+            assert_eq!(state.composer, "unsent inspection draft");
+            assert!(state.transcript_search.is_none());
+            for (before, after) in history.iter().zip(&state.runs) {
+                assert_eq!(before.run_id, after.run_id);
+                assert_eq!(before.objective, after.objective);
+                assert_eq!(before.model, after.model);
+                assert_eq!(before.mode, after.mode);
+                assert_eq!(before.transcript, after.transcript);
+                assert_eq!(before.entry_times, after.entry_times);
+            }
+        }
+    }
+
+    #[test]
+    fn appended_run_reuses_earlier_measurements_and_detects_historical_edits() {
+        let mut state = mixed_session(4);
+        let theme = Theme::dark();
+        let view = test_view(&theme, 78);
+        let cold = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+        assert_eq!(cold.measured_runs, vec![0, 1, 2, 3]);
+        let warm = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+        assert!(warm.measured_runs.is_empty());
+
+        reduce(
+            &mut state,
+            system_ev(EventBody::RunStarted {
+                run_id: RunId::new(),
+                objective: "follow-up".to_owned(),
+                mode: AgentMode::Build,
+            }),
+        );
+        let appended = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+        assert_eq!(appended.measured_runs, vec![3, 4]);
+        assert_measure_matches_full(&state, view, &appended);
+
+        let note = state.runs[0]
+            .transcript
+            .iter_mut()
+            .find(|entry| matches!(entry, TranscriptEntry::Note { .. }))
+            .expect("historical note");
+        if let TranscriptEntry::Note { expanded, .. } = note {
+            *expanded = true;
+        }
+        let edited = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+        assert!(edited.measured_runs.contains(&0));
+        assert!(!edited.measured_runs.contains(&1));
+        assert_measure_matches_full(&state, view, &edited);
+    }
+
+    #[test]
+    fn removed_historical_run_remeasures_shifted_slots() {
+        let mut state = mixed_session(4);
+        let theme = Theme::dark();
+        let view = test_view(&theme, 78);
+        measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+
+        state.runs.remove(1);
+        let removed = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+        assert_eq!(removed.measured_runs, vec![1, 2]);
+        assert_measure_matches_full(&state, view, &removed);
+        let warm = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+        assert!(warm.measured_runs.is_empty());
+    }
+
+    #[test]
+    fn preserved_run_measurements_invalidate_for_width_and_theme() {
+        let state = mixed_session(4);
+        let dark = Theme::dark();
+        let light = Theme::light();
+        measure_transcript(
+            &state.runs,
+            test_view(&dark, 78),
+            Some(&state.transcript_measure),
+        );
+
+        for view in [test_view(&dark, 40), test_view(&light, 40)] {
+            let changed = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+            assert_eq!(changed.measured_runs, vec![0, 1, 2, 3]);
+            assert_measure_matches_full(&state, view, &changed);
+            let warm = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
+            assert!(warm.measured_runs.is_empty());
+        }
     }
 
     /// The measurement the renderer publishes must be the measurement a full
@@ -18747,6 +18963,44 @@ mod tests {
     /// target, so the expanded detail and the diff renderer are reachable by
     /// mouse — they registered nothing at all before.
     #[test]
+    fn patch_navigation_keeps_selected_hunk_visible_on_small_terminal() {
+        let mut state = state_with_tool_and_patch();
+        let TranscriptEntry::Patch(patch) = state.runs[0].transcript.last_mut().unwrap() else {
+            unreachable!()
+        };
+        patch.preview = format!("diff --git a/a.rs b/a.rs\n@@ -1 +1 @@\n-old\n+first\n{}diff --git a/b.rs b/b.rs\n@@ -1 +1 @@\n-before\n+TARGET_REVIEW_LINE", " context\n".repeat(120));
+        patch.files.push("b.rs".into());
+        patch.preview_truncated = true;
+        reduce(&mut state, Action::BrowseFoldPrev);
+        reduce(
+            &mut state,
+            Action::NavigatePatch {
+                forward: true,
+                files: false,
+            },
+        );
+        // Seed the geometry cache, then change the selected section.
+        let _ = render_to_string(&state, 100, 18);
+        reduce(
+            &mut state,
+            Action::NavigatePatch {
+                forward: true,
+                files: false,
+            },
+        );
+        let output = render_to_string(&state, 100, 18);
+        assert!(output.contains("Hunk 2/2"), "{output}");
+        assert!(output.contains("TARGET_REVIEW_LINE"), "{output}");
+        assert!(output.contains("Alt-N/P"), "{output}");
+        assert!(
+            !output.contains("+first"),
+            "only the requested section is shown"
+        );
+        let _ = render_to_string(&state, 12, 5);
+        let _ = render_to_string(&state, 0, 0);
+    }
+
+    #[test]
     fn tool_and_patch_heads_register_click_targets() {
         let state = state_with_tool_and_patch();
         let _ = render_to_string(&state, 100, 30);
@@ -19227,6 +19481,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn live_run_footer_controls_match_keyboard_actions_and_run_capabilities() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        for run_state in [
+            RunState::Queued,
+            RunState::Preparing,
+            RunState::Running,
+            RunState::Paused,
+            RunState::WaitingForApproval,
+            RunState::WaitingForUserInput,
+            RunState::Recovering,
+        ] {
+            let mut state = running_build_state();
+            state.runs[0].state = run_state;
+            let text = render_to_string(&state, 160, 24);
+            let y = 22;
+            let footer = text.lines().nth(y).expect("footer row");
+            let mut controls = vec![
+                ("F9 interrupt", KeyCode::F(9), Action::Cancel),
+                ("F7 steer", KeyCode::F(7), Action::Steer),
+            ];
+            if matches!(
+                run_state,
+                RunState::Queued | RunState::Preparing | RunState::Running | RunState::Paused
+            ) {
+                controls.push((
+                    if run_state == RunState::Paused {
+                        "F8 resume"
+                    } else {
+                        "F8 pause"
+                    },
+                    KeyCode::F(8),
+                    Action::Pause,
+                ));
+            } else {
+                assert!(
+                    !footer.contains("F8"),
+                    "unsupported pause at {run_state:?}: {footer}"
+                );
+            }
+            for (label, key, expected) in controls {
+                let byte = footer
+                    .find(label)
+                    .unwrap_or_else(|| panic!("{label} at {run_state:?}: {footer}"));
+                let x = UnicodeWidthStr::width(&footer[..byte]) as u16;
+                assert_eq!(click_at(&state, x, y as u16), Some(expected.clone()));
+                assert_eq!(
+                    crate::input::map_event(
+                        &Event::Key(KeyEvent::new(key, KeyModifiers::NONE)),
+                        state.input_mode(),
+                        160,
+                        &[]
+                    ),
+                    expected
+                );
+            }
+        }
+
+        let mut state = running_build_state();
+        state.composer = "steer the work".to_owned();
+        let draft = render_to_string(&state, 160, 24);
+        let footer = draft.lines().nth(22).unwrap();
+        assert!(footer.contains("F9 interrupt"), "{footer}");
+        assert!(!footer.contains("c interrupt"), "{footer}");
+    }
+
     /// The Skills footer's `M memory` chip: its old hit region was declared at
     /// x+14 width 8, which no longer matched the label it was meant to cover.
     #[test]
@@ -19397,6 +19718,7 @@ mod tests {
                 prompt_tokens: Some(10_000),
                 completion_tokens: Some(642),
                 cost_micros,
+                coverage: None,
             }),
         );
         s
@@ -19771,8 +20093,8 @@ mod tests {
     fn help_descriptions_wrap_with_a_hanging_indent() {
         let mut state = AppState::new();
         state.overlay = crate::state::Overlay::Help;
-        // The two prose lines are the only unindented copy in the overlay.
-        let prose = "Keys — every mouse action has a keyboard equivalent              Single-letter keys apply inside their overlay. / is the always-on front door.              Ctrl-C detaches this client — it never stops the run.               PgUp / PgDn scrolls.  ? or Esc closes.";
+        // Introductory and footer copy are not table descriptions.
+        let prose = "Keys — every mouse action has a keyboard equivalent              Type to filter shortcuts. Ctrl-U clears. Esc or ? closes help.              Ctrl-C detaches this client — it never stops the run.               PgUp / PgDn scrolls.  ? or Esc closes.";
         for (width, height) in [(120u16, 40u16), (80, 24), (60, 20)] {
             let text = render_to_string(&state, width, height);
             let mut orphans: Vec<String> = Vec::new();
@@ -19949,6 +20271,7 @@ mod tests {
             deletions: 4,
             preview: "+added\n-removed\n context".to_owned(),
             preview_truncated: false,
+            review: None,
             artifact: codypendent_protocol::ArtifactRef {
                 id: codypendent_protocol::ArtifactId::new(),
                 media_type: "text/x-patch".to_owned(),

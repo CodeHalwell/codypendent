@@ -18,7 +18,7 @@
  */
 
 import { encodeEnvelope, FrameDecoder, FrameError, MAX_FRAME_BYTES } from "./framing.js";
-import { PROTOCOL_V1, type ProtocolVersion } from "./version.js";
+import { PROTOCOL_V1, WORKFLOW_CATALOG_MIN_MINOR, type ProtocolVersion } from "./version.js";
 import { IDE_CAPABILITIES, type ClientCapabilities } from "./capabilities.js";
 import type { ClientHello, ServerHello, ClientRole, Subscription, ResumeToken } from "./handshake.js";
 import type { Envelope, Payload } from "./envelope.js";
@@ -98,6 +98,12 @@ export const MAX_QUEUED_COMMANDS = 256;
 function catchupWatermark(catchup: Catchup): number {
   return catchup.type === "Unknown" ? 0 : catchup.through;
 }
+
+const RUN_TRACE_EVENTS = new Set<SessionEvent["body"]["type"]>([
+  "RunStarted", "RunStateChanged", "ModelStreamDelta", "ToolProposed", "ToolDenied",
+  "ToolStarted", "ToolUpdated", "ToolCompleted", "PatchProposed", "SteeringQueued", "SteeringApplied",
+  "BudgetWarning", "RunCompleted", "RunUsage", "ContextUsage", "LearningsCaptured",
+]);
 
 export type ConnectionStatus =
   | "connecting"
@@ -285,6 +291,7 @@ export class DaemonClient extends TypedEventEmitter<DaemonClientEvents> {
   private readonly clientVersion: string;
   private readonly capabilities: ClientCapabilities;
   private readonly subscriptions: Subscription[];
+  private readonly allEventsRequested: boolean;
   private readonly role: ClientRole;
   private readonly backoff: BackoffConfig;
   private readonly connect: ConnectionFactory;
@@ -333,6 +340,9 @@ export class DaemonClient extends TypedEventEmitter<DaemonClientEvents> {
       { type: "SessionSummary" },
       { type: "AgentActivity" },
     ];
+    this.allEventsRequested = this.subscriptions.length === 0 || this.subscriptions.some(
+      subscription => subscription.type === "SessionSummary" || subscription.type === "AgentActivity",
+    );
     this.role = options.role ?? { type: "Approver" };
     this.backoff = options.backoff ?? DEFAULT_BACKOFF;
     this.connect =
@@ -767,7 +777,7 @@ export class DaemonClient extends TypedEventEmitter<DaemonClientEvents> {
         this.emit("catchup", catchup);
         const pending = new Map(this.bufferedEvents.splice(0).map((event) => [event.sequence, event]));
         for (const event of [...pending.values()].sort((left, right) => left.sequence - right.sequence)) {
-          if (event.sequence > catchupWatermark(catchup)) this.emit("event", event);
+          if (event.sequence > catchupWatermark(catchup)) this.emitSubscribedEvent(event);
         }
         this.flushOfflineQueue();
         break;
@@ -800,7 +810,7 @@ export class DaemonClient extends TypedEventEmitter<DaemonClientEvents> {
           break;
         }
         this.advanceCursor(sessionEvent.sequence);
-        this.emit("event", sessionEvent);
+        this.emitSubscribedEvent(sessionEvent);
         break;
       }
       case "RemoteUi": {
@@ -843,6 +853,14 @@ export class DaemonClient extends TypedEventEmitter<DaemonClientEvents> {
     }
   }
 
+  private emitSubscribedEvent(event: SessionEvent): void {
+    const body = event.body;
+    if (this.allEventsRequested || (RUN_TRACE_EVENTS.has(body.type) && "run_id" in body &&
+        this.subscriptions.some(subscription => subscription.type === "RunTrace" && subscription.run_id === body.run_id))) {
+      this.emit("event", event);
+    }
+  }
+
   // --- outbound framing -----------------------------------------------------
 
   private sendClientHello(): void {
@@ -864,7 +882,7 @@ export class DaemonClient extends TypedEventEmitter<DaemonClientEvents> {
     const body: CommandBody = {
       type: "AttachSession",
       session_id: this.sessionId,
-      subscriptions: this.subscriptions,
+      subscriptions: this.allEventsRequested ? this.subscriptions : [...this.subscriptions, { type: "SessionSummary" }],
       requested_role: this.role,
     };
     if (this.lastSeenSequence !== undefined) {
@@ -904,7 +922,7 @@ export class DaemonClient extends TypedEventEmitter<DaemonClientEvents> {
    * outcome and must be reconciled by the caller rather than silently repeated.
    */
   requestGlobal(
-    body: Extract<CommandBody, { type: "CreateSession" | "ListSessions" | "SearchSessions" | "ProbeModel" | "ReadCodeGraphStatus" | "ReadCodeGraph" | "BuildCodeGraph" | "ReadBlackboard" | "ReadKnowledge" | "PostBlackboardItem" | "UpdateBlackboardItem" }>,
+    body: Extract<CommandBody, { type: "CreateSession" | "ListSessions" | "SearchSessions" | "ProbeModel" | "ReadCodeGraphStatus" | "ReadCodeGraph" | "BuildCodeGraph" | "ReadBlackboard" | "ReadKnowledge" | "PostBlackboardItem" | "UpdateBlackboardItem" | "ListWorkflows" | "StartWorkflow" | "ReadWorkflowRun" | "PauseWorkflow" | "ResumeWorkflow" | "CancelWorkflow" | "RetryWorkflowNode" }>,
     options?: RequestOptions,
   ): Promise<Envelope> {
     return this.requestEnvelope(body, false, options);
@@ -917,6 +935,17 @@ export class DaemonClient extends TypedEventEmitter<DaemonClientEvents> {
     }
     if (body.type === "ProbeModel" && (this.negotiatedProtocol?.minor ?? 0) < 9) {
       return Promise.reject(new Error("Model readiness requires Codypendent protocol 1.9 or newer. Update and restart the daemon."));
+    }
+    if (body.type === "ListWorkflows" && (this.negotiatedProtocol?.minor ?? 0) < WORKFLOW_CATALOG_MIN_MINOR) {
+      return Promise.reject(Object.assign(new Error("Workflow discovery requires protocol 1.12 or newer. Update and restart this product's runtime."), {
+        code: "workflow.catalog-unavailable", retryable: false,
+      }));
+    }
+    if (body.type === "StartWorkflow" && body.expected_definition_digest !== undefined && body.expected_definition_digest !== null
+      && (this.negotiatedProtocol?.minor ?? 0) < WORKFLOW_CATALOG_MIN_MINOR) {
+      return Promise.reject(Object.assign(new Error("Starting the selected workflow definition requires protocol 1.12 or newer. Update and restart this product's runtime."), {
+        code: "workflow.definition-precondition-unavailable", retryable: false,
+      }));
     }
     if (body.type === "ReadKnowledge" && (this.negotiatedProtocol?.minor ?? 0) < 10) {
       return Promise.reject(new Error("Knowledge browsing requires Codypendent protocol 1.10 or newer. Update and restart the daemon."));
