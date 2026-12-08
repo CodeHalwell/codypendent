@@ -15,7 +15,7 @@ use codypendent_protocol::{
     InboxMutation, InboxPage, RunId, SessionId,
 };
 use tauri::ipc::{Channel, Response};
-use tauri::State;
+use tauri::{Emitter, State};
 use tokio::sync::Mutex;
 
 // Session-library, workflow and blackboard contracts. A second `use` block on
@@ -30,7 +30,7 @@ use crate::daemon::{
 
 // LOCAL CONFIG (models.toml, providers.toml, auth.json). A third additive `use`
 // block, for the same reason as the one above.
-use codypendent_protocol::ModelId;
+use codypendent_protocol::{ModelId, ModelReadiness, HOSTED_AUTO_MODEL_ID, HOSTED_CRITIQUE_MODEL_ID};
 
 // Run lifecycle (`PauseRun`/`ResumeRun`) and the pending-prompt queue
 // (`QueuePrompt` and friends). A fourth additive `use` block, same reason.
@@ -119,6 +119,8 @@ pub struct RunDefaults {
     /// The pinned model id, or `None` for "let the daemon choose". Never a
     /// fabricated default: an unpinned selection is absent, not a guess.
     pub model: Option<ModelId>,
+    #[serde(skip)]
+    model_selection_revision: u64,
 }
 
 impl Default for RunDefaults {
@@ -128,8 +130,13 @@ impl Default for RunDefaults {
         Self {
             mode: AgentMode::Build,
             model: None,
+            model_selection_revision: 0,
         }
     }
+}
+
+fn is_hosted_run_mode(model: &ModelId) -> bool {
+    matches!(model.0.as_str(), HOSTED_AUTO_MODEL_ID | HOSTED_CRITIQUE_MODEL_ID)
 }
 
 impl RunDefaults {
@@ -143,11 +150,38 @@ impl RunDefaults {
         let model = stored
             .model
             .map(ModelId)
-            .filter(|model| crate::models::model_is_configured(model).unwrap_or(false));
+            .filter(|model| {
+                is_hosted_run_mode(model)
+                    || crate::models::model_is_configured(model).unwrap_or(false)
+            });
         Self {
             mode: stored.mode.unwrap_or(AgentMode::Build),
             model,
+            model_selection_revision: 0,
         }
+    }
+
+    fn select_model(&mut self, model: Option<ModelId>) {
+        self.model = model;
+        self.model_selection_revision = self.model_selection_revision.wrapping_add(1);
+    }
+
+    fn reconcile_discovery(
+        &mut self,
+        revision: u64,
+        select: impl FnOnce(Option<&ModelId>) -> Result<Option<ModelId>, String>,
+    ) -> Result<bool, String> {
+        if self.model_selection_revision != revision
+            || self.model.as_ref().is_some_and(is_hosted_run_mode)
+        {
+            return Ok(false);
+        }
+        let selected = select(self.model.as_ref())?;
+        if self.model == selected {
+            return Ok(false);
+        }
+        self.model = selected;
+        Ok(true)
     }
 
     fn stored(&self) -> crate::repository::StoredRunDefaults {
@@ -889,46 +923,87 @@ fn summarize_ids(ids: &[&str], limit: usize) -> String {
 /// the same thing and the view must not render them the same way.
 #[tauri::command]
 async fn list_models(bridge: State<'_, Bridge>) -> Result<ModelsView, String> {
-    let pinned = bridge.run_defaults.lock().await.model.clone();
-    crate::models::list_models(pinned.as_ref()).map_err(|error| format!("{error:#}"))
+    let defaults = bridge.run_defaults.lock().await.clone();
+    let mut view = crate::models::list_models(defaults.model.as_ref()).map_err(|error| format!("{error:#}"))?;
+    if defaults.mode == AgentMode::Build {
+        view.hosted_critique = hosted_critique_readiness(&bridge).await.ok();
+    }
+    Ok(view)
+}
+
+async fn hosted_critique_readiness(bridge: &State<'_, Bridge>) -> Result<ModelReadiness, String> {
+    let id = ModelId(HOSTED_CRITIQUE_MODEL_ID.into());
+    client_of(bridge)
+        .await?
+        .probe_models(Some(id.clone()), false)
+        .await
+        .map_err(|error| format!("{error:#}"))?
+        .into_iter()
+        .find(|probe| probe.id == id)
+        .map(|probe| probe.readiness)
+        .ok_or_else(|| "Hosted Critique is not available from this daemon".into())
 }
 
 #[tauri::command]
-async fn discover_models(
+async fn discover_models<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     bridge: State<'_, Bridge>,
     prefer_available: Option<bool>,
 ) -> Result<crate::models::ModelDiscovery, String> {
-    let starting_model = bridge.run_defaults.lock().await.model.clone();
+    let starting_revision = bridge.run_defaults.lock().await.model_selection_revision;
     let repository = crate::repository::selected_repository()
         .map_err(|error| format!("{error:#}"))?
         .map(|repository| std::path::PathBuf::from(repository.path));
-    let report = crate::models::discover_models(repository.as_deref())
-        .await
-        .map_err(|error| format!("{error:#}"))?;
-    let mut defaults = bridge.run_defaults.lock().await;
-    if defaults.model != starting_model {
-        return Ok(report);
-    }
-    let selected = crate::models::reconcile_discovery_default(
-        &report,
-        defaults.model.as_ref(),
-        prefer_available.unwrap_or(false),
-    )
+    let bridge = &*bridge;
+    let report = crate::models::discover_models_with_progress(repository.as_deref(), |report| {
+        let app = &app;
+        async move {
+            let updated =
+                apply_discovery_default(bridge, starting_revision, &report, prefer_available).await;
+            let _ = app.emit("model-catalog-updated", ());
+            updated.map_err(anyhow::Error::msg)
+        }
+    })
+    .await
     .map_err(|error| format!("{error:#}"))?;
-    if defaults.model != selected {
-        defaults.model = selected;
+    apply_discovery_default(bridge, starting_revision, &report, prefer_available).await?;
+    Ok(report)
+}
+
+async fn apply_discovery_default(
+    bridge: &Bridge,
+    starting_revision: u64,
+    report: &crate::models::ModelDiscovery,
+    prefer_available: Option<bool>,
+) -> Result<(), String> {
+    let mut defaults = bridge.run_defaults.lock().await;
+    if defaults.reconcile_discovery(starting_revision, |pinned| {
+        crate::models::reconcile_discovery_default(
+            report,
+            pinned,
+            prefer_available.unwrap_or(false),
+        )
+        .map_err(|error| format!("{error:#}"))
+    })? {
         persist_run_defaults(&defaults)?;
     }
-    Ok(report)
+    Ok(())
 }
 
 /// Pin a model for the next run, or clear the pin with `null`.
 ///
-/// Refuses an id that is not in `models.toml`: a pin naming nothing configured
-/// would surface later as a rejected run rather than as a rejected pin.
+/// Accepts hosted run modes and configured model IDs.
 #[tauri::command]
 async fn set_run_model(bridge: State<'_, Bridge>, model: Option<ModelId>) -> Result<(), String> {
-    if let Some(model) = &model {
+    let hosted_critique = model.as_ref().is_some_and(|model| model.0 == HOSTED_CRITIQUE_MODEL_ID);
+    if hosted_critique {
+        match hosted_critique_readiness(&bridge).await? {
+            ModelReadiness::Ready { .. } | ModelReadiness::Unverified { .. } => {}
+            ModelReadiness::Unavailable { detail, .. } => return Err(detail),
+            _ => return Err("Hosted Critique readiness is unknown".into()),
+        }
+    }
+    if let Some(model) = model.as_ref().filter(|model| !is_hosted_run_mode(model)) {
         let configured =
             crate::models::model_is_configured(model).map_err(|error| format!("{error:#}"))?;
         if !configured {
@@ -936,7 +1011,10 @@ async fn set_run_model(bridge: State<'_, Bridge>, model: Option<ModelId>) -> Res
         }
     }
     let mut defaults = bridge.run_defaults.lock().await;
-    defaults.model = model;
+    if hosted_critique && defaults.mode != AgentMode::Build {
+        return Err("Hosted Critique is available in Build mode only".into());
+    }
+    defaults.select_model(model);
     persist_run_defaults(&defaults)
 }
 
@@ -1017,7 +1095,7 @@ async fn remove_model(bridge: State<'_, Bridge>, model_id: String) -> Result<(),
     // refused by the daemon on the next run.
     let mut defaults = bridge.run_defaults.lock().await;
     if defaults.model.as_ref().is_some_and(|id| id.0 == model_id) {
-        defaults.model = None;
+        defaults.select_model(None);
     }
     Ok(())
 }
@@ -1100,6 +1178,9 @@ async fn run_defaults(bridge: State<'_, Bridge>) -> Result<RunDefaults, String> 
 #[tauri::command]
 async fn set_run_mode(bridge: State<'_, Bridge>, mode: AgentMode) -> Result<(), String> {
     let mut defaults = bridge.run_defaults.lock().await;
+    if mode != AgentMode::Build && defaults.model.as_ref().is_some_and(|model| model.0 == HOSTED_CRITIQUE_MODEL_ID) {
+        return Err("Choose another model before leaving Build mode with Hosted Critique selected".into());
+    }
     defaults.mode = mode;
     persist_run_defaults(&defaults)
 }
@@ -2052,6 +2133,9 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         .plugin(tauri_plugin_dialog::init())
         .manage(Bridge::load())
         .invoke_handler(tauri::generate_handler![
+            crate::approval_settings::approval_settings,
+            crate::approval_settings::set_approval_mode,
+            crate::model_context::set_model_context,
             daemon_socket,
             daemon_launch_status,
             daemon_start,
@@ -2158,6 +2242,78 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
             promote_queued_prompt,
             delete_queued_prompt
         ])
+}
+
+#[cfg(test)]
+mod model_selection_tests {
+    use super::RunDefaults;
+    use codypendent_protocol::{ModelId, HOSTED_AUTO_MODEL_ID};
+
+    #[test]
+    fn hosted_auto_preference_survives_discovery_and_is_saved_as_the_selector() {
+        let mut defaults = RunDefaults::default();
+        defaults.select_model(Some(ModelId(HOSTED_AUTO_MODEL_ID.into())));
+        assert!(!defaults
+            .reconcile_discovery(defaults.model_selection_revision, |_| {
+                panic!("discovery should leave Hosted Auto selected")
+            })
+            .unwrap());
+        assert_eq!(defaults.stored().model.as_deref(), Some(HOSTED_AUTO_MODEL_ID));
+    }
+
+    #[test]
+    fn explicit_automatic_selection_survives_later_discovery_batches() {
+        let mut defaults = RunDefaults::default();
+        let revision = defaults.model_selection_revision;
+        defaults
+            .reconcile_discovery(revision, |_| Ok(Some(ModelId("first/available".into()))))
+            .unwrap();
+        defaults.select_model(None);
+        let changed = defaults
+            .reconcile_discovery(revision, |_| {
+                panic!("stale discovery must not select a model")
+            })
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(defaults.model, None);
+    }
+
+    #[test]
+    fn reselecting_the_same_model_supersedes_background_discovery() {
+        let mut defaults = RunDefaults::default();
+        defaults.select_model(Some(ModelId("chosen/model".into())));
+        let revision = defaults.model_selection_revision;
+        defaults.select_model(Some(ModelId("chosen/model".into())));
+        assert!(!defaults
+            .reconcile_discovery(revision, |_| Ok(Some(ModelId("other/model".into()))))
+            .unwrap());
+        assert_eq!(defaults.model, Some(ModelId("chosen/model".into())));
+    }
+
+    #[test]
+    fn automatic_updates_keep_the_current_discovery_revision() {
+        let mut defaults = RunDefaults::default();
+        let revision = defaults.model_selection_revision;
+        for id in ["first/available", "repaired/default"] {
+            assert!(defaults
+                .reconcile_discovery(revision, |_| Ok(Some(ModelId(id.into()))))
+                .unwrap());
+        }
+        assert_eq!(defaults.model_selection_revision, revision);
+        assert_eq!(defaults.model, Some(ModelId("repaired/default".into())));
+    }
+
+    #[test]
+    fn selection_revision_stays_out_of_the_webview_contract() {
+        let mut defaults = RunDefaults::default();
+        defaults.select_model(None);
+        assert_eq!(
+            serde_json::to_value(defaults).unwrap(),
+            serde_json::json!({
+                "mode": { "type": "Build" }, "model": null,
+            })
+        );
+    }
 }
 
 #[cfg(test)]

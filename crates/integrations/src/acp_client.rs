@@ -21,7 +21,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 
 use agent_client_protocol::schema::v1::{
     ConfigOptionUpdate, ContentBlock, ContentChunk, CurrentModeUpdate, SessionConfigKind,
@@ -40,11 +39,11 @@ use agent_client_protocol::schema::v1::{
     SetSessionConfigOptionRequest, StopReason, TextContent,
 };
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::{
-    AcpAgent, AcpAgentConfig, Agent, Client, ConnectTo, ConnectionTo, Lines,
-};
+use agent_client_protocol::{AcpAgentConfig, Agent, Client, ConnectTo, ConnectionTo, Lines};
 
 use crate::acp::PermissionOption;
+pub use crate::acp_process::AcpProcessScope;
+use crate::acp_process::{abort_driver, join_driver, owned_transport, Driver};
 use crate::acp_tool_failure::AcpToolFailure;
 use crate::poison::lock_recovering;
 use codypendent_protocol::{EventBody, RunId, ToolOutcome};
@@ -452,6 +451,22 @@ pub enum AcpClientError {
     Prompt(String),
 }
 
+fn process_diagnostic(error: AcpClientError, diagnostic: &str) -> AcpClientError {
+    if error.to_string().contains(diagnostic) {
+        return error;
+    }
+    match error {
+        AcpClientError::Io(error) => AcpClientError::Io(std::io::Error::new(
+            error.kind(),
+            format!("{error}; {diagnostic}"),
+        )),
+        AcpClientError::Handshake(error) => {
+            AcpClientError::Handshake(format!("{error}; {diagnostic}"))
+        }
+        AcpClientError::Prompt(error) => AcpClientError::Prompt(format!("{error}; {diagnostic}")),
+    }
+}
+
 fn streamed_provider_failure(text: &str) -> Option<String> {
     let content = text
         .lines()
@@ -536,6 +551,7 @@ pub struct AcpSessionOptions {
     pub cached_auth: Option<AcpCachedAuth>,
     /// Original Google home; the process receives an isolated MCP configuration.
     pub google_home: Option<PathBuf>,
+    pub process_scope: AcpProcessScope,
 }
 
 #[derive(Debug, Clone)]
@@ -992,20 +1008,19 @@ pub trait AcpEventSink: Send {
     ) -> Option<String>;
 }
 
-/// A connected ACP agent session. Dropping it closes the command channel, which
-/// ends the driver's `main_fn`; the connection then shuts down and — for the
-/// spawn path — [`AcpAgent`] tears down the child process group (SIGKILL on
-/// Unix, covering `npx`/`uvx` wrapper descendants).
+/// A connected ACP agent session. Explicit shutdown joins its driver and waits
+/// for its owned process scope; dropping it requests best-effort cleanup.
 pub struct AcpClient {
     commands: mpsc::Sender<PromptCommand>,
     /// The driver task owns the live `agent_client_protocol` connection. Held so
     /// it is not detached mid-handshake; it exits on its own once `commands`
     /// (its only sender) is dropped.
-    driver: JoinHandle<Result<(), AcpClientError>>,
+    driver: Driver,
     /// Handshake discovery (auth methods, models, modes), kept live by the
     /// driver as the agent announces config changes.
     discovery: Arc<Mutex<AcpDiscovery>>,
-    google_home: Option<crate::acp_google_home::GoogleHome>,
+    google_home: Option<Arc<crate::acp_google_home::GoogleHome>>,
+    process_scope: AcpProcessScope,
 }
 
 /// A clonable handle that asks the agent to wind down the in-flight prompt
@@ -1033,7 +1048,7 @@ impl Drop for AcpClient {
         // `JoinHandle` normally detaches on drop. An ACP prompt may still be
         // awaiting the external agent, so detaching would also retain its child
         // process. Aborting drops the SDK transport's process-group guard.
-        self.driver.abort();
+        abort_driver(&self.driver);
     }
 }
 
@@ -1048,6 +1063,16 @@ impl Drop for PendingConnection {
 }
 
 impl AcpClient {
+    /// Orderly teardown of this connection AND its whole process scope: every
+    /// driver is aborted and every owned process killed. The scope must not be
+    /// shared with another live connection (see [`AcpProcessScope`]).
+    pub async fn shutdown(&mut self) -> Result<(), AcpClientError> {
+        self.process_scope
+            .shutdown()
+            .await
+            .map_err(AcpClientError::Io)
+    }
+
     /// Connect over an existing byte transport (`reader` = the agent's output,
     /// `writer` = the agent's input) and complete the ACP handshake. Generic over
     /// the stream halves so an in-memory `tokio::io::duplex` can drive the whole
@@ -1103,7 +1128,8 @@ impl AcpClient {
             .as_deref()
             .map(crate::acp_google_home::GoogleHome::prepare)
             .transpose()
-            .map_err(AcpClientError::Io)?;
+            .map_err(AcpClientError::Io)?
+            .map(Arc::new);
         let mut env = env.clone();
         if let Some(home) = &google_home {
             env.insert(
@@ -1112,7 +1138,24 @@ impl AcpClient {
             );
         }
         let config = AcpAgentConfig::new(command).args(args).envs(env);
-        let mut client = Self::connect_transport(AcpAgent::new(config), cwd, options).await?;
+        let scope = options.process_scope.clone();
+        let (reader, writer, process) = scope.spawn(&config, google_home.clone())?;
+        let transport = owned_transport(tokio_transport(reader, writer), process.clone());
+        let mut client = match Self::connect_transport(transport, cwd, options).await {
+            Ok(client) => client,
+            Err(error) => {
+                if let Err(stop) = scope.shutdown().await {
+                    return Err(process_diagnostic(
+                        error,
+                        &format!("ACP shutdown failed: {stop}"),
+                    ));
+                }
+                return Err(match process.failure_diagnostic().await? {
+                    Some(diagnostic) => process_diagnostic(error, &diagnostic),
+                    None => error,
+                });
+            }
+        };
         client.google_home = google_home;
         Ok(client)
     }
@@ -1154,6 +1197,7 @@ impl AcpClient {
             return Err(original);
         };
         let mut replacement_options = AcpSessionOptions::for_agent(&replacement);
+        replacement_options.process_scope = options.process_scope.clone();
         if !replacement_options
             .cached_auth
             .as_ref()
@@ -1209,7 +1253,8 @@ impl AcpClient {
             handshake_phase: Some("initialization"),
             ..AcpDiscovery::default()
         }));
-        let driver = tokio::spawn(run_connection(
+        let process_scope = options.process_scope.clone();
+        let spawned = tokio::spawn(run_connection(
             transport,
             cwd,
             options,
@@ -1217,10 +1262,11 @@ impl AcpClient {
             ready_tx,
             command_rx,
         ));
-        let mut pending = PendingConnection(Some(driver.abort_handle()));
+        let mut pending = PendingConnection(Some(spawned.abort_handle()));
+        let driver = process_scope.track_driver(spawned);
         let result = match tokio::time::timeout(HANDSHAKE_TIMEOUT, ready_rx).await {
             Err(_) => {
-                driver.abort();
+                abort_driver(&driver);
                 let phase = lock_recovering(&discovery)
                     .handshake_phase
                     .unwrap_or("connection");
@@ -1234,20 +1280,21 @@ impl AcpClient {
                 driver,
                 discovery,
                 google_home: None,
+                process_scope,
             }),
             // The driver reported a specific handshake failure before returning.
             Ok(Ok(Err(error))) => {
-                driver.abort();
+                abort_driver(&driver);
                 Err(error)
             }
             // The driver dropped `ready_tx` without signalling (e.g. the
             // transport itself failed before `main_fn` ran): recover its error.
-            Ok(Err(_)) => match driver.await {
-                Ok(Err(error)) => Err(error),
-                Ok(Ok(())) => Err(AcpClientError::Handshake(
+            Ok(Err(_)) => match join_driver(&driver).await {
+                Some(Ok(Err(error))) => Err(error),
+                Some(Ok(Ok(()))) | None => Err(AcpClientError::Handshake(
                     "acp connection closed before completing the handshake".to_string(),
                 )),
-                Err(join_error) => Err(AcpClientError::Handshake(format!(
+                Some(Err(join_error)) => Err(AcpClientError::Handshake(format!(
                     "acp connection task failed: {join_error}"
                 ))),
             },
@@ -1862,6 +1909,14 @@ mod mapping_tests {
     }
 
     #[test]
+    fn confirmed_process_diagnostics_are_not_appended_twice() {
+        let diagnostic = format!("ACP process exited with 7: {}", "x".repeat(64 * 1024));
+        let error = AcpClientError::Prompt(diagnostic.clone());
+        let expected = error.to_string();
+        assert_eq!(process_diagnostic(error, &diagnostic).to_string(), expected);
+    }
+
+    #[test]
     fn copilot_receives_stdio_servers_through_its_session_only_cli_configuration() {
         let server = AcpMcpServer {
             name: "codypendent-desktop".to_string(),
@@ -2473,6 +2528,175 @@ mod client_tests {
     //! is spoken on the wire, and `session/cancel` reaches the agent mid-turn.
 
     use super::*;
+
+    #[cfg(unix)]
+    fn process_fixture(mode: &str) -> (tempfile::TempDir, Vec<String>, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("agent.py");
+        let ticks = root.path().join("writes");
+        std::fs::write(&script, r#"
+import json, pathlib, sys, threading, time
+mode, path = sys.argv[1], pathlib.Path(sys.argv[2])
+def writer():
+    while True:
+        with path.open('ab') as output: output.write(b'x')
+        time.sleep(.005)
+threading.Thread(target=writer, daemon=True).start()
+def send(value):
+    print(json.dumps(value), flush=True)
+pending = None
+for line in sys.stdin:
+    value = json.loads(line)
+    method, ident = value.get('method'), value.get('id')
+    if method == 'initialize':
+        if mode == 'handshake': continue
+        if mode == 'error':
+            sys.stderr.write('x' * 70000 + 'BOUNDED-FAILURE\n')
+            sys.stderr.flush()
+            sys.exit(7)
+        result = {'protocolVersion': 1, 'agentCapabilities': {}}
+    elif method == 'session/new': result = {'sessionId': 'process-test'}
+    elif method == 'session/prompt':
+        if mode == 'cancel':
+            pending = ident
+            continue
+        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'process-test','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'final reply'}}}})
+        send({'jsonrpc':'2.0','id':ident,'result':{'stopReason':'end_turn'}})
+        if mode == 'exit': sys.exit(0)
+        continue
+    elif method == 'session/cancel':
+        if pending is not None:
+            send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'process-test','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'final reply'}}}})
+            send({'jsonrpc':'2.0','id':pending,'result':{'stopReason':'cancelled'}})
+        continue
+    else: continue
+    send({'jsonrpc':'2.0','id':ident,'result':result})
+"#).unwrap();
+        let args = vec![
+            script.to_string_lossy().into_owned(),
+            mode.into(),
+            ticks.to_string_lossy().into_owned(),
+        ];
+        (root, args, ticks)
+    }
+
+    #[cfg(unix)]
+    async fn assert_process_writes_stopped(ticks: &std::path::Path) {
+        let bytes = std::fs::read(ticks).unwrap();
+        assert!(!bytes.is_empty());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(std::fs::read(ticks).unwrap(), bytes);
+    }
+
+    #[cfg(unix)]
+    async fn finish_process_fixture(mode: &str) {
+        let (root, args, ticks) = process_fixture(mode);
+        let mut client = AcpClient::spawn(
+            "python3",
+            &args,
+            &BTreeMap::new(),
+            root.path().to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let cancel = client.cancel_handle();
+        if mode == "cancel" {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                cancel.cancel().await;
+            });
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = RecordingSink {
+            events: events.clone(),
+        };
+        let stopped = client
+            .prompt("test process", RunId::new(), &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(
+            stopped,
+            if mode == "cancel" {
+                AcpStopReason::Cancelled
+            } else {
+                AcpStopReason::EndTurn
+            }
+        );
+        // Every mode — including CANCEL, where the agent flushed its final
+        // chunk after receiving `session/cancel` and before the cancelled
+        // result — must deliver the final reply before the prompt returns.
+        assert!(
+            events.lock().unwrap().iter().any(|event| matches!(event, EventBody::ModelStreamDelta { text, .. } if text == "final reply")),
+            "final reply drained for mode {mode}: {:?}",
+            events.lock().unwrap()
+        );
+        client.shutdown().await.unwrap();
+        assert_process_writes_stopped(&ticks).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_process_normal_prompt_stops_writes_before_shutdown_returns() {
+        finish_process_fixture("normal").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_process_cancelled_prompt_stops_writes_before_shutdown_returns() {
+        finish_process_fixture("cancel").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_process_successful_exit_drains_its_final_reply() {
+        finish_process_fixture("exit").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_process_cancelled_handshake_stops_writes_before_scope_returns() {
+        let (root, args, ticks) = process_fixture("handshake");
+        let scope = AcpProcessScope::default();
+        let options = AcpSessionOptions {
+            process_scope: scope.clone(),
+            ..Default::default()
+        };
+        let cwd = root.path().to_string_lossy().into_owned();
+        let pending = tokio::spawn(async move {
+            AcpClient::spawn_with("python3", &args, &BTreeMap::new(), &cwd, options).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while std::fs::metadata(&ticks).map_or(true, |metadata| metadata.len() == 0) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        pending.abort();
+        let _ = pending.await;
+        scope.shutdown().await.unwrap();
+        assert_process_writes_stopped(&ticks).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_process_failure_retains_bounded_stderr_diagnostics() {
+        let (root, args, _) = process_fixture("error");
+        let error = AcpClient::spawn(
+            "python3",
+            &args,
+            &BTreeMap::new(),
+            root.path().to_str().unwrap(),
+        )
+        .await
+        .err()
+        .expect("agent failed");
+        let text = error.to_string();
+        assert!(text.contains("BOUNDED-FAILURE"));
+        assert!(text.contains('7'));
+        assert!(text.len() < 66 * 1024);
+    }
+
     use serde_json::json;
     use tokio::io::AsyncBufRead;
 

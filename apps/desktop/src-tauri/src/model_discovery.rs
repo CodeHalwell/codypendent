@@ -41,6 +41,11 @@ struct DiscoveryBatch {
     family: Option<DiscoveredFamily>,
 }
 
+enum DiscoveryTask {
+    Provider(DiscoveryBatch),
+    Agents(Vec<AcpLaunchSpec>),
+}
+
 #[derive(Clone, Debug)]
 enum DiscoveredFamily {
     Agent {
@@ -62,7 +67,14 @@ struct CachedDiscovery {
     report: ModelDiscovery,
 }
 
-pub async fn discover_models(repository: Option<&Path>) -> anyhow::Result<ModelDiscovery> {
+pub async fn discover_models_with_progress<F, P>(
+    repository: Option<&Path>,
+    mut on_progress: F,
+) -> anyhow::Result<ModelDiscovery>
+where
+    F: FnMut(ModelDiscovery) -> P,
+    P: std::future::Future<Output = anyhow::Result<()>>,
+{
     let requested = Instant::now();
     let data_dir = super::data_dir()?;
     let mut cache = DISCOVERY_CACHE.lock().await;
@@ -74,7 +86,7 @@ pub async fn discover_models(repository: Option<&Path>) -> anyhow::Result<ModelD
             return Ok(previous.report.clone());
         }
     }
-    let report = discover_models_in(&data_dir, repository).await?;
+    let report = discover_models_in(&data_dir, repository, &mut on_progress).await?;
     *cache = Some(CachedDiscovery {
         completed: Instant::now(),
         data_dir,
@@ -84,10 +96,15 @@ pub async fn discover_models(repository: Option<&Path>) -> anyhow::Result<ModelD
     Ok(report)
 }
 
-async fn discover_models_in(
+async fn discover_models_in<F, P>(
     data_dir: &Path,
     repository: Option<&Path>,
-) -> anyhow::Result<ModelDiscovery> {
+    on_progress: &mut F,
+) -> anyhow::Result<ModelDiscovery>
+where
+    F: FnMut(ModelDiscovery) -> P,
+    P: std::future::Future<Output = anyhow::Result<()>>,
+{
     let catalog = Catalog::load_with_user_overrides(&super::providers_path(data_dir))?;
     let auth = AuthStore::load(data_dir)?;
     let models_path = super::models_path(data_dir);
@@ -106,20 +123,21 @@ async fn discover_models_in(
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let store = acp_registry::AcpRegistryStore::new(data_dir);
-    let specs = tokio::task::spawn_blocking(move || store.installed_agent_specs()).await?;
     let mut tasks = tokio::task::JoinSet::new();
-    let mut report = ModelDiscovery::default();
-    let mut candidates = Vec::new();
+    tasks.spawn(async move {
+        let specs = tokio::task::spawn_blocking(move || store.installed_agent_specs()).await?;
+        Ok(DiscoveryTask::Agents(specs))
+    });
     for provider in catalog.providers().filter(|provider| provider.local) {
         if provider.base_url.as_deref().is_some_and(loopback_endpoint)
             && super::provider_runtime_supported(provider)
             && !super::provider_requires_key(provider)
         {
-            tasks.spawn(discover_endpoint(provider.clone(), client.clone()));
+            spawn_provider(
+                &mut tasks,
+                discover_endpoint(provider.clone(), client.clone()),
+            );
         }
-    }
-    for spec in specs {
-        tasks.spawn(discover_agent(spec, repository.clone()));
     }
     for provider in catalog.providers().filter(|provider| {
         !provider.local
@@ -139,32 +157,86 @@ async fn discover_models_in(
                 super::provider_env_in_use(provider).and_then(|name| std::env::var(name).ok())
             });
         if let Some(key) = key {
-            tasks.spawn(discover_hosted(
-                provider.clone(),
-                hosted_client.clone(),
-                key,
-            ));
+            spawn_provider(
+                &mut tasks,
+                discover_hosted(provider.clone(), hosted_client.clone(), key),
+            );
         }
     }
+    collect_discovery(&models_path, &repository, tasks, on_progress).await
+}
+
+fn spawn_provider(
+    tasks: &mut tokio::task::JoinSet<anyhow::Result<DiscoveryTask>>,
+    task: impl std::future::Future<Output = DiscoveryBatch> + Send + 'static,
+) {
+    tasks.spawn(async move { Ok(DiscoveryTask::Provider(task.await)) });
+}
+
+async fn collect_discovery<F, P>(
+    models_path: &Path,
+    repository: &Path,
+    mut tasks: tokio::task::JoinSet<anyhow::Result<DiscoveryTask>>,
+    on_progress: &mut F,
+) -> anyhow::Result<ModelDiscovery>
+where
+    F: FnMut(ModelDiscovery) -> P,
+    P: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let mut report = ModelDiscovery::default();
+    let mut candidates = Vec::new();
     while let Some(result) = tasks.join_next().await {
         match result {
-            Ok(batch) => {
+            Ok(Ok(DiscoveryTask::Agents(specs))) => {
+                for spec in specs {
+                    spawn_provider(&mut tasks, discover_agent(spec, repository.to_path_buf()));
+                }
+            }
+            Ok(Ok(DiscoveryTask::Provider(batch))) => {
                 report.detected.push(batch.provider);
                 candidates.extend(batch.models);
                 report.families.extend(batch.family);
+                // A persist or default-apply failure must not abort the scan
+                // (the JoinSet would cancel every still-running provider) nor
+                // discard the fully-scanned report: both become warnings, and
+                // the next batch retries the whole candidate list. The persist
+                // takes an unbounded flock and fsyncs, so it runs off the
+                // reactor thread like every other models.toml writer.
+                if !candidates.is_empty() || models_path.exists() {
+                    let path = models_path.to_path_buf();
+                    let snapshot = candidates.clone();
+                    let families = report.families.clone();
+                    let persisted = tokio::task::spawn_blocking(move || {
+                        persist_candidates(&path, snapshot, &families)
+                    })
+                    .await;
+                    match persisted {
+                        Ok(Ok((added, default, available))) => {
+                            report.added.extend(added);
+                            report.default_model = default;
+                            report.available_default_profiles = available;
+                        }
+                        Ok(Err(error)) => report
+                            .warnings
+                            .push(format!("Persisting the discovered models failed: {error}")),
+                        Err(error) => report
+                            .warnings
+                            .push(format!("Persisting the discovered models failed: {error}")),
+                    }
+                }
+                if let Err(error) = on_progress(report.clone()).await {
+                    report
+                        .warnings
+                        .push(format!("Applying the discovery default failed: {error}"));
+                }
             }
+            Ok(Err(error)) => report
+                .warnings
+                .push(format!("A provider scan could not finish: {error}")),
             Err(error) => report
                 .warnings
                 .push(format!("A provider scan could not finish: {error}")),
         }
-    }
-    candidates.sort_by_key(model_preference);
-    if !candidates.is_empty() || models_path.exists() {
-        (
-            report.added,
-            report.default_model,
-            report.available_default_profiles,
-        ) = persist_candidates(&models_path, candidates, &report.families)?;
     }
     report.detected.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(report)
@@ -631,7 +703,7 @@ async fn discover_hosted(
     key: String,
 ) -> DiscoveryBatch {
     let endpoint = provider.base_url.as_deref().unwrap_or_default();
-    let mut request = client.get(format!("{}/models", endpoint.trim_end_matches('/')));
+    let mut request = client.get(codypendent_providers::model_list_url(endpoint, provider.protocol));
     if let Some(codypendent_providers::AuthMethod::ApiKey { header, prefix, .. }) =
         provider.auth.first()
     {
@@ -783,6 +855,130 @@ fn agent_discovery_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn endpoint_batch(id: &str) -> DiscoveryBatch {
+        let model = config(&format!("{id}/chat"), &format!("{id}-chat"));
+        DiscoveryBatch {
+            provider: DetectedProvider {
+                id: id.into(),
+                name: id.into(),
+                kind: "local".into(),
+                state: "listed".into(),
+                detail: "One test model".into(),
+            },
+            models: vec![model],
+            family: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_provider_is_persisted_before_slow_provider_finishes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.toml");
+        let slow_gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let slow = slow_gate.clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        spawn_provider(&mut tasks, async { endpoint_batch("fast") });
+        spawn_provider(&mut tasks, async move {
+            slow.notified().await;
+            endpoint_batch("slow")
+        });
+        let mut snapshots = Vec::new();
+        let report = collect_discovery(
+            &path,
+            directory.path(),
+            tasks,
+            &mut |report: ModelDiscovery| {
+                let saved = load_models(&path).unwrap();
+                snapshots.push(saved.iter().map(|row| row.id.0.clone()).collect::<Vec<_>>());
+                assert!(saved.iter().any(|row| row.id.0 == "fast/chat"));
+                assert_eq!(saved.len(), report.detected.len());
+                slow_gate.notify_one();
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshots[0], ["fast/chat"]);
+        assert_eq!(snapshots[1].len(), 2);
+        assert_eq!(report.added, ["fast/chat", "slow/chat"]);
+        assert_eq!(report.available_default_profiles.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn local_models_do_not_wait_for_installed_agent_enumeration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.toml");
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let enumeration = gate.clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            enumeration.notified().await;
+            Ok(DiscoveryTask::Agents(Vec::new()))
+        });
+        spawn_provider(&mut tasks, async { endpoint_batch("fast") });
+        let report = collect_discovery(&path, directory.path(), tasks, &mut |_| {
+            assert_eq!(load_models(&path).unwrap()[0].id.0, "fast/chat");
+            gate.notify_one();
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.added, ["fast/chat"]);
+    }
+
+    #[tokio::test]
+    async fn preference_update_failure_becomes_a_warning_and_keeps_scanning() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.toml");
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let slow = gate.clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        spawn_provider(&mut tasks, async { endpoint_batch("fast") });
+        spawn_provider(&mut tasks, async move {
+            slow.notified().await;
+            endpoint_batch("slow")
+        });
+        let mut callbacks = 0;
+        let report = collect_discovery(&path, directory.path(), tasks, &mut |_| {
+            callbacks += 1;
+            gate.notify_one();
+            async { anyhow::bail!("Could not save the default preference") }
+        })
+        .await
+        .unwrap();
+        assert_eq!(callbacks, 2, "the scan continues after a default-apply failure");
+        assert_eq!(load_models(&path).unwrap().len(), 2);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("default preference")),
+            "the failure is surfaced as a warning: {:?}",
+            report.warnings);
+    }
+
+    #[tokio::test]
+    async fn persistence_failure_becomes_a_warning_and_keeps_scanning() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        spawn_provider(&mut tasks, async { endpoint_batch("fast") });
+        let mut published = 0;
+        // `models.toml` is the DIRECTORY itself, so every persist fails.
+        let report = collect_discovery(directory.path(), directory.path(), tasks, &mut |_| {
+            published += 1;
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(published, 1, "progress still publishes with the warning");
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Persisting the discovered models failed")),
+            "the persist failure is surfaced: {:?}",
+            report.warnings);
+        assert!(!report.detected.is_empty(), "the scan result survives");
+    }
 
     #[test]
     fn metadata_deadlines_allow_known_slow_agents_without_delaying_other_families() {
@@ -1236,7 +1432,9 @@ mod tests {
     #[ignore = "checks installed agents without submitting any prompts"]
     async fn installed_agents_are_discovered_without_changing_user_configuration() {
         let directory = tempfile::tempdir().unwrap();
-        let report = discover_models_in(directory.path(), None).await.unwrap();
+        let report = discover_models_in(directory.path(), None, &mut |_| async { Ok(()) })
+            .await
+            .unwrap();
         for provider in &report.detected {
             eprintln!(
                 "{}: {} ({})",

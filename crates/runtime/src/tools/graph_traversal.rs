@@ -166,6 +166,7 @@ mod tests {
             total: 2,
             hits: vec![GraphHit {
                 id: codypendent_protocol::CodeNodeId::new(),
+                reached_by: None,
                 location: None,
                 qualified_name: "é".repeat(20_000),
                 kind: codypendent_knowledge::CodeNodeKind::Function,

@@ -27,6 +27,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::CodypendentError;
 use crate::ids::ModelId;
 
+pub const HOSTED_AUTO_MODEL_ID: &str = "hosted-auto";
+pub const HOSTED_CRITIQUE_MODEL_ID: &str = "hosted-critique";
+
 /// One configured model's readiness, as the daemon sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]

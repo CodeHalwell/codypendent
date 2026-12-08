@@ -13,7 +13,7 @@ use codypendent_protocol::{
     DocumentMutation, EventBody, ModelId, ProposedAction, QuestionOutcome, Risk, RiskLevel,
     RunDisposition, RunState, SessionEvent, ToolOutcome, UiActionBinding, UiDocumentId, UiEvent,
     UiEventId, UiEventModifiers, UiEventType, UiNodeId, UiProtocolVersion, UiResyncRequest,
-    UiRevision, UiWireMessage,
+    UiRevision, UiWireMessage, HOSTED_AUTO_MODEL_ID, HOSTED_CRITIQUE_MODEL_ID,
 };
 use codypendent_ui_host::UiSessionUpdate;
 use serde_json::{Map, Value};
@@ -27,14 +27,15 @@ use crate::remote_ui::{RemoteKey, RemoteUiRenderOutput};
 use crate::remote_ui_host::{empty_message, terminal_viewport_message};
 use crate::state::{
     filter_council_member_models, filter_key_rows, filter_model_names, filter_models, filter_modes,
-    filter_onboard_providers, filter_providers, filter_themes, filter_unsloth_quants,
-    filter_unsloth_repos, key_row_target, AddModelRow, AppState, BacktrackState,
-    CouncilBuilderState, CouncilBuilderStep, CouncilMemberDraft, DocBlockView, DocEdit, DocFocus,
-    DocLeaseState, DocPublishTargetKind, DocSuggestionView, KeyStatus, Link, ModelListOrigin,
-    ModelReadiness, OnboardFlow, OnboardProviderClass, OnboardStep, Overlay, Pane, PatchSummary,
-    PendingApproval, PendingPromptCard, PendingQuestion, PendingRunStart, QuestionCardState,
-    RunActivity, RunStartDraftTarget, RunView, ToolCard, ToolStatus, TranscriptEntry,
-    UnslothQuantCard, UnslothRepoCard, DOC_PUBLISH_TARGETS, EDGE_PAGE_SIZE,
+    filter_onboard_providers, filter_providers, filter_run_models, filter_themes,
+    filter_unsloth_quants, filter_unsloth_repos, key_row_target, AddModelRow, AppState,
+    BacktrackState, CouncilBuilderState, CouncilBuilderStep, CouncilMemberDraft, DocBlockView,
+    DocEdit, DocFocus, DocLeaseState, DocPublishTargetKind, DocSuggestionView, KeyStatus, Link,
+    ModelListOrigin, ModelReadiness, OnboardFlow, OnboardProviderClass, OnboardStep, Overlay, Pane,
+    PatchSummary, PendingApproval, PendingPromptCard, PendingQuestion, PendingRunStart,
+    QuestionCardState, RunActivity, RunStartDraftTarget, RunView, ToolCard, ToolStatus,
+    TranscriptEntry, UnslothQuantCard, UnslothRepoCard, DOC_PUBLISH_TARGETS, EDGE_PAGE_SIZE,
+    HOSTED_AUTO_ROW, HOSTED_CRITIQUE_ROW,
 };
 
 /// Above this size a message stays on the fast plain path (its single parse
@@ -69,7 +70,7 @@ pub(crate) fn finalize_streamed_models(state: &mut AppState) {
             if Some(i) == tail {
                 continue;
             }
-            if let TranscriptEntry::Model { text, rendered } = entry {
+            if let TranscriptEntry::Model { text, rendered, .. } = entry {
                 if rendered.is_none() && text.len() <= RICH_MARKDOWN_MAX_BYTES {
                     *rendered = Some(crate::markdown::parse(text, width));
                 }
@@ -192,6 +193,25 @@ pub fn reduce(state: &mut AppState, action: Action) {
             | Overlay::DocPublishTitle { .. }
     );
     match action {
+        Action::SelectApprovalMode(mode) => set_approval_mode(state, mode),
+        Action::ApprovalModeLoading => state.approval_mode_pending = true,
+        Action::EditModelContext => crate::model_context::begin(state),
+        Action::ClearModelContext => crate::model_context::clear(state),
+        Action::ModelContextSaved { model_id, result } => {
+            crate::model_context::saved(state, model_id, result)
+        }
+        Action::ApprovalModeLoaded { result, requested } => {
+            approval_mode_loaded(state, result, requested);
+        }
+        Action::ToolOutputPreviewReceived {
+            run_id,
+            artifact,
+            request_id,
+            result,
+        } => {
+            crate::tool_output::receive(state, run_id, &artifact, request_id, result);
+        }
+        Action::ResetToolOutputPreviews => crate::tool_output::reset_pending(state),
         Action::DaemonEvent(event) => {
             apply_event(state, *event);
             finalize_streamed_models(state);
@@ -330,6 +350,14 @@ pub fn reduce(state: &mut AppState, action: Action) {
         Action::LinkRestored => state.link = Link::Connected,
         Action::LocalEndpointsProbed(endpoints) => on_local_endpoints_probed(state, endpoints),
         Action::ProviderCatalogLoaded(providers) => replace_provider_catalog(state, providers),
+        Action::ProviderCatalogLoading => {
+            state.provider_catalog_status = crate::state::ProviderCatalogStatus::Loading;
+        }
+        Action::ProviderCatalogFailed(reason) => {
+            state.provider_catalog_status = crate::state::ProviderCatalogStatus::Failed(
+                crate::remote_ui::sanitize_terminal_text(&reason),
+            );
+        }
         Action::RunnableModelsRefreshed {
             model_ids,
             onboard_attempt,
@@ -2036,6 +2064,14 @@ fn upsert_blackboard_item(state: &mut AppState, item: crate::state::BlackboardIt
     }
 }
 
+fn response_model(actor: &Actor) -> Option<ModelId> {
+    let Actor::Agent { model, .. } = actor else {
+        return None;
+    };
+    let model = crate::remote_ui::sanitize_terminal_text(&model.0);
+    (!model.trim().is_empty()).then_some(ModelId(model))
+}
+
 /// Fold one durable event into run / transcript / approval state. The event's
 /// `occurred_at` rides along to `push_entry`, which timestamps the transcript
 /// entry it produces — this is what the transcript's turn-header clocks read.
@@ -2047,11 +2083,15 @@ fn apply_event(state: &mut AppState, event: SessionEvent) {
         ..
     } = event;
 
-    // Learn the serving model from any agent-authored event.
-    if let Actor::Agent { run_id, model, .. } = &actor {
-        let (rid, model) = (*run_id, model.clone());
-        if let Some(run) = state.run_mut(rid) {
-            run.model = Some(model);
+    // Learn the serving model from agent-authored events, but only when the
+    // actor actually names one: an empty actor model must not blank the
+    // telemetry strip, break model-card lookup, or erase the run-level model
+    // context the transcript headers resolve unattributed replies against.
+    if let Some(model) = response_model(&actor) {
+        if let Actor::Agent { run_id, .. } = &actor {
+            if let Some(run) = state.run_mut(*run_id) {
+                run.model = Some(model);
+            }
         }
     }
 
@@ -2200,15 +2240,16 @@ fn apply_event(state: &mut AppState, event: SessionEvent) {
             text,
             thought,
         } => {
+            let model = response_model(&actor);
             if let Some(run) = state.run_mut(run_id) {
                 // Reasoning coalesces into its own folded entry rather than the
                 // speech tail. Both still mark the run as streaming: the model
                 // IS producing output either way, and showing Idle while
                 // reasoning arrives would read as a stall.
                 if thought {
-                    AppState::append_reasoning_text(run, &text, at);
+                    AppState::append_reasoning_text(run, &text, model, at);
                 } else {
-                    AppState::append_model_text(run, &text, at);
+                    AppState::append_model_text(run, &text, model, at);
                 }
                 run.activity = RunActivity::Streaming;
             }
@@ -2340,6 +2381,12 @@ fn apply_event(state: &mut AppState, event: SessionEvent) {
                         card.args_digest = Some(args_digest);
                         card.label = label;
                         if card.status != ToolStatus::Completed {
+                            card.status = ToolStatus::Running;
+                        } else {
+                            // An ACP tool re-invoked under the same name is a
+                            // NEW run of that tool: the previous invocation's
+                            // preview and success mark must not survive.
+                            card.output_preview = None;
                             card.status = ToolStatus::Running;
                         }
                     }
@@ -2881,6 +2928,9 @@ fn finish_tool_card(
     }
     card.status = ToolStatus::Completed;
     card.outcome = Some(outcome);
+    if card.artifact != artifact {
+        card.output_preview = None;
+    }
     card.artifact = artifact;
 }
 
@@ -3010,7 +3060,13 @@ fn terminalize_open_tool_cards(run: &mut RunView, disposition: &RunDisposition) 
 fn tool_matches_action(tool: &str, action: &ProposedAction) -> bool {
     match action {
         ProposedAction::ReadFiles { .. } => {
-            matches!(tool, "workspace.read_file" | "workspace.search")
+            matches!(
+                tool,
+                "workspace.read_file"
+                    | "workspace.search"
+                    | "workspace.list_directory"
+                    | "artifact.read"
+            )
         }
         ProposedAction::WritePatch { .. } => matches!(
             tool,
@@ -3483,7 +3539,12 @@ fn nav(state: &mut AppState, delta: i32) {
             ref query,
             ref mut selected,
         } => {
-            let indices = filter_models(&state.models, query);
+            let indices = filter_run_models(
+                &state.models,
+                query,
+                state.default_mode,
+                state.hosted_critique.is_some(),
+            );
             step(selected, indices.len(), delta);
             // Keep `selected_model` resolved to the same card the filtered
             // cursor points at, so `focused_model()` (the detail panel, and
@@ -3686,7 +3747,12 @@ fn nav_to_edge(state: &mut AppState, last: bool) {
             *selected = edge(state.session_library.len());
         }
         Overlay::ModelPicker { query, selected } => {
-            let indices = filter_models(&state.models, query);
+            let indices = filter_run_models(
+                &state.models,
+                query,
+                state.default_mode,
+                state.hosted_critique.is_some(),
+            );
             *selected = edge(indices.len());
             state.selected_model = indices.get(*selected).copied().unwrap_or(0);
         }
@@ -4090,6 +4156,7 @@ fn expand_selected(state: &mut AppState) {
             }
         }
     }
+    crate::tool_output::request_selected(state);
 }
 
 fn focused_transcript_entry(state: &AppState) -> Option<(&RunView, &TranscriptEntry)> {
@@ -5609,6 +5676,10 @@ fn move_composer_cursor(state: &mut AppState, motion: CursorMove) {
     // The three prefilled prompts carry their own cursor; every other prompt
     // is append-only and ignores motion (the pinned contract).
     match &mut state.overlay {
+        Overlay::ModelContextEdit(edit) => {
+            edit.cursor = moved_cursor(&edit.buffer, edit.cursor, motion);
+            return;
+        }
         Overlay::SessionRename { buffer, cursor, .. }
         | Overlay::LearningEdit { buffer, cursor, .. }
         | Overlay::DocEdit { buffer, cursor, .. } => {
@@ -5729,7 +5800,17 @@ fn composer_down(state: &mut AppState) {
 }
 
 fn edit_prompt(state: &mut AppState, edit: &Edit) {
+    if matches!(&state.overlay, Overlay::ModelContextEdit(context) if state.model_context_saving.as_ref() == Some(&context.model_id))
+    {
+        return;
+    }
     match &mut state.overlay {
+        Overlay::ModelContextEdit(context) => {
+            splice(&mut context.buffer, &mut context.cursor, edit);
+            context.buffer = context.buffer.chars().take(64).collect();
+            context.cursor = context.cursor.min(context.buffer.len());
+            context.error = None;
+        }
         Overlay::Help => {
             append(&mut state.help_query, edit);
             state.help_query = state.help_query.chars().take(256).collect();
@@ -5861,10 +5942,15 @@ fn edit_prompt(state: &mut AppState, edit: &Edit) {
     // Keep `selected_model` resolved to the new top-of-filter card (mirrors
     // the reset above, against the full list — see `AppState::selected_model`).
     if let Overlay::ModelPicker { query, .. } = &state.overlay {
-        state.selected_model = filter_models(&state.models, query)
-            .first()
-            .copied()
-            .unwrap_or(0);
+        state.selected_model = filter_run_models(
+            &state.models,
+            query,
+            state.default_mode,
+            state.hosted_critique.is_some(),
+        )
+        .first()
+        .copied()
+        .unwrap_or(0);
     }
     // Same re-resolution for the provider picker (Task 8) — see
     // `AppState::selected_provider`.
@@ -6167,7 +6253,13 @@ fn begin_remove_selected(state: &mut AppState) {
     if let Overlay::ModelPicker { query, selected } = &state.overlay {
         let query = query.clone();
         let selected = *selected;
-        let Some(&idx) = filter_models(&state.models, &query).get(selected) else {
+        let Some(&idx) = filter_run_models(
+            &state.models,
+            &query,
+            state.default_mode,
+            state.hosted_critique.is_some(),
+        )
+        .get(selected) else {
             return;
         };
         let Some(card) = state.models.get(idx) else {
@@ -6562,6 +6654,10 @@ fn input_cancel(state: &mut AppState) {
                 ));
             }
         }
+        Overlay::ModelContextEdit(ref edit) => {
+            let edit = edit.clone();
+            crate::model_context::close(state, edit);
+        }
         Overlay::Backtrack(_) => {
             state.overlay = Overlay::None;
             state.backtrack_primed = false;
@@ -6672,7 +6768,7 @@ fn set_overlay_selected(state: &mut AppState, n: usize) {
             ref mut selected,
         } => {
             *selected = n;
-            let indices = filter_models(&state.models, query);
+            let indices = filter_run_models(&state.models, query, state.default_mode, state.hosted_critique.is_some());
             state.selected_model = indices.get(n).copied().unwrap_or(0);
         }
         Overlay::ProviderPicker {
@@ -7300,6 +7396,7 @@ fn submit_prompt(state: &mut AppState) {
         }
         // `mem::take` already closed the palette (left `None`); run the
         // highlighted command, which may open its own overlay.
+        Overlay::ModelContextEdit(edit) => crate::model_context::submit(state, edit),
         Overlay::Palette { query, selected } => {
             // The chosen command owns the flow from here, so `Esc` belongs to
             // whatever it opened rather than to the setup gate behind it.
@@ -7554,7 +7651,47 @@ fn submit_prompt(state: &mut AppState) {
         // showing. `mem::take` already closed the picker (left the overlay
         // `None`).
         Overlay::ModelPicker { query, selected } => {
-            if let Some(&idx) = filter_models(&state.models, &query).get(selected) {
+            if let Some(&idx) = filter_run_models(
+                &state.models,
+                &query,
+                state.default_mode,
+                state.hosted_critique.is_some(),
+            )
+            .get(selected)
+            {
+                if idx == HOSTED_AUTO_ROW {
+                    state.pending_model = Some(ModelId(HOSTED_AUTO_MODEL_ID.to_owned()));
+                    state.notice = Some((
+                        "Hosted Auto selected for your next run".into(),
+                        state.tick + 25,
+                    ));
+                    return;
+                }
+                if idx == HOSTED_CRITIQUE_ROW {
+                    use codypendent_protocol::ModelReadiness as Readiness;
+                    match state.hosted_critique.as_ref() {
+                        Some(Readiness::Ready { .. } | Readiness::Unverified { .. }) => {
+                            state.pending_model = Some(ModelId(HOSTED_CRITIQUE_MODEL_ID.into()));
+                            state.notice = Some((
+                                "Hosted Critique selected for your next run".into(),
+                                state.tick + 25,
+                            ));
+                        }
+                        readiness => {
+                            let detail = readiness
+                                .map(Readiness::detail)
+                                .filter(|detail| !detail.is_empty());
+                            state.notice = Some((
+                                detail
+                                    .unwrap_or("Hosted Critique readiness is unknown")
+                                    .to_owned(),
+                                state.tick + 40,
+                            ));
+                            state.overlay = Overlay::ModelPicker { query, selected };
+                        }
+                    }
+                    return;
+                }
                 if let Some(card) = state.models.get(idx) {
                     if let ModelReadiness::Unavailable(reason) = &card.readiness {
                         state.overlay = Overlay::ModelPicker { query, selected };
@@ -7654,6 +7791,15 @@ fn submit_prompt(state: &mut AppState) {
         Overlay::ModePicker { query, selected } => {
             if let Some(&idx) = filter_modes(&query).get(selected) {
                 let card = crate::state::MODE_CARDS[idx];
+                if card.mode != AgentMode::Build
+                    && state
+                        .pending_model
+                        .as_ref()
+                        .is_some_and(|id| id.0 == HOSTED_CRITIQUE_MODEL_ID)
+                {
+                    state.notice = Some(("Choose another model before leaving Build mode with Hosted Critique selected".into(), state.tick + 40));
+                    return;
+                }
                 state.default_mode = card.mode;
                 state.notice = Some((
                     format!("mode set to {} — applies to your next run", card.label),
@@ -7744,7 +7890,6 @@ fn submit_prompt(state: &mut AppState) {
             for block in &state.pasted_blocks {
                 text = text.replace(&block.marker, &block.text);
             }
-            state.pasted_blocks.clear();
 
             // An empty Enter with no runnable model opens setup — whether or
             // not a run exists. It used to require "no run at all", so after
@@ -7770,6 +7915,7 @@ fn submit_prompt(state: &mut AppState) {
                     state.notice = Some((format!("running shell: {cmd}"), state.tick + 25));
                     state.outbox.push(Intent::RunUserShell { command: cmd });
                 }
+                state.pasted_blocks.clear();
                 state.composer.clear();
                 state.composer_cursor = 0;
                 if let Some(run) = state.selected_run_mut() {
@@ -7802,6 +7948,7 @@ fn submit_prompt(state: &mut AppState) {
                         .outbox
                         .push(Intent::RememberMemory { text: memory_text });
                 }
+                state.pasted_blocks.clear();
                 state.composer.clear();
                 state.composer_cursor = 0;
                 if let Some(run) = state.selected_run_mut() {
@@ -7870,6 +8017,7 @@ fn submit_prompt(state: &mut AppState) {
                     });
                 }
             }
+            state.pasted_blocks.clear();
             state.composer.clear();
             state.composer_cursor = 0;
             // Snap the conversation back to the latest so the reply is in view.
@@ -8238,7 +8386,13 @@ fn begin_verify_key(state: &mut AppState) {
         // work here too — the only other way to verify was to leave for
         // `/keys` and find the same row again.
         Overlay::ModelPicker { query, selected } => {
-            let Some(&idx) = filter_models(&state.models, query).get(*selected) else {
+            let Some(&idx) = filter_run_models(
+                &state.models,
+                query,
+                state.default_mode,
+                state.hosted_critique.is_some(),
+            )
+            .get(*selected) else {
                 return;
             };
             idx
@@ -8653,6 +8807,7 @@ fn parse_council_result_query(query: &str) -> Option<Option<String>> {
 /// Catalogue refreshes may reorder rows while a picker is open. Keep focus on
 /// the provider's stable identity, including the onboarding lane's filter.
 fn replace_provider_catalog(state: &mut AppState, providers: Vec<crate::state::ProviderCard>) {
+    state.provider_catalog_status = crate::state::ProviderCatalogStatus::Idle;
     let (indices, selected) = match &state.overlay {
         Overlay::ProviderPicker { query, selected } => {
             (filter_providers(&state.providers, query), *selected)
@@ -8714,6 +8869,12 @@ fn run_palette_command(state: &mut AppState, command: crate::palette::PaletteCom
         }
         PaletteCommand::SessionLibrary => open_session_library(state),
         PaletteCommand::Issues => state.overlay = Overlay::Issues,
+        PaletteCommand::ApprovalAuto => {
+            set_approval_mode(state, crate::state::ApprovalMode::Auto);
+        }
+        PaletteCommand::ApprovalAsk => {
+            set_approval_mode(state, crate::state::ApprovalMode::Ask);
+        }
         PaletteCommand::Setup => open_onboard(state),
         PaletteCommand::NewRun => state.overlay = Overlay::NewRun(String::new()),
         PaletteCommand::Context => state.overlay = Overlay::Context,
@@ -8760,6 +8921,7 @@ fn run_palette_command(state: &mut AppState, command: crate::palette::PaletteCom
                 selected: 0,
             };
         }
+        PaletteCommand::ModelContext => crate::model_context::begin(state),
         PaletteCommand::Provider => {
             state.selected_provider = 0;
             state.overlay = Overlay::ProviderPicker {
@@ -8861,8 +9023,53 @@ fn run_palette_command(state: &mut AppState, command: crate::palette::PaletteCom
     }
 }
 
-/// Ask the harness to seed and subscribe the focused document. The intent is a
-/// no-op when the Docs projection is empty and is idempotent in the harness.
+fn set_approval_mode(state: &mut AppState, mode: crate::state::ApprovalMode) {
+    // Deliberately leaves any open overlay alone: the aliases are composer
+    // commands (see `map_accessible_input`), and a settings write must never
+    // discard an editor buffer or wizard behind the caller's back.
+    if state.approval_mode_pending {
+        state.notice = Some((
+            "approval settings are updating; try again shortly".to_owned(),
+            state.tick + 25,
+        ));
+        return;
+    }
+    state.outbox.push(Intent::SetApprovalMode { mode });
+}
+
+fn approval_mode_loaded(
+    state: &mut AppState,
+    result: Result<crate::state::ApprovalMode, String>,
+    requested: Option<crate::state::ApprovalMode>,
+) {
+    state.approval_mode_pending = false;
+    match result {
+        Ok(mode) => {
+            state.approval_mode = Some(mode);
+            if let Some(requested) = requested {
+                let message = if requested != mode {
+                    format!(
+                        "{} saved; this repository requires {} for new runs",
+                        requested.label(),
+                        mode.label()
+                    )
+                } else {
+                    format!("{} approvals for new runs", mode.label())
+                };
+                state.notice = Some((message, state.tick + 50));
+            }
+        }
+        Err(error) => {
+            state.approval_mode = None;
+            reduce(
+                state,
+                Action::Issue(format!("approval settings unavailable: {error}")),
+            );
+        }
+    }
+}
+
+/// Ask the harness to seed and subscribe the focused document.
 fn watch_focused_doc(state: &mut AppState) {
     if let Some(document_id) = state.focused_doc().map(|doc| doc.document_id) {
         state.outbox.push(Intent::WatchDocument { document_id });
@@ -14283,8 +14490,10 @@ mod tests {
         reduce(&mut state, Action::SelectLast);
         assert!(matches!(
             state.overlay,
-            Overlay::ModelPicker { selected: 29, .. }
+            Overlay::ModelPicker { selected: 30, .. }
         ));
+        assert_eq!(state.selected_model, HOSTED_AUTO_ROW);
+        reduce(&mut state, Action::SelectPrev);
         assert_eq!(state.selected_model, 29);
 
         reduce(&mut state, Action::SelectFirst);
@@ -14293,6 +14502,111 @@ mod tests {
             Overlay::ModelPicker { selected: 0, .. }
         ));
         assert_eq!(state.selected_model, 0);
+    }
+
+    #[test]
+    fn model_picker_stages_hosted_auto_for_new_runs_and_leaves_manual_pins_available() {
+        let mut state = AppState::new();
+        state.models = vec![model_card("codex-pinned", "openai-compatible")];
+        open_model_picker(&mut state);
+        for character in "Hosted Auto".chars() {
+            reduce(&mut state, Action::InputChar(character));
+        }
+        assert!(crate::accessible::accessible_snapshot(&state)
+            .contains("Hosted Auto; Route by task difficulty"));
+        assert!(state.focused_model().is_none());
+        reduce(&mut state, Action::InputSubmit);
+        let hosted_auto = ModelId(HOSTED_AUTO_MODEL_ID.to_owned());
+        assert_eq!(state.pending_model, Some(hosted_auto.clone()));
+        assert_eq!(state.models.len(), 1);
+
+        reduce(&mut state, Action::NewRun);
+        for character in "fix the test".chars() {
+            reduce(&mut state, Action::InputChar(character));
+        }
+        reduce(&mut state, Action::InputSubmit);
+        assert_eq!(
+            state.drain_outbox(),
+            vec![Intent::StartRun {
+                objective: "fix the test".into(),
+                mode: AgentMode::Build,
+                model: Some(hosted_auto.clone()),
+            }]
+        );
+
+        let run_id = RunId::new();
+        reduce(
+            &mut state,
+            system_ev(EventBody::RunStarted {
+                run_id,
+                objective: "fix the test".into(),
+                mode: AgentMode::Build,
+            }),
+        );
+        reduce(
+            &mut state,
+            system_ev(EventBody::RunCompleted {
+                run_id,
+                disposition: RunDisposition::Completed { summary: None },
+                chronicle: artifact(),
+            }),
+        );
+        for character in "follow up".chars() {
+            reduce(&mut state, Action::InputChar(character));
+        }
+        reduce(&mut state, Action::InputSubmit);
+        assert_eq!(
+            state.drain_outbox(),
+            vec![Intent::SubmitUserInput {
+                text: "follow up".into(),
+                mode: AgentMode::Build,
+                model: Some(hosted_auto),
+            }]
+        );
+
+        open_model_picker(&mut state);
+        reduce(&mut state, Action::InputSubmit);
+        assert_eq!(state.pending_model, Some(ModelId("codex-pinned".into())));
+    }
+
+    #[test]
+    fn model_picker_stages_hosted_critique_when_configured_for_build() {
+        let mut state = AppState::new();
+        state.models = vec![model_card("codex-pinned", "openai-compatible")];
+        open_model_picker(&mut state);
+        assert!(!crate::accessible::accessible_snapshot(&state).contains("Hosted Critique"));
+        state.hosted_critique = Some(codypendent_protocol::ModelReadiness::Unavailable {
+            detail: "Critic credential is unavailable".into(),
+            error: None,
+        });
+        for character in "Hosted Critique".chars() {
+            reduce(&mut state, Action::InputChar(character));
+        }
+        assert!(crate::accessible::accessible_snapshot(&state)
+            .contains("Critic credential is unavailable"));
+        reduce(&mut state, Action::InputSubmit);
+        assert!(state.pending_model.is_none());
+        state.hosted_critique = Some(codypendent_protocol::ModelReadiness::Unverified {
+            detail: "Configured".into(),
+        });
+        reduce(&mut state, Action::InputSubmit);
+        assert_eq!(
+            state.pending_model,
+            Some(ModelId(HOSTED_CRITIQUE_MODEL_ID.into()))
+        );
+        reduce(&mut state, Action::NewRun);
+        for character in "fix the test".chars() {
+            reduce(&mut state, Action::InputChar(character));
+        }
+        reduce(&mut state, Action::InputSubmit);
+        assert_eq!(
+            state.drain_outbox(),
+            vec![Intent::StartRun {
+                objective: "fix the test".into(),
+                mode: AgentMode::Build,
+                model: Some(ModelId(HOSTED_CRITIQUE_MODEL_ID.into())),
+            }]
+        );
     }
 
     #[test]
@@ -15039,7 +15353,12 @@ mod tests {
             Some("hosted-gpt")
         );
 
+        reduce(&mut s, Action::SelectNext);
+        assert_eq!(s.selected_model, HOSTED_AUTO_ROW);
+        assert!(s.focused_model().is_none());
         reduce(&mut s, Action::SelectNext); // clamps at the end
+        assert_eq!(s.selected_model, HOSTED_AUTO_ROW);
+        reduce(&mut s, Action::SelectPrev);
         assert_eq!(s.selected_model, 1);
         reduce(&mut s, Action::SelectPrev);
         assert_eq!(s.selected_model, 0);

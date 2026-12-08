@@ -49,6 +49,20 @@ pub fn builtin_tools() -> Vec<RegistryItem> {
             vec![CapabilityRequest::FilesystemRead(REPOSITORY_ROOT.into())],
         ),
         tool(
+            "workspace.list_directory",
+            "List bounded visible directory entries without running a command or following symlinks.",
+            &["list files", "inspect directory", "find project folders"],
+            &["directory", "folder", "list", "files", "entries"],
+            vec![CapabilityRequest::FilesystemRead(REPOSITORY_ROOT.into())],
+        ),
+        tool(
+            "artifact.read",
+            "Read a bounded byte page of session-visible stored tool output; continue truncated logs without rerunning commands.",
+            &["read stored output", "inspect truncated output", "page through a log"],
+            &["artifact", "output", "log", "truncated", "page", "offset"],
+            vec![],
+        ),
+        tool(
             "workspace.search",
             "Search the granted scope with ripgrep, returning typed file/line matches.",
             &[
@@ -435,6 +449,17 @@ pub fn builtin_tools() -> Vec<RegistryItem> {
         // this", "wire this route to its handler") shares almost no lexical
         // surface with that, which is how a dispatchable family stays
         // unadvertised — the same gap round 3 found for `docs.*`.
+        tool(
+            "graph.project",
+            "Explore the current checkout by directory, file role and source-backed relationships. Return a bounded project overview or a page of files and their evidence.",
+            &[
+                "understand the project structure",
+                "find the entry points, tests and build manifests",
+                "show how this file fits into the codebase",
+            ],
+            &["project", "architecture", "graph", "ontology", "files", "entry points", "manifests", "tests"],
+            vec![CapabilityRequest::FilesystemRead(WORKTREE_ROOT.into())],
+        ),
         tool(
             "graph.callers_of",
             "List the symbols that call a function, method, or type, from the code graph.",

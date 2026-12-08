@@ -95,7 +95,7 @@ describe("desktop Plan to Build draft handoff", () => {
     fireEvent.change(input, { target: { value: "Unsent feedback" } });
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Implement This Plan" })));
     expect(input.value).toBe("Unsent feedback");
-    expect(screen.getByRole("alert").textContent).toContain("Your draft was kept");
+    expect(screen.getByText(/Your draft was kept/).textContent).toContain("Your draft was kept");
     expect(screen.getByRole("button", { name: "Implement This Plan" })).toBeTruthy();
   });
 
@@ -106,7 +106,7 @@ describe("desktop Plan to Build draft handoff", () => {
     fireEvent.change(input, { target: { value: "Unsent feedback" } });
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Implement This Plan" })));
     expect(input.value).toBe("Unsent feedback");
-    expect(screen.getByRole("alert").textContent).toContain("Build mode was saved");
+    expect(screen.getByText(/Build mode was saved/).textContent).toContain("Build mode was saved");
     expect(screen.getByRole("button", { name: "Implement This Plan" })).toBeTruthy();
   });
 

@@ -45,6 +45,8 @@ export type ModelRow = {
   provider_id: string | null;
   /** `null` is unknown. Render it as unknown; never as 0. */
   context_tokens: number | null;
+  /** The native transport can apply a per-run local context setting. */
+  context_editable?: boolean;
   key: KeyStatus;
 };
 
@@ -58,6 +60,7 @@ export type ModelsView = {
   configured: boolean;
   warnings: string[];
   pinned: string | null;
+  hosted_critique?: { state: "ready" | "unverified" | "unavailable" | "unknown"; detail?: string };
 };
 
 export type DetectedProvider = {
@@ -169,11 +172,17 @@ export type RunDefaults = {
   model: string | null;
 };
 
+export type ApprovalMode = "auto" | "ask";
+export type ApprovalSettings = { mode: ApprovalMode; reviewer_model: string | null };
+
 /**
  * The commands themselves. An interface rather than bare functions so a test
  * can substitute one without a Tauri shell — the components take it as a prop.
  */
 export interface LocalConfigClient {
+  approvalSettings?(sessionId?: string | null): Promise<ApprovalSettings>;
+  setApprovalMode?(mode: ApprovalMode): Promise<void>;
+  setModelContext?(modelId: string, contextTokens: number): Promise<number>;
   discoverModels?(preferAvailable?: boolean): Promise<ModelDiscovery>;
   listModels(): Promise<ModelsView>;
   setRunModel(model: string | null): Promise<void>;
@@ -213,6 +222,9 @@ export interface LocalConfigClient {
  * reply is `void`.
  */
 export const localConfigClient: LocalConfigClient = {
+  approvalSettings: sessionId => invoke<ApprovalSettings>("approval_settings", { sessionId: sessionId ?? null }),
+  setApprovalMode: (mode) => invoke<void>("set_approval_mode", { mode }),
+  setModelContext: (modelId, contextTokens) => invoke<number>("set_model_context", { modelId, contextTokens }),
   discoverModels: (preferAvailable = false) => invoke<ModelDiscovery>("discover_models", { preferAvailable }),
   listModels: () => invoke<ModelsView>("list_models"),
   setRunModel: (model) => invoke<void>("set_run_model", { model }),
