@@ -62,6 +62,9 @@ const UI_WORKER_CPU_SECONDS: u64 = 300;
 /// the clock above — the bound should end a runaway, not a long session.
 const UI_WORKER_OUTPUT_MB: u64 = 256;
 
+// V8 reserves address ranges independently of the resident memory it uses.
+const NODE_LINUX_ADDRESS_SPACE_HEADROOM_MB: u64 = 1024;
+
 /// The wall clock a `ui-component` worker runs under, given what its manifest
 /// declared.
 ///
@@ -1157,13 +1160,19 @@ impl UiWorkerSupervisor {
         // every file digest are checked again immediately before sandbox setup.
         launch.revalidate_package()?;
         let admission = self.try_admit(launch.memory_limit_mb)?;
+        let mut process_profile = launch.profile.clone();
+        if cfg!(target_os = "linux") {
+            process_profile.memory_mb = process_profile
+                .memory_mb
+                .saturating_add(NODE_LINUX_ADDRESS_SPACE_HEADROOM_MB);
+        }
         let spec = self
             .executor
-            .prepare_interactive(&launch.profile, &launch.command)?;
+            .prepare_interactive(&process_profile, &launch.command)?;
         let child = spawn_sandboxed(
             &spec,
             self.resource_launcher.as_deref(),
-            launch.memory_limit_mb,
+            process_profile.memory_mb,
             launch.cpu_limit_seconds,
         )?;
         let health = WorkerHealth {
@@ -1364,7 +1373,7 @@ fn trusted_launcher_file(path: &Path) -> bool {
 fn spawn_sandboxed(
     spec: &SandboxProcessSpec,
     resource_launcher: Option<&Path>,
-    memory_limit_mb: u64,
+    address_space_limit_mb: u64,
     cpu_limit_seconds: u64,
 ) -> Result<Child, UiWorkerError> {
     let Some((program, arguments)) = spec.argv().split_first() else {
@@ -1373,7 +1382,7 @@ fn spawn_sandboxed(
         ));
     };
     let resource_launcher = resource_launcher.ok_or(UiWorkerError::ResourceLauncherUnavailable)?;
-    let memory_bytes = memory_limit_mb.saturating_mul(1024 * 1024);
+    let memory_bytes = address_space_limit_mb.saturating_mul(1024 * 1024);
     let mut command = Command::new(resource_launcher);
     command
         .arg("--memory-bytes")
@@ -1613,6 +1622,32 @@ fn parse_ps_cpu_time(value: &str) -> Option<u64> {
 /// scan.
 type ProcessTable = HashMap<u32, (u64, u64)>;
 
+struct ProcUsage {
+    parent: u32,
+    group: u32,
+    rss_kib: u64,
+    cpu_seconds: u64,
+}
+
+fn proc_group_usage(processes: &HashMap<u32, ProcUsage>) -> ProcessTable {
+    let mut table = ProcessTable::new();
+    for process in processes.values() {
+        let mut groups = Vec::new();
+        // Bubblewrap keeps a parent in the original group and starts a new
+        // session for the sandbox. Include that child's usage in both groups.
+        let ancestors = std::iter::successors(Some(process), |entry| processes.get(&entry.parent));
+        for entry in ancestors.take(processes.len()) {
+            if !groups.contains(&entry.group) {
+                groups.push(entry.group);
+                let total = table.entry(entry.group).or_default();
+                total.0 = total.0.saturating_add(process.rss_kib);
+                total.1 = total.1.saturating_add(process.cpu_seconds);
+            }
+        }
+    }
+    table
+}
+
 /// Sampling failed. Carried as a plain marker rather than `std::io::Error` so a
 /// snapshot can be broadcast to every watcher; the watchers only need to know
 /// that accounting is gone, which is fail-closed on its own.
@@ -1635,7 +1670,7 @@ type ProcessSnapshot = Result<Arc<ProcessTable>, SamplingFailed>;
 /// 4 KiB on a 16 KiB-page kernel under-reports memory by 4x — an error in the
 /// direction that lets a worker over its limit keep running.
 fn sample_process_table_procfs() -> std::io::Result<ProcessTable> {
-    let mut table = ProcessTable::new();
+    let mut processes = HashMap::new();
     for entry in std::fs::read_dir("/proc")? {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
@@ -1653,7 +1688,10 @@ fn sample_process_table_procfs() -> std::io::Result<ProcessTable> {
         };
         let fields = rest.split_whitespace().collect::<Vec<_>>();
         let field = |one_based: usize| fields.get(one_based - 3).copied();
-        let Some(group) = field(5).and_then(|value| value.parse::<u32>().ok()) else {
+        let (Some(parent), Some(group)) = (
+            field(4).and_then(|value| value.parse::<u32>().ok()),
+            field(5).and_then(|value| value.parse::<u32>().ok()),
+        ) else {
             continue;
         };
         let (Some(utime), Some(stime)) = (
@@ -1679,11 +1717,17 @@ fn sample_process_table_procfs() -> std::io::Result<ProcessTable> {
                 })
             })
             .unwrap_or(0);
-        let slot = table.entry(group).or_insert((0, 0));
-        slot.0 = slot.0.saturating_add(rss_kib);
-        slot.1 = slot.1.saturating_add(cpu_seconds);
+        processes.insert(
+            pid,
+            ProcUsage {
+                parent,
+                group,
+                rss_kib,
+                cpu_seconds,
+            },
+        );
     }
-    Ok(table)
+    Ok(proc_group_usage(&processes))
 }
 
 /// Read the process table by running `ps` once.
@@ -3611,6 +3655,34 @@ targets = ["shared"]
             redacted,
             "Authorization:[REDACTED]\npassword=[REDACTED]\nnormal diagnostic"
         );
+    }
+
+    #[test]
+    fn proc_usage_includes_the_sandbox_session_once_in_its_launcher_group() {
+        let processes = [
+            (10, 1, 10, 1),
+            (11, 10, 10, 2),
+            (20, 11, 20, 3),
+            (21, 20, 20, 4),
+            (30, 1, 30, 5),
+        ]
+        .into_iter()
+        .map(|(pid, parent, group, usage)| {
+            (
+                pid,
+                ProcUsage {
+                    parent,
+                    group,
+                    rss_kib: usage,
+                    cpu_seconds: usage,
+                },
+            )
+        })
+        .collect();
+        let table = proc_group_usage(&processes);
+        assert_eq!(table[&10], (10, 10));
+        assert_eq!(table[&20], (7, 7));
+        assert_eq!(table[&30], (5, 5));
     }
 
     #[test]

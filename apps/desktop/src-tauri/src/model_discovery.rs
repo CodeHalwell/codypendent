@@ -281,29 +281,6 @@ fn chat_model(id: &str) -> bool {
         .any(|term| id.contains(term))
 }
 
-fn model_preference(model: &ModelConfig) -> (u8, u8, u8, String) {
-    let local = loopback_endpoint(&model.base_url);
-    let rank = if model.provider == "acp" {
-        0
-    } else if local {
-        1
-    } else {
-        2
-    };
-    let name = model.model.to_lowercase();
-    let coding = !["sonnet", "codex", "coder", "code", "flash", "mini"]
-        .iter()
-        .any(|term| name.contains(term));
-    let selected = model.provider == "acp"
-        && acp_registry::agent_model_from_coordinate(&model.model).is_some();
-    (
-        rank,
-        u8::from(selected),
-        u8::from(coding),
-        model.id.0.clone(),
-    )
-}
-
 fn same_model(a: &ModelConfig, b: &ModelConfig) -> bool {
     a.provider == b.provider
         && a.base_url.trim_end_matches('/') == b.base_url.trim_end_matches('/')
@@ -858,6 +835,29 @@ fn agent_discovery_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn model_preference(model: &ModelConfig) -> (u8, u8, u8, String) {
+        let local = loopback_endpoint(&model.base_url);
+        let rank = if model.provider == "acp" {
+            0
+        } else if local {
+            1
+        } else {
+            2
+        };
+        let name = model.model.to_lowercase();
+        let coding = !["sonnet", "codex", "coder", "code", "flash", "mini"]
+            .iter()
+            .any(|term| name.contains(term));
+        let selected = model.provider == "acp"
+            && acp_registry::agent_model_from_coordinate(&model.model).is_some();
+        (
+            rank,
+            u8::from(selected),
+            u8::from(coding),
+            model.id.0.clone(),
+        )
+    }
 
     fn endpoint_batch(id: &str) -> DiscoveryBatch {
         let model = config(&format!("{id}/chat"), &format!("{id}-chat"));
