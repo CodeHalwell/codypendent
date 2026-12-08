@@ -109,13 +109,16 @@ describe("desktop workflow library", () => {
   });
 
   it("retries an unacknowledged intent with the same key after JSON reformatting, without automatic replay", async () => {
-    const start = vi.fn<Start>().mockRejectedValueOnce(new Error("Lost receipt")).mockResolvedValue("accepted-run");
+    const receipt = deferred<string>();
+    const start = vi.fn<Start>().mockReturnValueOnce(receipt.promise).mockResolvedValue("accepted-run");
     render(<WorkflowLauncher transport={bridge(undefined, start)} repository="/repo" onStarted={vi.fn()} />);
     await select(); fill('{"a":1,"b":2}');
     fireEvent.click(screen.getByRole("button", { name: "Start Workflow" }));
-    await screen.findByRole("button", { name: "Retry Start" });
+    await act(async () => receipt.reject(new Error("Lost receipt")));
     expect(start).toHaveBeenCalledTimes(1);
-    expect(document.activeElement).toBe(screen.getByRole("alert"));
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("Lost receipt");
+    expect(document.activeElement).toBe(alert);
     fill('{ "b": 2, "a": 1 }');
     fireEvent.click(screen.getByRole("button", { name: "Retry Start" }));
     await screen.findByText("Workflow started: accepted-run");

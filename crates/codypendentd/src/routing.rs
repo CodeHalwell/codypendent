@@ -101,6 +101,8 @@ pub struct RoutingConfig {
     /// Absent (the default) falls through to the run's resolved model, and
     /// ultimately to `NoopExtractor` if neither resolves.
     pub memory_extraction_model: Option<ModelId>,
+    pub(crate) hosted_auto: Option<crate::hosted_auto::HostedAutoConfig>,
+    pub(crate) hosted_critique: Option<crate::hosted_critique::HostedCritiqueConfig>,
     /// Endpoints from the live `models.toml`, keyed by model id. `None` is used
     /// only by in-process callers/tests; a disk-loaded config always binds
     /// profiles to the endpoint that will actually execute the selected id.
@@ -119,6 +121,8 @@ impl Default for RoutingConfig {
             // enabling routing without a classification keeps work local.
             data_classification: DataClassification::Unknown,
             memory_extraction_model: None,
+            hosted_auto: None,
+            hosted_critique: None,
             active_endpoints: None,
             load_error: None,
         }
@@ -140,6 +144,8 @@ struct RoutingConfigFile {
     /// `memory_extraction_model = "cheap-local"` in `routing.toml` (D2, M3b).
     #[serde(default)]
     memory_extraction_model: Option<ModelId>,
+    hosted_auto: Option<crate::hosted_auto::HostedAutoConfig>,
+    hosted_critique: Option<crate::hosted_critique::HostedCritiqueConfig>,
 }
 
 impl RoutingConfig {
@@ -171,6 +177,8 @@ impl RoutingConfig {
                     .data_classification
                     .unwrap_or(DataClassification::Unknown),
                 memory_extraction_model: file.memory_extraction_model,
+                hosted_auto: file.hosted_auto,
+                hosted_critique: file.hosted_critique,
                 active_endpoints: Some(active_endpoints),
                 load_error: None,
             },
@@ -184,6 +192,35 @@ impl RoutingConfig {
             load_error: Some(error),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn hosted_critique_for(
+        &self,
+        objective: &str,
+    ) -> Result<&crate::hosted_critique::HostedCritiqueConfig, RoutingSeamError> {
+        if let Some(error) = &self.load_error {
+            return Err(RoutingSeamError::InvalidConfig(error.clone()));
+        }
+        let critique = self.hosted_critique.as_ref().ok_or_else(|| {
+            RoutingSeamError::Refused(
+                "Hosted Critique needs `[hosted_critique]` with `solver` and `critic` model IDs in routing.toml".into(),
+            )
+        })?;
+        self.hosted_gate("Hosted Critique", objective)?;
+        Ok(critique)
+    }
+
+    fn hosted_gate(&self, name: &str, objective: &str) -> Result<(), RoutingSeamError> {
+        let declared = self.data_classification;
+        let classification = derive_run_classification(None, objective)
+            .filter(|hint| hint.rank() > declared.rank())
+            .unwrap_or(declared);
+        if !self.policy.hosted_allows(classification) {
+            return Err(RoutingSeamError::Refused(format!(
+                "{name} cannot send {classification:?} data off-device. Check data_classification and the routing policy in routing.toml"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -313,6 +350,27 @@ pub struct RoutingCoordinator {
 }
 
 impl RoutingCoordinator {
+    pub(crate) fn hosted_auto(
+        &self,
+        objective: &str,
+    ) -> Result<&crate::hosted_auto::HostedAutoConfig, RoutingSeamError> {
+        self.ensure_valid_config()?;
+        let hosted = self.config.hosted_auto.as_ref().ok_or_else(|| {
+            RoutingSeamError::Refused(
+                "Hosted Auto needs `[hosted_auto]` with `primary` and `stronger` model IDs in routing.toml".into(),
+            )
+        })?;
+        self.config.hosted_gate("Hosted Auto", objective)?;
+        Ok(hosted)
+    }
+
+    pub(crate) fn hosted_critique(
+        &self,
+        objective: &str,
+    ) -> Result<&crate::hosted_critique::HostedCritiqueConfig, RoutingSeamError> {
+        self.config.hosted_critique_for(objective)
+    }
+
     /// Build a coordinator over `pool` with `config`.
     #[must_use]
     pub fn new(pool: SqlitePool, config: RoutingConfig) -> Self {

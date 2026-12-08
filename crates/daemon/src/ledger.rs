@@ -470,6 +470,10 @@ pub async fn append_run_terminal(
         });
     }
 
+    events.extend(
+        crate::approvals::expire_run_in_tx(&mut tx, session_id, *run_id, occurred_at).await?,
+    );
+
     let (sequence,): (i64,) = sqlx::query_as(
         "INSERT INTO events \
          (session_id, sequence, occurred_at, actor, body, causation_id, correlation_id, schema_version) \

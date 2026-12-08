@@ -8,7 +8,7 @@
 //! enforce is the one the tool table names: the worktree `cwd` must be inside
 //! the granted path scope and `git` must be in the command allow-list.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -19,6 +19,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use super::{ArtifactSink, CapabilityKind, ToolError, IN_MEMORY_CAP};
+
+#[path = "git_review.rs"]
+mod review;
 
 /// The program both Git tools require in the allow-list.
 const GIT: &str = "git";
@@ -131,46 +134,172 @@ impl GitDiff {
         sink: &dyn ArtifactSink,
         run_id: RunId,
     ) -> Result<GitDiffOutcome, ToolError> {
-        let cwd = guard(&input.cwd, path_scope, command_scope)?;
+        Self::execute_scoped(input, path_scope, path_scope, command_scope, sink, run_id).await
+    }
 
-        let mut command = Command::new(GIT);
-        command
-            .arg("-C")
-            .arg(&cwd)
-            .arg("--no-pager")
-            .arg("diff")
-            .current_dir(&cwd)
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        harden_git_env(&mut command);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(map_spawn)?;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let out_task = tokio::spawn(drain_capped(stdout, MAX_GIT_DIFF_BYTES));
-        let err_task = tokio::spawn(drain_capped(stderr, MAX_GIT_STDERR_BYTES));
-        let status = bounded_git(Self::NAME, child.wait()).await?;
-        let (stdout, stdout_over) = out_task.await.map_err(|error| {
-            ToolError::Other(anyhow::anyhow!("git stdout task failed: {error}"))
-        })??;
-        let (stderr, _stderr_over) = err_task.await.map_err(|error| {
-            ToolError::Other(anyhow::anyhow!("git stderr task failed: {error}"))
-        })??;
-        if stdout_over {
+    /// Run with a separate working-directory grant and filesystem read policy.
+    pub async fn execute_scoped(
+        input: &GitDiffInput,
+        worktree_scope: &PathScope,
+        read_scope: &PathScope,
+        command_scope: &CommandScope,
+        sink: &dyn ArtifactSink,
+        run_id: RunId,
+    ) -> Result<GitDiffOutcome, ToolError> {
+        let cwd = guard(&input.cwd, worktree_scope, command_scope)?;
+        let stdout = tracked_diff(&cwd, read_scope).await?;
+        Self::store_diff(stdout, sink, run_id).await
+    }
+
+    /// Capture a workflow's isolated worktree, including intent-to-add entries.
+    /// The repository and command grants are checked before its index is touched.
+    pub async fn capture_workflow(
+        input: &GitDiffInput,
+        worktree_scope: &PathScope,
+        read_scope: &PathScope,
+        command_scope: &CommandScope,
+        sink: &dyn ArtifactSink,
+        run_id: RunId,
+    ) -> Result<GitDiffOutcome, ToolError> {
+        let cwd = guard(&input.cwd, worktree_scope, command_scope)?;
+        let root = authorised_diff_root(&cwd, read_scope).await?;
+        if root != cwd {
+            return Err(ToolError::PartialDiffReadScope);
+        }
+        let mut add = git_in_worktree(&root);
+        add.args(["add", "--intent-to-add", "--", "."]);
+        capture_git(add, MAX_GIT_DIFF_BYTES, &[0]).await?;
+        Self::store_diff(render_tracked_diff(&root).await?, sink, run_id).await
+    }
+
+    pub(crate) async fn review(
+        input: &GitDiffInput,
+        write_scope: &PathScope,
+        read_scope: &PathScope,
+        command_scope: &CommandScope,
+        sink: &dyn ArtifactSink,
+        run_id: RunId,
+        created: &[PathBuf],
+    ) -> Result<(GitDiffOutcome, Vec<String>, Vec<String>), ToolError> {
+        let cwd = guard(&input.cwd, write_scope, command_scope)?;
+        let mut omissions = Vec::new();
+        let mut diff = match tracked_diff(&cwd, read_scope).await {
+            Ok(diff) => diff,
+            Err(error)
+                if created.is_empty() && !matches!(error, ToolError::PartialDiffReadScope) =>
+            {
+                return Err(error)
+            }
+            Err(error) => {
+                omissions.push(format!("tracked changes: {error}"));
+                Vec::new()
+            }
+        };
+        let names = match review::append_created(
+            &mut diff,
+            &cwd,
+            read_scope,
+            created,
+            &mut omissions,
+        )
+        .await
+        {
+            Ok(names) => names,
+            Err(error) => {
+                omissions.push(format!("could not enumerate created files: {error}"));
+                Vec::new()
+            }
+        };
+        Ok((
+            Self::store_diff(diff, sink, run_id).await?,
+            names,
+            omissions,
+        ))
+    }
+
+    pub(crate) async fn critique_tree(
+        input: &GitDiffInput,
+        write_scope: &PathScope,
+        read_scope: &PathScope,
+        command_scope: &CommandScope,
+    ) -> Result<(String, String), ToolError> {
+        let root = critique_root(input, write_scope, read_scope, command_scope).await?;
+        let mut head = git_in_worktree(&root);
+        head.args(["rev-parse", "--verify", "HEAD"]);
+        let base = critique_object_id(capture_git(head, 128, &[0]).await?)?;
+        let temporary = tempfile::tempdir()?;
+        let index = temporary.path().join("index");
+        let private_git = || {
+            let mut git = git_in_worktree(&root);
+            git.args([
+                "-c",
+                &format!("core.hooksPath={}", temporary.path().display()),
+            ]);
+            git
+        };
+        let mut init = private_git();
+        init.args(["read-tree", &base]);
+        capture_git_with_index(init, &index, 4096).await?;
+        reject_critique_filters(&root, &index).await?;
+        let mut tracked = private_git();
+        tracked.args(["add", "-u", "--", "."]);
+        capture_git_with_index(tracked, &index, 4096).await?;
+        let mut add = private_git();
+        add.args([
+            "add",
+            "-A",
+            "--",
+            ".",
+            ":(exclude,glob)**/*.pyc",
+            ":(exclude,glob)**/*.pyo",
+        ]);
+        capture_git_with_index(add, &index, 4096).await?;
+        let mut write = private_git();
+        write.arg("write-tree");
+        let tree = critique_object_id(capture_git_with_index(write, &index, 128).await?)?;
+        let mut listing = git_in_worktree(&root);
+        listing.args(["ls-tree", "-r", "-z", &tree]);
+        if capture_git(listing, MAX_GIT_DIFF_BYTES, &[0])
+            .await?
+            .split(|byte| *byte == 0)
+            .any(|entry| entry.starts_with(b"160000 "))
+        {
             return Err(ToolError::Other(anyhow::anyhow!(
-                "git diff exceeded the {}-byte safety limit",
-                MAX_GIT_DIFF_BYTES
+                "Critique cannot snapshot a repository with Git links"
             )));
         }
+        Ok((base, tree))
+    }
 
-        if !status.success() {
-            let stderr = String::from_utf8_lossy(&stderr).into_owned();
-            return Err(ToolError::Other(anyhow::anyhow!(
-                "git diff failed: {}",
-                stderr.trim()
-            )));
-        }
+    pub(crate) async fn critique_patch(
+        input: &GitDiffInput,
+        write_scope: &PathScope,
+        read_scope: &PathScope,
+        command_scope: &CommandScope,
+        objects: (&str, &str),
+        limit: usize,
+    ) -> Result<Vec<u8>, ToolError> {
+        let root = critique_root(input, write_scope, read_scope, command_scope).await?;
+        let mut diff = git_in_worktree(&root);
+        diff.args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--binary",
+            "--full-index",
+            "--no-renames",
+            objects.0,
+            objects.1,
+            "--",
+        ]);
+        capture_git(diff, limit, &[0]).await
+    }
 
+    async fn store_diff(
+        stdout: Vec<u8>,
+        sink: &dyn ArtifactSink,
+        run_id: RunId,
+    ) -> Result<GitDiffOutcome, ToolError> {
         let is_empty = stdout.is_empty();
         let artifact = if is_empty {
             None
@@ -204,6 +333,199 @@ impl GitDiff {
     }
 }
 
+async fn critique_root(
+    input: &GitDiffInput,
+    write_scope: &PathScope,
+    read_scope: &PathScope,
+    command_scope: &CommandScope,
+) -> Result<PathBuf, ToolError> {
+    let cwd = guard(&input.cwd, write_scope, command_scope)?;
+    let root = authorised_diff_root(&cwd, read_scope).await?;
+    if cwd != root {
+        return Err(ToolError::PartialDiffReadScope);
+    }
+    Ok(root)
+}
+
+async fn reject_critique_filters(root: &Path, index: &Path) -> Result<(), ToolError> {
+    let mut list = git_in_worktree(root);
+    list.args([
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ]);
+    let paths = capture_git_with_index(list, index, MAX_GIT_DIFF_BYTES).await?;
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut check = git_in_worktree(root);
+    check.args(["check-attr", "--stdin", "-z", "filter"]);
+    let attributes =
+        capture_git_inner(check, MAX_GIT_DIFF_BYTES, &[0], Some(index), Some(paths)).await?;
+    let attributes: Vec<_> = attributes.split(|byte| *byte == 0).collect();
+    if attributes
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .any(|record| !matches!(record[2], b"unspecified" | b"unset" | b"set"))
+    {
+        return Err(ToolError::Other(anyhow::anyhow!(
+            "Critique cannot snapshot a candidate that uses Git content filters"
+        )));
+    }
+    Ok(())
+}
+
+fn critique_object_id(output: Vec<u8>) -> Result<String, ToolError> {
+    let value = String::from_utf8(output).map_err(|_| {
+        ToolError::Other(anyhow::anyhow!(
+            "Git returned an invalid candidate identity"
+        ))
+    })?;
+    let value = value.trim();
+    if matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(value.to_owned());
+    }
+    Err(ToolError::Other(anyhow::anyhow!(
+        "Git returned an invalid candidate identity"
+    )))
+}
+
+async fn worktree_root(cwd: &Path) -> Result<PathBuf, ToolError> {
+    let mut command = Command::new(GIT);
+    command
+        .current_dir(cwd)
+        .args(["-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"]);
+    let bytes = capture_git(command, 64 * 1024, &[0]).await?;
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    #[cfg(unix)]
+    let path = Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes));
+    #[cfg(not(unix))]
+    let path = Path::new(std::str::from_utf8(bytes).map_err(|_| ToolError::PartialDiffReadScope)?);
+    if !path.is_absolute() {
+        return Err(ToolError::PartialDiffReadScope);
+    }
+    Ok(tokio::fs::canonicalize(path).await?)
+}
+
+async fn tracked_diff(cwd: &Path, read_scope: &PathScope) -> Result<Vec<u8>, ToolError> {
+    render_tracked_diff(&authorised_diff_root(cwd, read_scope).await?).await
+}
+
+async fn authorised_diff_root(cwd: &Path, read_scope: &PathScope) -> Result<PathBuf, ToolError> {
+    let root = worktree_root(cwd).await?;
+    let metadata = root.join(".git");
+    // Rename detection examines both endpoints. Filtering a denied endpoint
+    // with a pathspec would publish the other as an addition or deletion.
+    if !cwd.starts_with(&root)
+        || !read_scope.allows(&root)
+        || read_scope
+            .deny
+            .iter()
+            .any(|path| path.starts_with(&root) && !path.starts_with(&metadata))
+    {
+        return Err(ToolError::PartialDiffReadScope);
+    }
+    Ok(root)
+}
+
+fn git_in_worktree(root: &Path) -> Command {
+    let mut command = Command::new(GIT);
+    command
+        .arg("-C")
+        .arg(root)
+        .arg("--work-tree")
+        .arg(root)
+        .args(["-c", "core.fsmonitor=false", "--no-pager"])
+        .current_dir(root);
+    command
+}
+
+async fn render_tracked_diff(root: &Path) -> Result<Vec<u8>, ToolError> {
+    let mut command = git_in_worktree(root);
+    command.args([
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--submodule=short",
+    ]);
+    capture_git(command, MAX_GIT_DIFF_BYTES, &[0]).await
+}
+
+async fn capture_git(
+    command: Command,
+    cap: usize,
+    allowed_codes: &[i32],
+) -> Result<Vec<u8>, ToolError> {
+    capture_git_inner(command, cap, allowed_codes, None, None).await
+}
+
+async fn capture_git_with_index(
+    command: Command,
+    index: &Path,
+    cap: usize,
+) -> Result<Vec<u8>, ToolError> {
+    capture_git_inner(command, cap, &[0], Some(index), None).await
+}
+
+async fn capture_git_inner(
+    mut command: Command,
+    cap: usize,
+    allowed_codes: &[i32],
+    index: Option<&Path>,
+    input: Option<Vec<u8>>,
+) -> Result<Vec<u8>, ToolError> {
+    harden_git_env(&mut command);
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    let mut child = command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(map_spawn)?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdin = child.stdin.take();
+    let (status, (data, overflow), (stderr, _), ()) = bounded_git(GitDiff::NAME, async {
+        tokio::try_join!(
+            child.wait(),
+            drain_capped(stdout, cap),
+            drain_capped(stderr, MAX_GIT_STDERR_BYTES),
+            async move {
+                if let (Some(mut stdin), Some(input)) = (stdin, input) {
+                    stdin.write_all(&input).await?;
+                }
+                Ok(())
+            },
+        )
+    })
+    .await?;
+    if !status
+        .code()
+        .is_some_and(|code| allowed_codes.contains(&code))
+    {
+        return Err(ToolError::Other(anyhow::anyhow!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        )));
+    }
+    if overflow {
+        return Err(ToolError::Other(anyhow::anyhow!(
+            "git diff exceeded the {cap}-byte safety limit"
+        )));
+    }
+    Ok(data)
+}
+
 async fn drain_capped<R: AsyncRead + Unpin>(
     reader: Option<R>,
     cap: usize,
@@ -212,7 +534,7 @@ async fn drain_capped<R: AsyncRead + Unpin>(
         return Ok((Vec::new(), false));
     };
     let mut retained = Vec::new();
-    let mut chunk = [0u8; 8192];
+    let mut chunk = vec![0u8; 8192];
     let mut overflow = false;
     loop {
         let read = reader.read(&mut chunk).await?;
@@ -241,6 +563,8 @@ pub struct ApplyPatchInput {
 pub struct ApplyPatchOutcome {
     /// Always `true` on success (the error path carries the refusal).
     pub applied: bool,
+    /// In-scope destination paths which were absent immediately before applying.
+    pub created_files: Vec<PathBuf>,
 }
 
 /// The `git.apply_patch` tool.
@@ -281,12 +605,14 @@ impl ApplyPatch {
         let cwd = guard(&input.cwd, path_scope, command_scope)?;
 
         // Dry run first — refuse before touching the worktree.
-        let check = run_git_apply(&cwd, &["apply", "--check"], &input.patch).await?;
+        let check =
+            run_git_apply(&cwd, &["apply", "--check", "--numstat", "-z"], &input.patch).await?;
         if !check.status.success() {
             let stderr = String::from_utf8_lossy(&check.stderr).into_owned();
             return Err(ToolError::PatchDoesNotApply(stderr.trim().to_string()));
         }
 
+        let created_files = review::new_patch_destinations(&cwd, path_scope, &check.stdout).await;
         // Real apply.
         let applied = run_git_apply(&cwd, &["apply"], &input.patch).await?;
         if !applied.status.success() {
@@ -294,7 +620,10 @@ impl ApplyPatch {
             return Err(ToolError::PatchDoesNotApply(stderr.trim().to_string()));
         }
 
-        Ok(ApplyPatchOutcome { applied: true })
+        Ok(ApplyPatchOutcome {
+            applied: true,
+            created_files,
+        })
     }
 }
 
@@ -343,6 +672,20 @@ fn harden_git_env(command: &mut Command) {
         "GIT_PAGER",
         "GIT_EDITOR",
         "GIT_ASKPASS",
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_GRAFT_FILE",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_NAMESPACE",
         // The whole injected-config family: the deprecated GIT_CONFIG plus the
         // modern GIT_CONFIG_GLOBAL/SYSTEM overrides and GIT_CONFIG_COUNT/
         // KEY_n/VALUE_n parameter injection — any of these can point diff/apply
@@ -358,6 +701,7 @@ fn harden_git_env(command: &mut Command) {
     // count disables the whole set without enumerating n.
     command.env_remove("GIT_CONFIG_COUNT");
     command.env("GIT_TERMINAL_PROMPT", "0");
+    command.env("GIT_OPTIONAL_LOCKS", "0");
 }
 
 /// Map a spawn failure, distinguishing a missing `git` binary.

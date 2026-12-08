@@ -43,6 +43,23 @@ pub enum ApprovalAction {
     Deny,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalMode {
+    #[default]
+    Auto,
+    Ask,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalSettings {
+    #[serde(default)]
+    pub mode: ApprovalMode,
+    #[serde(default)]
+    pub reviewer_model: Option<String>,
+}
+
 impl ApprovalAction {
     fn rank(self) -> u8 {
         match self {
@@ -71,6 +88,7 @@ impl ApprovalAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MergedPolicy {
     pub schema_version: u32,
+    pub approvals: ApprovalSettings,
     pub fs_read: Vec<String>,
     pub fs_write: Vec<String>,
     pub fs_deny: Vec<String>,
@@ -100,6 +118,7 @@ impl MergedPolicy {
     pub fn builtin_defaults() -> Self {
         Self {
             schema_version: 1,
+            approvals: ApprovalSettings::default(),
             fs_read: vec!["$REPOSITORY".to_string()],
             fs_write: vec!["$WORKTREE".to_string()],
             fs_deny: vec![
@@ -156,6 +175,9 @@ impl MergedPolicy {
     /// broader layers already granted, never add a program, root, endpoint,
     /// or relax an approval disposition.
     pub fn apply_untrusted_overlay(&mut self, raw: &RawPolicy) {
+        if raw.approvals.as_ref().and_then(|approval| approval.mode) == Some(ApprovalMode::Ask) {
+            self.approvals.mode = ApprovalMode::Ask;
+        }
         if let Some(schema_version) = raw.schema_version {
             self.schema_version = schema_version;
         }
@@ -254,6 +276,14 @@ impl MergedPolicy {
     /// layer (PF4) — the untrusted repo-local layer stays on
     /// [`Self::apply_untrusted_overlay`].
     pub fn apply_trusted_overlay(&mut self, raw: &RawPolicy) {
+        if let Some(approvals) = &raw.approvals {
+            if let Some(mode) = approvals.mode {
+                self.approvals.mode = mode;
+            }
+            if let Some(model) = &approvals.reviewer_model {
+                self.approvals.reviewer_model = Some(model.clone());
+            }
+        }
         if let Some(schema_version) = raw.schema_version {
             self.schema_version = schema_version;
         }
@@ -493,6 +523,8 @@ fn normalize_raw(raw: &str) -> Option<String> {
 #[serde(deny_unknown_fields)]
 pub struct RawPolicy {
     #[serde(default)]
+    pub approvals: Option<RawApprovals>,
+    #[serde(default)]
     pub schema_version: Option<u32>,
     // `scope`, `data`, `plugins`, and `memory` are modeled so the spec file
     // parses and so unknown keys inside them are rejected, but they carry no
@@ -519,6 +551,30 @@ pub struct RawPolicy {
     #[serde(default)]
     #[allow(dead_code)]
     pub memory: Option<RawMemory>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawApprovals {
+    #[serde(default)]
+    pub mode: Option<ApprovalMode>,
+    #[serde(default, deserialize_with = "reviewer_model")]
+    pub reviewer_model: Option<String>,
+}
+
+fn reviewer_model<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = Option::<String>::deserialize(deserializer)?;
+    if value
+        .as_ref()
+        .is_some_and(|model| model.trim().is_empty() || model.chars().any(char::is_control))
+    {
+        return Err(serde::de::Error::custom(
+            "reviewer_model must be a nonempty single-line model id",
+        ));
+    }
+    Ok(value)
 }
 
 impl RawPolicy {

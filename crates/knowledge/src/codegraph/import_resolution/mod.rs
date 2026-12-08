@@ -36,7 +36,7 @@ mod syntax;
 
 use bindings::*;
 pub(super) use dependents::affected_importers_page;
-use paths::*;
+pub(super) use paths::{module_paths, rust_targets};
 pub(super) use persistence::{add_relations, prune_references, reconcile_file};
 pub(super) use resolver::resolve;
 use syntax::*;

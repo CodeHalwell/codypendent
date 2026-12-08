@@ -14,6 +14,10 @@ pub fn encode(name: &str) -> String {
     {
         return name.into();
     }
+    hashed_name(name)
+}
+
+fn hashed_name(name: &str) -> String {
     let readable: String = name
         .chars()
         .map(|character| {
@@ -32,37 +36,120 @@ pub fn encode(name: &str) -> String {
 }
 
 #[cfg(feature = "provider-openai")]
-pub fn encode_history(messages: &mut [Message]) {
-    for message in messages {
-        for content in &mut message.contents {
-            if let Content::FunctionCall(call) = content {
-                call.name = encode(&call.name);
-            }
-        }
-    }
+#[derive(Clone, Copy)]
+pub enum WireNames {
+    Hosted,
+    Ollama,
 }
 
 #[cfg(feature = "provider-openai")]
-pub fn decode_step(mut outcome: StepOutcome, tools: &[ToolDefinition]) -> StepOutcome {
-    let restore = |name: &mut String| {
-        if let Some(tool) = tools.iter().find(|tool| encode(&tool.name) == *name) {
-            name.clone_from(&tool.name);
+impl WireNames {
+    pub fn name(self, canonical: &str) -> String {
+        if matches!(self, Self::Hosted) {
+            return encode(canonical);
         }
-    };
-    if let ModelStep::CallTool { tool, .. } = &mut outcome.step {
-        restore(tool);
+        // Reserve "__" for namespace boundaries and "cpd_" for the bounded
+        // hash fallback. A literal plugin name can never shadow a short alias.
+        if canonical.contains("__")
+            || canonical.split('.').any(|part| {
+                part.is_empty()
+                    || part.starts_with('_')
+                    || part.ends_with('_')
+                    || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+        {
+            return hashed_name(canonical);
+        }
+        let alias = canonical.replace('.', "__");
+        if alias.len() > 64 || alias.starts_with("cpd_") {
+            hashed_name(canonical)
+        } else {
+            alias
+        }
     }
-    for call in &mut outcome.extra_calls {
-        restore(&mut call.tool);
+
+    /// Translate whole tool references in harness-authored guidance only.
+    /// Paths, arguments, user instructions and observations keep their bytes.
+    pub fn references(self, prose: &str, tools: &[ToolDefinition]) -> String {
+        if matches!(self, Self::Hosted) {
+            return prose.into();
+        }
+        let identifier = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+        let mut translated = String::with_capacity(prose.len());
+        for part in prose.split_inclusive(|c| !identifier(c)) {
+            let word = part.trim_end_matches(|c| !identifier(c) || c == '.');
+            if word.contains('.') && tools.iter().any(|tool| tool.name == word) {
+                translated.push_str(&self.name(word));
+                translated.push_str(&part[word.len()..]);
+            } else {
+                translated.push_str(part);
+            }
+        }
+        translated
     }
-    outcome
+
+    pub fn encode_history(self, messages: &mut [Message]) {
+        for message in messages {
+            for content in &mut message.contents {
+                if let Content::FunctionCall(call) = content {
+                    call.name = self.name(&call.name);
+                }
+            }
+        }
+    }
+
+    pub fn decode_step(self, mut outcome: StepOutcome, tools: &[ToolDefinition]) -> StepOutcome {
+        let restore = |name: &mut String| {
+            if let Some(tool) = tools.iter().find(|tool| self.name(&tool.name) == *name) {
+                name.clone_from(&tool.name);
+            }
+        };
+        if let ModelStep::CallTool { tool, .. } = &mut outcome.step {
+            restore(tool);
+        }
+        for call in &mut outcome.extra_calls {
+            restore(&mut call.tool);
+        }
+        outcome
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "provider-openai"))]
 mod tests {
     use super::*;
     use agent_framework_core::tools::{ApprovalMode, ToolKind};
     use serde_json::json;
+
+    #[test]
+    fn local_aliases_are_short_and_cannot_shadow_a_literal_or_fallback_name() {
+        let style = WireNames::Ollama;
+        assert_eq!(style.name("workspace.read_file"), "workspace__read_file");
+        assert_eq!(style.name("plan_enter"), "plan_enter");
+        let literal = "workspace__read_file";
+        let fallback = style.name(literal);
+        let long = "a".repeat(65);
+        let names = [
+            "workspace.read_file",
+            literal,
+            &fallback,
+            "a_.b",
+            "a._b",
+            "a..b",
+            "a__b",
+            "mcp.a.b",
+            "mcp.a__b",
+            "cpd.x",
+            "xé",
+            &long,
+        ];
+        let encoded: std::collections::HashSet<_> =
+            names.iter().map(|name| style.name(name)).collect();
+        assert_eq!(encoded.len(), names.len());
+        assert!(encoded
+            .iter()
+            .all(|name| name.len() <= 64
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')));
+    }
 
     #[test]
     fn hosted_tool_names_are_bounded_and_do_not_collide_after_punctuation_replacement() {
@@ -101,7 +188,7 @@ mod tests {
             tool: wire,
             args: json!({}),
         }]);
-        let decoded = decode_step(outcome, &[tool]);
+        let decoded = WireNames::Hosted.decode_step(outcome, &[tool]);
         assert!(
             matches!(decoded.step, ModelStep::CallTool { tool, .. } if tool == "desktop.custom.double")
         );

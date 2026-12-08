@@ -36,9 +36,28 @@ pub struct WorkflowNodeUpdate {
 /// pay for it — and so the whole enum stays cheap to move.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    EditModelContext,
+    ClearModelContext,
+    ModelContextSaved {
+        model_id: codypendent_protocol::ModelId,
+        result: Result<u64, String>,
+    },
+    SelectApprovalMode(crate::state::ApprovalMode),
+    ApprovalModeLoading,
+    ApprovalModeLoaded {
+        result: Result<crate::state::ApprovalMode, String>,
+        requested: Option<crate::state::ApprovalMode>,
+    },
     // --- from the connection task ---
     /// A durable daemon event to fold into state.
     DaemonEvent(Box<SessionEvent>),
+    ToolOutputPreviewReceived {
+        run_id: RunId,
+        artifact: codypendent_protocol::ArtifactRef,
+        request_id: u64,
+        result: Result<crate::state::ToolOutputPreviewData, String>,
+    },
+    ResetToolOutputPreviews,
     /// A catch-up *snapshot* (the session was too far behind for an event
     /// replay): seed the session title, closed flag, and its active runs as
     /// stubs so a reopened long-running session is not blank until the next live
@@ -147,6 +166,8 @@ pub enum Action {
     LocalEndpointsProbed(Vec<crate::state::LocalEndpoint>),
     /// Updated local provider projection after an off-thread registry refresh.
     ProviderCatalogLoaded(Vec<crate::state::ProviderCard>),
+    ProviderCatalogLoading,
+    ProviderCatalogFailed(String),
     /// Replace the harness-authoritative set of model profiles that can start a
     /// run without another setup/auth step. `onboard_attempt` correlates the
     /// refresh caused by one onboarding `AddModel`; only a matching runnable id
@@ -812,6 +833,18 @@ pub enum ProjectionKind {
 /// intents produced, never on a socket.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Intent {
+    SetModelContext {
+        model_id: codypendent_protocol::ModelId,
+        tokens: u64,
+    },
+    SetApprovalMode {
+        mode: crate::state::ApprovalMode,
+    },
+    LoadToolOutputPreview {
+        run_id: RunId,
+        artifact: codypendent_protocol::ArtifactRef,
+        request_id: u64,
+    },
     /// Client-only editor handoff; the harness supplies the attached session.
     OpenReviewedSource {
         run_id: RunId,

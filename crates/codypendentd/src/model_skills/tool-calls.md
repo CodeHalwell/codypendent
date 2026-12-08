@@ -1,0 +1,1 @@
+Choose one advertised tool and supply its required arguments as a single complete object. Use the names and types in its schema. If a proposal is rejected before execution, check its arguments against the schema before retrying.

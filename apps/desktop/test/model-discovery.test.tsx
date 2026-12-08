@@ -35,6 +35,16 @@ describe("automatic model discovery", () => {
     expect(discoverModels).toHaveBeenCalledTimes(2);
   });
 
+  it("does not present an earlier successful scan as current after a rescan fails", async () => {
+    const discoverModels = vi.fn().mockResolvedValueOnce(report).mockRejectedValueOnce(new Error("Agent scan unavailable"));
+    render(<ModelDiscoveryPanel client={{ discoverModels } as unknown as LocalConfigClient} />);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Scan again" })));
+    expect(screen.getByText(/1 model added/)).toBeTruthy();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Scan again" })));
+    expect(screen.getByRole("alert").textContent).toContain("Agent scan unavailable");
+    expect(screen.queryByText(/1 model added|Your models are up to date/)).toBeNull();
+  });
+
   it("opens existing agent models without repeating agent setup", async () => {
     const agent: ProviderRow = { id: "claude-acp", name: "Claude Code", protocol: "acp", auth: "agent sign-in", local: true,
       requires_key: false, can_list_models: true, available: true, catalog_models: 0, has_key: false,

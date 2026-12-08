@@ -1,0 +1,6 @@
+.approval-mode-control { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.approval-mode-control select { border: 0; color: inherit; background: var(--cody-panel); font: inherit; cursor: pointer; max-width: 180px; }
+.approval-mode-control select:disabled { cursor: default; }
+.approval-mode-control select:focus-visible { outline: 1px solid var(--cody-accent); outline-offset: 3px; }
+.approval-mode-error { color: var(--cody-danger-text); font-size: 11px; }
+.approval-mode-error button { border: 0; background: transparent; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }

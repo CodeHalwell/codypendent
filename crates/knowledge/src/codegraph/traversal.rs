@@ -72,6 +72,25 @@ pub struct GraphTraversalMetadata {
     pub depth: usize,
 }
 
+/// One stored relationship by which a breadth-first walk reached a symbol.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct TraversalEdge {
+    pub from_name: String,
+    pub to_name: String,
+    pub relation: String,
+    pub evidence_kind: String,
+    pub confidence: f64,
+    pub edge_revision: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct AdjacentNode {
+    #[sqlx(flatten)]
+    node: NodeRow,
+    #[sqlx(flatten)]
+    edge: TraversalEdge,
+}
+
 const COLUMNS: &str = "n.id, n.language, n.package, n.source_path, n.qualified_name, n.kind, n.signature_hash, n.revision, n.created_at";
 
 fn path_clause(query: &mut sqlx::QueryBuilder<'_, sqlx::Sqlite>, path: Option<&str>) {
@@ -176,8 +195,15 @@ async fn adjacent(
     id: CodeNodeId,
     request: &GraphTraversal,
     limit: usize,
-) -> Result<Vec<CodeNode>, CodeGraphError> {
-    let mut query = sqlx::QueryBuilder::new(format!("SELECT DISTINCT {COLUMNS} FROM code_edges e JOIN code_nodes origin ON origin.id = e.from_node JOIN code_nodes n ON n.id = "));
+) -> Result<Vec<AdjacentNode>, CodeGraphError> {
+    let mut query = sqlx::QueryBuilder::new(format!(
+        "SELECT * FROM (SELECT {COLUMNS}, origin.qualified_name AS from_name,
+         destination.qualified_name AS to_name, e.relation, e.confidence, e.evidence_kind,
+         e.revision AS edge_revision, ROW_NUMBER() OVER (PARTITION BY n.id
+             ORDER BY e.confidence DESC, e.relation, e.from_node, e.to_node, e.id) AS witness
+         FROM code_edges e JOIN code_nodes origin ON origin.id = e.from_node
+         JOIN code_nodes destination ON destination.id = e.to_node JOIN code_nodes n ON n.id = "
+    ));
     match request.direction {
         GraphDirection::Incoming => {
             query.push("e.from_node");
@@ -195,7 +221,7 @@ async fn adjacent(
     query
         .push(" WHERE origin.repository = ")
         .push_bind(repository.to_string())
-        .push(" AND n.repository = ")
+        .push(" AND destination.repository = ")
         .push_bind(repository.to_string());
     match request.direction {
         GraphDirection::Incoming => {
@@ -226,19 +252,12 @@ async fn adjacent(
             .push(")");
     }
     query
-        .push(" ORDER BY n.qualified_name, n.source_path, n.id LIMIT ")
+        .push(") WHERE witness = 1 ORDER BY qualified_name, source_path, id LIMIT ")
         .push_bind(limit as i64);
-    let rows: Vec<NodeRow> = query.build_query_as().fetch_all(pool).await?;
-    rows.into_iter()
-        .map(|row| row.into_node(repository))
-        .collect()
+    Ok(query.build_query_as().fetch_all(pool).await?)
 }
 
-pub(super) async fn answer(
-    pool: &SqlitePool,
-    repository: RepositoryId,
-    input: &GraphTraversal,
-) -> Result<GraphAnswer, CodeGraphError> {
+fn normalize(input: &GraphTraversal) -> Result<GraphTraversal, CodeGraphError> {
     let mut request = input.clone();
     request.selector = request.selector.trim().to_owned();
     if request.selector.is_empty()
@@ -277,6 +296,51 @@ pub(super) async fn answer(
         }
         _ => {}
     }
+    Ok(request)
+}
+
+async fn walk(
+    pool: &SqlitePool,
+    repository: RepositoryId,
+    request: &GraphTraversal,
+    seeds: &[CodeNodeId],
+) -> Result<(Vec<(CodeNode, TraversalEdge)>, bool), CodeGraphError> {
+    let mut seen: HashSet<_> = seeds.iter().copied().collect();
+    let mut queue: VecDeque<_> = seeds.iter().map(|id| (*id, 0)).collect();
+    let mut reached = Vec::new();
+    let mut expansions = 0;
+    let mut complete = true;
+    while let Some((id, depth)) = queue.pop_front() {
+        if depth >= request.depth {
+            continue;
+        }
+        if expansions >= EXPANSION_BUDGET {
+            return Ok((reached, false));
+        }
+        expansions += 1;
+        let remaining = NODE_BUDGET - reached.len();
+        let neighbors = adjacent(pool, repository, id, request, remaining + 1).await?;
+        complete &= neighbors.len() <= remaining;
+        for neighbor in neighbors.into_iter().take(remaining) {
+            let node = neighbor.node.into_node(repository)?;
+            if seen.insert(node.id) {
+                queue.push_back((node.id, depth + 1));
+                reached.push((node, neighbor.edge));
+            }
+        }
+        if reached.len() >= NODE_BUDGET {
+            return Ok((reached, false));
+        }
+    }
+    Ok((reached, complete))
+}
+
+pub(super) async fn answer(
+    pool: &SqlitePool,
+    repository: RepositoryId,
+    input: &GraphTraversal,
+) -> Result<GraphAnswer, CodeGraphError> {
+    let request = normalize(input)?;
     let lookup = matches!(
         request.kind,
         GraphTraversalKind::FindSymbols | GraphTraversalKind::Definition
@@ -298,55 +362,27 @@ pub(super) async fn answer(
         .map(|node| node.key.qualified_name.clone())
         .collect();
     let resolved_ids: Vec<CodeNodeId> = seeds.iter().map(|node| node.id).collect();
-    let (nodes, total, exact) = if lookup {
-        (seeds, seed_total, true)
+    let (nodes, witnesses, total, exact) = if lookup {
+        (seeds, Vec::new(), seed_total, true)
     } else {
-        let mut seen: HashSet<CodeNodeId> = resolved_ids.iter().copied().collect();
-        let mut queue: VecDeque<_> = resolved_ids.iter().map(|id| (*id, 0_usize)).collect();
-        let mut reached = Vec::new();
-        let mut exact = seed_total <= GRAPH_CANDIDATE_LIMIT;
-        let mut expansions = 0;
-        while let Some((id, depth)) = queue.pop_front() {
-            if depth >= request.depth {
-                continue;
-            }
-            if expansions >= EXPANSION_BUDGET {
-                exact = false;
-                break;
-            }
-            expansions += 1;
-            let remaining = NODE_BUDGET.saturating_sub(reached.len());
-            let mut neighbors = adjacent(pool, repository, id, &request, remaining + 1).await?;
-            if neighbors.len() > remaining {
-                neighbors.truncate(remaining);
-                exact = false;
-            }
-            for neighbor in neighbors {
-                if seen.insert(neighbor.id) {
-                    queue.push_back((neighbor.id, depth + 1));
-                    reached.push(neighbor);
-                }
-            }
-            if reached.len() >= NODE_BUDGET {
-                exact = false;
-                break;
-            }
-        }
-        reached.sort_by(|a, b| {
+        let (mut reached, complete) = walk(pool, repository, &request, &resolved_ids).await?;
+        reached.sort_by(|(a, _), (b, _)| {
             a.key
                 .qualified_name
                 .cmp(&b.key.qualified_name)
-                .then_with(|| a.id.to_string().cmp(&b.id.to_string()))
+                .then_with(|| a.id.cmp(&b.id))
         });
         let total = reached.len();
+        let (nodes, witnesses) = reached
+            .into_iter()
+            .skip(request.offset)
+            .take(request.limit)
+            .unzip();
         (
-            reached
-                .into_iter()
-                .skip(request.offset)
-                .take(request.limit)
-                .collect(),
+            nodes,
+            witnesses,
             total,
-            exact,
+            complete && seed_total <= GRAPH_CANDIDATE_LIMIT,
         )
     };
     let next_offset = (!nodes.is_empty()
@@ -354,6 +390,9 @@ pub(super) async fn answer(
         && request.offset + nodes.len() <= TRAVERSAL_MAX_OFFSET)
         .then_some(request.offset + nodes.len());
     let mut answer = super::assemble(request.summary(), targets, Vec::new(), nodes);
+    for (hit, edge) in answer.hits.iter_mut().zip(witnesses) {
+        hit.reached_by = Some(edge);
+    }
     answer.total = total;
     answer.traversal = Some(GraphTraversalMetadata {
         offset: request.offset,
@@ -435,6 +474,13 @@ mod tests {
         .unwrap();
         assert_eq!(callers.hits.len(), 1);
         assert!(callers.hits[0].qualified_name.ends_with("target_beta"));
+        let call = callers.hits[0].reached_by.as_ref().unwrap();
+        assert_eq!(call.from_name, callers.hits[0].qualified_name);
+        assert_eq!(call.to_name, definition.hits[0].qualified_name);
+        assert_eq!(call.relation, "calls");
+        assert_eq!(call.evidence_kind, "syntax_inferred");
+        assert_eq!(call.edge_revision, "r1");
+        assert!((call.confidence - f64::from(SYNTAX_CALL_CONFIDENCE)).abs() < 0.0001);
         let callees = answer(
             &pool,
             repository,
@@ -443,7 +489,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(callees.hits[0].id, definition.hits[0].id);
-        assert!(callers.render().contains("node_id:"));
+        assert_eq!(callees.hits[0].reached_by.as_ref(), Some(call));
+        assert!(callers.render().contains("--calls-->"));
     }
 
     #[tokio::test]
@@ -488,6 +535,10 @@ mod tests {
         .unwrap();
         assert_eq!(dependencies.hits.len(), 1);
         assert_eq!(dependencies.hits[0].id, alpha.id);
+        assert_eq!(
+            dependencies.hits[0].reached_by.as_ref().unwrap().relation,
+            "depends_on"
+        );
         let mut neighbors = request(GraphTraversalKind::Neighbors, &alpha.id.to_string());
         neighbors.direction = GraphDirection::Both;
         neighbors.relation = Some(CodeRelation::Calls);

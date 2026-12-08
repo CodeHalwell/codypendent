@@ -39,6 +39,9 @@ bzip2 = { workspace = true }
 tar = { workspace = true }
 zip = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 wiremock = { workspace = true }
 

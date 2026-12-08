@@ -12,9 +12,10 @@ use crate::action::Action;
 use crate::remote_ui::{project_accessibility, render_remote_ui, RemoteKey, RemoteUiRenderOptions};
 use crate::state::{
     filter_council_member_models, filter_model_names, filter_models, filter_modes,
-    filter_onboard_providers, filter_providers, AppState, CouncilBuilderStep, InputMode,
-    ModelListOrigin, ModelReadiness, OnboardProviderClass, OnboardStep, Overlay, RunActivity,
-    TranscriptEntry, MODE_CARDS,
+    filter_onboard_providers, filter_providers, filter_run_models, AppState, CouncilBuilderStep,
+    InputMode, ModelListOrigin, ModelReadiness, OnboardProviderClass, OnboardStep, Overlay,
+    RunActivity, TranscriptEntry, HOSTED_AUTO_DESCRIPTION, HOSTED_AUTO_LABEL,
+    HOSTED_CRITIQUE_DESCRIPTION, HOSTED_CRITIQUE_LABEL, HOSTED_CRITIQUE_ROW, MODE_CARDS,
 };
 use crate::Theme;
 
@@ -28,6 +29,10 @@ pub fn accessible_snapshot(state: &AppState) -> String {
     lines.push(format!(
         "Session: {}",
         clean(state.session_title.as_deref().unwrap_or("untitled"))
+    ));
+    lines.push(format!(
+        "New-run approvals: {}. Controls: /auto or /ask.",
+        state.approval_mode_label()
     ));
     if let Some(notice) = state.notice.as_ref().map(|(message, _)| message) {
         lines.push(format!("Notice: {}", clean(notice)));
@@ -202,6 +207,17 @@ fn append_transcript(
     entry: &TranscriptEntry,
     model: Option<&codypendent_protocol::ModelId>,
 ) {
+    if matches!(
+        entry,
+        TranscriptEntry::Model { .. } | TranscriptEntry::Reasoning { .. }
+    ) {
+        lines.push(format!(
+            "Response model: {}",
+            entry
+                .response_model()
+                .map_or("unreported".to_owned(), |model| clean(&model.0))
+        ));
+    }
     match entry {
         TranscriptEntry::User { text } => lines.push(format!("You: {}", clean(text))),
         TranscriptEntry::Model { text, .. } => {
@@ -277,7 +293,7 @@ fn append_transcript(
             _ => lines.push("Completed: unsupported outcome".to_owned()),
         },
         TranscriptEntry::Note { text, .. } => lines.push(format!("Note: {}", clean(text))),
-        TranscriptEntry::Reasoning { text, expanded } => lines.push(if *expanded {
+        TranscriptEntry::Reasoning { text, expanded, .. } => lines.push(if *expanded {
             format!("Reasoning: {}", clean(text))
         } else {
             // Folded: announce that reasoning happened and how much, not the
@@ -466,7 +482,7 @@ fn append_overlay(lines: &mut Vec<String>, state: &AppState) {
                     )
                 })
                 .collect();
-            append_picker_rows(lines, "setup provider", rows, *selected);
+            append_provider_picker_rows(lines, state, "setup provider", rows, *selected);
             lines.push(
                 "Provider controls: type text to filter, up or down selects, Enter opens model discovery, Esc returns to connection routes."
                     .to_owned(),
@@ -505,10 +521,16 @@ fn append_overlay(lines: &mut Vec<String>, state: &AppState) {
         }
         Overlay::ModelPicker { query, selected } => {
             lines.push(format!("Model picker: query {}", clean(query)));
-            let rows = filter_models(&state.models, query)
+            let rows = filter_run_models(&state.models, query, state.default_mode, state.hosted_critique.is_some())
                 .into_iter()
-                .filter_map(|index| state.models.get(index))
-                .map(|card| {
+                .map(|index| {
+                    if index == HOSTED_CRITIQUE_ROW {
+                        let status = state.hosted_critique.as_ref().map_or("", |status| status.detail());
+                        return format!("{HOSTED_CRITIQUE_LABEL}; {HOSTED_CRITIQUE_DESCRIPTION}; {}", clean(status));
+                    }
+                    let Some(card) = state.models.get(index) else {
+                        return format!("{HOSTED_AUTO_LABEL}; {HOSTED_AUTO_DESCRIPTION}; Enter stages it");
+                    };
                     let kind = if card.acp_supplier().is_some() {
                         "ACP supplier; Enter connects, tests, and browses its live models"
                     } else {
@@ -524,6 +546,20 @@ fn append_overlay(lines: &mut Vec<String>, state: &AppState) {
                 })
                 .collect();
             append_picker_rows(lines, "model", rows, *selected);
+            if let Some(card) = state.focused_model() {
+                if state.local_context_models.iter().any(|(id, _)| id == &card.id) {
+                    lines.push("Local model control: edit-context edits its saved context token count for new runs.".into());
+                }
+            }
+        }
+        Overlay::ModelContextEdit(edit) => {
+            let current = edit.current.map(|value| value.to_string()).unwrap_or_else(|| "not set (provider default)".into());
+            lines.push(format!("Local context size for {}: saved {}; input {}", clean(&edit.model_id.0), current, clean(&edit.buffer)));
+            lines.push("Context changes apply to new runs; running runs keep their size.".into());
+            if let Some(error) = &edit.error { lines.push(format!("Context error: {}", clean(error))); }
+            lines.push(if state.model_context_saving.as_ref() == Some(&edit.model_id) {
+                "Saving context size; Esc returns while the save finishes.".into()
+            } else { "Context controls: type a positive token count; clear-context replaces the prefilled value; Enter saves; Esc cancels.".into() });
         }
         Overlay::ProviderPicker { query, selected } => {
             lines.push(format!("Provider picker: query {}", clean(query)));
@@ -544,7 +580,7 @@ fn append_overlay(lines: &mut Vec<String>, state: &AppState) {
                     )
                 })
                 .collect();
-            append_picker_rows(lines, "provider", rows, *selected);
+            append_provider_picker_rows(lines, state, "provider", rows, *selected);
             lines.push(
                 "Provider control: Enter continues to step 2, the concrete model catalogue."
                     .to_owned(),
@@ -905,6 +941,22 @@ fn append_overlay(lines: &mut Vec<String>, state: &AppState) {
 /// useful rows. Cooked-terminal users receive a fresh snapshot after every
 /// navigation action, so a window around the cursor is more usable than
 /// dumping an arbitrarily large provider/model catalogue each time.
+fn append_provider_picker_rows(
+    lines: &mut Vec<String>,
+    state: &AppState,
+    kind: &str,
+    rows: Vec<String>,
+    selected: usize,
+) {
+    let status = state.provider_catalog_status.message();
+    if let Some(message) = status {
+        lines.push(message.to_owned());
+    }
+    if !rows.is_empty() || status.is_none() {
+        append_picker_rows(lines, kind, rows, selected);
+    }
+}
+
 fn append_picker_rows(lines: &mut Vec<String>, kind: &str, rows: Vec<String>, selected: usize) {
     const WINDOW: usize = 9;
 
@@ -982,6 +1034,7 @@ fn overlay_name(overlay: &Overlay) -> &'static str {
         Overlay::CouncilRunObjective { .. } => "council objective",
         Overlay::ConfirmCouncilDelete { .. } => "remove council confirmation",
         Overlay::ConfirmModelRemove { .. } => "remove model confirmation",
+        Overlay::ModelContextEdit(_) => "local model context size",
         Overlay::ConfirmCommunityAcpInstall { .. } => "Antigravity community bridge confirmation",
         Overlay::Backtrack(_) => "backtrack session fork",
         Overlay::Context => "context usage breakdown",
@@ -1068,6 +1121,18 @@ pub fn map_accessible_input(line: &str, mode: InputMode) -> Vec<Action> {
         "help" | "?" => return vec![Action::Help],
         "quit" | "exit" => return vec![Action::Detach],
         "/" | "commands" => return vec![Action::OpenPalette],
+        // Approval-mode aliases write session state; they are commands of the
+        // base composer only. In any overlay-owned mode they must stay plain
+        // text so an editor buffer, the onboarding wizard, or a rename dialog
+        // cannot be silently discarded by a settings write.
+        "/auto" if mode == InputMode::Composer => {
+            return vec![Action::SelectApprovalMode(crate::state::ApprovalMode::Auto)]
+        }
+        "/ask" if mode == InputMode::Composer => {
+            return vec![Action::SelectApprovalMode(crate::state::ApprovalMode::Ask)]
+        }
+        "/model-context" | "edit-context" => return vec![Action::EditModelContext],
+        "clear-context" => return vec![Action::ClearModelContext],
         "f6" => return vec![Action::RemoteUiSetActive(true)],
         "shift-f6" | "next-document" => return vec![Action::RemoteUiNextDocument],
         "cancel" | "cancel-run" if mode == InputMode::Normal => return vec![Action::Cancel],
@@ -1888,7 +1953,7 @@ mod tests {
         };
         let models = accessible_snapshot(&state);
         assert!(
-            models.contains("Highlighted model 2 of 3: beta; provider claude-code; ready"),
+            models.contains("Highlighted model 2 of 4: beta; provider claude-code; ready"),
             "{models}"
         );
         assert!(
@@ -1899,6 +1964,7 @@ mod tests {
             models.contains("3: gamma; provider kimi-code; ready"),
             "{models}"
         );
+        assert!(models.contains("4: Hosted Auto;"), "{models}");
 
         state.providers = vec![
             picker_provider("ollama", "Ollama", "openai-chat", true),

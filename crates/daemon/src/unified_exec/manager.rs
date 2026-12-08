@@ -5,16 +5,51 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::head_tail_buffer::HeadTailBuffer;
 use super::process::UnifiedExecProcess;
 use super::{
-    clamp_yield_time, resolve_max_tokens, ExecOutput, OpenProcessSpec, ProcessInfo, ReadBudget,
-    DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS, EARLY_EXIT_GRACE_PERIOD_MS,
+    clamp_yield_time, resolve_max_tokens, ExecOutput, OpenProcessSpec, ProcessInfo, ProcessState,
+    ReadBudget, DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS, EARLY_EXIT_GRACE_PERIOD_MS,
     MAX_UNIFIED_EXEC_PROCESSES, UNIFIED_EXEC_OUTPUT_MAX_BYTES,
 };
 use crate::unified_exec::UnifiedExecError;
 use codypendent_protocol::{RunId, SessionId};
+
+const TERMINATION_WAIT: Duration = Duration::from_secs(5);
+
+async fn wait_for_process_exits(
+    exits: Vec<CancellationToken>,
+    timeout: Duration,
+) -> Result<(), UnifiedExecError> {
+    tokio::time::timeout(timeout, async move {
+        for exit in exits {
+            exit.cancelled().await;
+        }
+    })
+    .await
+    .map_err(|_| UnifiedExecError::ProcessFailed {
+        message: "timed out waiting for owned processes to exit".into(),
+    })
+}
+
+fn collected_output(
+    state: ProcessState,
+    process_id: Option<i32>,
+    collected: HeadTailBuffer,
+    wall_time: Duration,
+) -> ExecOutput {
+    ExecOutput {
+        process_id: process_id.filter(|_| !state.has_exited),
+        exit_code: state.exit_code,
+        wait_error: state.failure_message,
+        wall_time,
+        output: String::from_utf8_lossy(&collected.to_bytes_with_omission_marker()).into_owned(),
+        original_token_count: collected.total_bytes() / 4,
+        omitted_bytes: collected.omitted_bytes(),
+    }
+}
 
 struct ProcessEntry {
     process: Arc<UnifiedExecProcess>,
@@ -190,19 +225,12 @@ impl UnifiedExecManager {
             let collected = process
                 .collect_output_until_deadline(deadline, max_bytes)
                 .await;
-            let wall_time = start.elapsed();
-            let exit_code = process.exit_code().unwrap_or(0);
-            let raw_bytes = collected.to_bytes_with_omission_marker();
-            let output_str = String::from_utf8_lossy(&raw_bytes).to_string();
-
-            return Ok(ExecOutput {
-                process_id: None,
-                exit_code: Some(exit_code),
-                wall_time,
-                output: output_str,
-                original_token_count: collected.total_bytes() / 4,
-                omitted_bytes: collected.omitted_bytes(),
-            });
+            return Ok(collected_output(
+                process.state(),
+                None,
+                collected,
+                start.elapsed(),
+            ));
         }
 
         // Process is alive: store in manager
@@ -237,37 +265,19 @@ impl UnifiedExecManager {
 
         transcript.lock().await.push_buffer(collected.clone());
 
-        if process.has_exited() {
-            // Exited during the initial yield window: remove from store
+        let state = process.state();
+        if state.has_exited {
+            // Exited during the initial yield window: remove from store.
             let mut store = self.store.lock().await;
             store.processes.remove(&process_id);
             store.reserved_ids.remove(&process_id);
-
-            let exit_code = process.exit_code().unwrap_or(0);
-            let raw_bytes = collected.to_bytes_with_omission_marker();
-            let output_str = String::from_utf8_lossy(&raw_bytes).to_string();
-
-            Ok(ExecOutput {
-                process_id: None,
-                exit_code: Some(exit_code),
-                wall_time,
-                output: output_str,
-                original_token_count: collected.total_bytes() / 4,
-                omitted_bytes: collected.omitted_bytes(),
-            })
-        } else {
-            let raw_bytes = collected.to_bytes_with_omission_marker();
-            let output_str = String::from_utf8_lossy(&raw_bytes).to_string();
-
-            Ok(ExecOutput {
-                process_id: Some(process_id),
-                exit_code: None,
-                wall_time,
-                output: output_str,
-                original_token_count: collected.total_bytes() / 4,
-                omitted_bytes: collected.omitted_bytes(),
-            })
         }
+        Ok(collected_output(
+            state,
+            Some(process_id),
+            collected,
+            wall_time,
+        ))
     }
 
     /// Write input to an open process (or poll if input is empty) and collect output.
@@ -318,36 +328,18 @@ impl UnifiedExecManager {
 
         transcript.lock().await.push_buffer(collected.clone());
 
-        if process.has_exited() {
+        let state = process.state();
+        if state.has_exited {
             let mut store = self.store.lock().await;
             store.processes.remove(&process_id);
             store.reserved_ids.remove(&process_id);
-
-            let exit_code = process.exit_code().unwrap_or(0);
-            let raw_bytes = collected.to_bytes_with_omission_marker();
-            let output_str = String::from_utf8_lossy(&raw_bytes).to_string();
-
-            Ok(ExecOutput {
-                process_id: None,
-                exit_code: Some(exit_code),
-                wall_time,
-                output: output_str,
-                original_token_count: collected.total_bytes() / 4,
-                omitted_bytes: collected.omitted_bytes(),
-            })
-        } else {
-            let raw_bytes = collected.to_bytes_with_omission_marker();
-            let output_str = String::from_utf8_lossy(&raw_bytes).to_string();
-
-            Ok(ExecOutput {
-                process_id: Some(process_id),
-                exit_code: None,
-                wall_time,
-                output: output_str,
-                original_token_count: collected.total_bytes() / 4,
-                omitted_bytes: collected.omitted_bytes(),
-            })
         }
+        Ok(collected_output(
+            state,
+            Some(process_id),
+            collected,
+            wall_time,
+        ))
     }
 
     /// Terminate a specific process by id.
@@ -381,6 +373,57 @@ impl UnifiedExecManager {
                 removed.process.kill();
             }
         }
+    }
+
+    pub async fn terminate_under_and_wait(&self, root: &Path) -> Result<(), UnifiedExecError> {
+        let entries = {
+            let mut store = self.store.lock().await;
+            let ids = store
+                .processes
+                .iter()
+                .filter(|(_, entry)| entry.cwd.starts_with(root))
+                .map(|(&id, _)| id)
+                .collect::<Vec<_>>();
+            let mut entries = Vec::new();
+            for id in ids {
+                if let Some(entry) = store.processes.remove(&id) {
+                    store.reserved_ids.insert(id);
+                    entries.push((id, entry));
+                }
+            }
+            entries
+        };
+        for (_, entry) in &entries {
+            entry.process.kill();
+        }
+        let exits = entries
+            .iter()
+            .map(|(_, entry)| entry.process.output_handles().exit_token)
+            .collect();
+        let result = wait_for_process_exits(exits, TERMINATION_WAIT)
+            .await
+            .and_then(|()| {
+                for (_, entry) in &entries {
+                    if let Some(message) = entry.process.failure_message() {
+                        return Err(UnifiedExecError::ProcessFailed { message });
+                    }
+                }
+                Ok(())
+            });
+        let mut store = self.store.lock().await;
+        match &result {
+            Ok(()) => {
+                for (id, _) in &entries {
+                    store.reserved_ids.remove(id);
+                }
+            }
+            Err(_) => {
+                for (id, entry) in entries {
+                    store.processes.insert(id, entry);
+                }
+            }
+        }
+        result
     }
 
     /// Kill every process owned by `session` (session-close hook).
@@ -433,6 +476,72 @@ impl UnifiedExecManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pty_wait_failure_preserves_output_and_has_no_success_code_or_live_handle() {
+        let mut capture = HeadTailBuffer::new(128);
+        capture.push_chunk(b"partial output");
+        for id in [None, Some(1000)] {
+            let failed = collected_output(
+                ProcessState::default().failed("could not reap child".into()),
+                id,
+                capture.clone(),
+                Duration::ZERO,
+            );
+            assert_eq!(failed.exit_code, None);
+            assert_eq!(failed.process_id, None);
+            assert_eq!(failed.wait_error.as_deref(), Some("could not reap child"));
+            assert_eq!(failed.output, "partial output");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_stop_waits_for_exit_before_releasing_owned_processes() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = UnifiedExecManager::new();
+        let session = SessionId::new();
+        let opened = manager
+            .exec(
+                OpenProcessSpec {
+                    session_id: session,
+                    run_id: RunId::new(),
+                    program: PathBuf::from("/bin/cat"),
+                    args: Vec::new(),
+                    cwd: root.path().into(),
+                    environment: Vec::new(),
+                },
+                ReadBudget::default(),
+            )
+            .await
+            .unwrap();
+        let id = opened.process_id.expect("cat waits for stdin");
+        let process = manager.store.lock().await.processes[&id].process.clone();
+        assert!(!process.has_exited());
+        manager.terminate_under_and_wait(root.path()).await.unwrap();
+        assert!(process.output_handles().exit_token.is_cancelled());
+        assert!(process.has_exited());
+        assert!(manager.list(session).await.is_empty());
+        assert!(!manager.store.lock().await.reserved_ids.contains(&id));
+        manager.terminate_under_and_wait(root.path()).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_stop_timeout_is_an_error_and_already_exited_is_ready() {
+        let exited = CancellationToken::new();
+        exited.cancel();
+        wait_for_process_exits(vec![exited], Duration::from_millis(10))
+            .await
+            .unwrap();
+        let pending = CancellationToken::new();
+        let started = Instant::now();
+        let error = wait_for_process_exits(vec![pending], Duration::from_millis(10))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, UnifiedExecError::ProcessFailed { message }
+            if message.contains("timed out waiting")));
+        assert_eq!(started.elapsed(), Duration::from_millis(10));
+    }
 
     #[tokio::test]
     async fn manager_allocates_and_releases_ids() {

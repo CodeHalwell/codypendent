@@ -262,31 +262,35 @@ impl SalientView {
             || self.stderr.overflowed;
 
         if is_truncated {
-            let art_id = self
-                .stdout
-                .artifact
-                .as_ref()
-                .map(|a| a.id.to_string())
-                .or_else(|| self.stderr.artifact.as_ref().map(|a| a.id.to_string()));
-
-            if hint.artifact_read {
-                if let Some(ref id) = art_id {
-                    s.push_str(&format!(
-                        "\nfull output is preserved: call artifact.read {{\"artifact_id\":\"{id}\"}} to page through it — do not ask for it to be inlined and do not re-run the command to see more.\n"
-                    ));
-                } else {
-                    s.push_str(
-                        "\nfull output is preserved: call artifact.read to page through it — do not ask for it to be inlined and do not re-run the command to see more.\n",
-                    );
-                }
-            } else {
-                s.push_str(
-                    "\noutput was truncated at capture; re-run with a narrower command (grep/head) instead of re-running the same command.\n",
-                );
+            for (name, stream) in [("stdout", &self.stdout), ("stderr", &self.stderr)] {
+                render_retrieval_hint(&mut s, name, stream, hint);
             }
         }
 
         s
+    }
+}
+
+fn render_retrieval_hint(s: &mut String, name: &str, stream: &SalientStream, hint: RetrievalHint) {
+    if !stream.truncated && !stream.overflowed {
+        return;
+    }
+    match (&stream.artifact, hint.artifact_read) {
+        (Some(artifact), true) => s.push_str(&format!(
+            "\n{name} captured output is stored: call artifact.read {{\"id\":\"{}\",\"offset\":0,\"max_bytes\":16384}}; follow next_offset until eof.\n",
+            artifact.id
+        )),
+        (Some(artifact), false) => s.push_str(&format!(
+            "\n{name} excerpt omits captured output; stored artifact {} is not readable by this run.\n", artifact.id
+        )),
+        (None, _) => s.push_str(&format!(
+            "\n{name} excerpt omits output; no recoverable stored artifact is available.\n"
+        )),
+    }
+    if stream.overflowed {
+        s.push_str(&format!(
+            "{name} exceeded the capture limit; bytes beyond that limit were not retained.\n"
+        ));
     }
 }
 
@@ -442,15 +446,16 @@ mod tests {
         let rendered_with_art = view.render_with_hint(RetrievalHint {
             artifact_read: true,
         });
-        assert!(rendered_with_art.contains("full output is preserved: call artifact.read"));
+        assert!(rendered_with_art.contains("captured output is stored: call artifact.read"));
+        assert!(rendered_with_art.contains("\"id\":"));
+        assert!(!rendered_with_art.contains("artifact_id"));
         assert!(rendered_with_art.contains(&art_id.to_string()));
 
         // With artifact_read = false
         let rendered_without_art = view.render_with_hint(RetrievalHint {
             artifact_read: false,
         });
-        assert!(rendered_without_art
-            .contains("output was truncated at capture; re-run with a narrower command"));
+        assert!(rendered_without_art.contains("is not readable by this run"));
 
         // Non-truncated view has no hint block
         let non_trunc_stream = compute_stream(b"line 1\n", false, None);
@@ -467,5 +472,24 @@ mod tests {
         });
         assert!(!clean.contains("full output is preserved"));
         assert!(!clean.contains("output was truncated"));
+    }
+
+    #[test]
+    fn missing_artifact_and_capture_overflow_never_promise_full_recovery() {
+        let view = SalientView {
+            command: "write-and-print".into(),
+            exit_code: Some(0),
+            timed_out: false,
+            duration_ms: 1,
+            stdout: compute_stream("line\n".repeat(500).as_bytes(), true, None),
+            stderr: SalientStream::empty(),
+        };
+        let rendered = view.render_with_hint(RetrievalHint {
+            artifact_read: true,
+        });
+        assert!(rendered.contains("no recoverable stored artifact"));
+        assert!(rendered.contains("were not retained"));
+        assert!(!rendered.contains("call artifact.read"));
+        assert!(!rendered.contains("re-run"));
     }
 }

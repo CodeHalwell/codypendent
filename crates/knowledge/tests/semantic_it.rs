@@ -1109,3 +1109,107 @@ async fn a_reparse_yields_to_an_lsp_edge_instead_of_duplicating_it() {
         1
     );
 }
+
+#[tokio::test]
+async fn assertions_resolve_duplicate_symbols_by_repository_scoped_id() {
+    use codegraph::{
+        AssertionResult, GraphDirection, GraphQuestion, GraphTraversal, GraphTraversalKind,
+    };
+
+    let (_tmp, pool) = temp_pool().await;
+    let repo = RepositoryId::new();
+    let other = RepositoryId::new();
+    let rev = GitRevision("r1".into());
+    for (repository, path) in [
+        (repo, "src/first.rs"),
+        (repo, "src/second.rs"),
+        (other, "src/foreign.rs"),
+    ] {
+        codegraph::upsert_file_graph(&pool, repository, &rev, path, "pub fn init() {}")
+            .await
+            .unwrap();
+    }
+    let search = GraphTraversal {
+        kind: GraphTraversalKind::FindSymbols,
+        selector: "init".into(),
+        path: None,
+        direction: GraphDirection::Outgoing,
+        relation: None,
+        depth: 1,
+        offset: 0,
+        limit: 10,
+    };
+    let question = GraphQuestion::Traverse(search.clone());
+    let local = codegraph::answer(&pool, repo, &question).await.unwrap();
+    assert_eq!(local.hits.len(), 2);
+    let first = local
+        .hits
+        .iter()
+        .find(|n| n.source_path == "src/first.rs")
+        .unwrap()
+        .id;
+    let second = local
+        .hits
+        .iter()
+        .find(|n| n.source_path == "src/second.rs")
+        .unwrap()
+        .id;
+    let foreign = codegraph::answer(&pool, other, &question)
+        .await
+        .unwrap()
+        .hits[0]
+        .id
+        .to_string();
+    let missing = codypendent_protocol::CodeNodeId::new().to_string();
+    for id in [&foreign, &missing] {
+        codegraph::upsert_file_graph(&pool, repo, &rev, &format!("src/{id}.rs"), "")
+            .await
+            .unwrap();
+        assert!(!codegraph::find_symbols(&pool, repo, id, 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+    let padded_foreign = format!(" {foreign} ");
+    let results = codegraph::assert_agent_edges(
+        &pool,
+        repo,
+        &rev,
+        &[
+            assertion("init", &second.to_string()),
+            assertion(&first.to_string(), &second.to_string()),
+            assertion(&foreign, &second.to_string()),
+            assertion(&first.to_string(), &missing),
+            assertion(&padded_foreign, &second.to_string()),
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(&results[0], AssertionResult::Ambiguous { .. }));
+    assert_eq!(results[1], AssertionResult::Applied);
+    for (refusal, id) in [
+        (&results[2], foreign),
+        (&results[3], missing),
+        (&results[4], padded_foreign),
+    ] {
+        assert_eq!(
+            *refusal,
+            AssertionResult::Unresolved {
+                symbol: id,
+                candidates: vec![]
+            }
+        );
+    }
+    let outgoing = GraphQuestion::Traverse(GraphTraversal {
+        kind: GraphTraversalKind::Callees,
+        selector: first.to_string(),
+        ..search
+    });
+    let reached = codegraph::answer(&pool, repo, &outgoing).await.unwrap();
+    assert_eq!(reached.hits.len(), 1);
+    assert_eq!(reached.hits[0].id, second);
+    let witness = reached.hits[0].reached_by.as_ref().unwrap();
+    assert_eq!(witness.relation, "calls");
+    assert_eq!(witness.evidence_kind, "agent_asserted");
+    assert_eq!(witness.edge_revision, "r1");
+}
