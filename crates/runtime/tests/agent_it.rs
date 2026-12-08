@@ -1805,19 +1805,18 @@ async fn read_file_observation_carries_a_path_header() {
     // isn't anonymous line-numbered text with no filename attached.
     let dir = tempfile::tempdir().unwrap();
     let repo = std::fs::canonicalize(dir.path()).unwrap();
-    let file = repo.join("annotated.rs");
+    let path = Path::new("src").join("annotated.rs");
+    std::fs::create_dir(repo.join("src")).unwrap();
+    let file = repo.join(&path);
     std::fs::write(&file, b"fn main() {}\n").unwrap();
 
     let seen = read_with_ide_context(&file, &repo, Vec::new()).await;
     let text = read_result_text(&seen);
-    let expected_path = file.display().to_string();
-    assert!(
-        text.contains(&expected_path),
-        "the read_file observation must name the file it read; got:\n{text}"
-    );
-    assert!(
-        text.contains("lines 1-"),
-        "the read_file observation must carry the line range; got:\n{text}"
+    let expected_header = format!("{} (lines 1-1 of 1)", json!(path));
+    assert_eq!(
+        text.lines().next(),
+        Some(expected_header.as_str()),
+        "the read observation must identify the checkout-relative file and line range"
     );
 }
 

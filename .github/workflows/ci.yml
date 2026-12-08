@@ -190,7 +190,7 @@ jobs:
         # timeout) instead of running to the 6 h job limit. The whole suite runs
         # in well under a minute locally.
         timeout-minutes: 15
-        run: cargo test --workspace --all-features
+        run: cargo test --workspace --all-features --no-fail-fast
 
   test-macos:
     runs-on: macos-latest
