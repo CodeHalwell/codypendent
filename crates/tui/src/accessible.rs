@@ -1953,7 +1953,7 @@ mod tests {
         };
         let models = accessible_snapshot(&state);
         assert!(
-            models.contains("Highlighted model 2 of 3: beta; provider claude-code; ready"),
+            models.contains("Highlighted model 2 of 4: beta; provider claude-code; ready"),
             "{models}"
         );
         assert!(
@@ -1964,6 +1964,7 @@ mod tests {
             models.contains("3: gamma; provider kimi-code; ready"),
             "{models}"
         );
+        assert!(models.contains("4: Hosted Auto;"), "{models}");
 
         state.providers = vec![
             picker_provider("ollama", "Ollama", "openai-chat", true),

@@ -27,6 +27,10 @@ pub fn model_list_url(base_url: &str, protocol: Protocol) -> String {
     }
 }
 
+pub use retry::{
+    delay_ms, entropy_jitter, parse_retry_after_hint, retryable, RetryDecision, RETRY_MAX_RETRIES,
+};
+
 #[cfg(test)]
 mod model_list_tests {
     use super::*;
@@ -60,6 +64,3 @@ mod model_list_tests {
         }
     }
 }
-pub use retry::{
-    delay_ms, entropy_jitter, parse_retry_after_hint, retryable, RetryDecision, RETRY_MAX_RETRIES,
-};

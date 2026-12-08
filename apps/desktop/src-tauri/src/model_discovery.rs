@@ -703,7 +703,10 @@ async fn discover_hosted(
     key: String,
 ) -> DiscoveryBatch {
     let endpoint = provider.base_url.as_deref().unwrap_or_default();
-    let mut request = client.get(codypendent_providers::model_list_url(endpoint, provider.protocol));
+    let mut request = client.get(codypendent_providers::model_list_url(
+        endpoint,
+        provider.protocol,
+    ));
     if let Some(codypendent_providers::AuthMethod::ApiKey { header, prefix, .. }) =
         provider.auth.first()
     {
@@ -947,14 +950,19 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(callbacks, 2, "the scan continues after a default-apply failure");
+        assert_eq!(
+            callbacks, 2,
+            "the scan continues after a default-apply failure"
+        );
         assert_eq!(load_models(&path).unwrap().len(), 2);
-        assert!(report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("default preference")),
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("default preference")),
             "the failure is surfaced as a warning: {:?}",
-            report.warnings);
+            report.warnings
+        );
     }
 
     #[tokio::test]
@@ -971,12 +979,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(published, 1, "progress still publishes with the warning");
-        assert!(report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("Persisting the discovered models failed")),
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Persisting the discovered models failed")),
             "the persist failure is surfaced: {:?}",
-            report.warnings);
+            report.warnings
+        );
         assert!(!report.detected.is_empty(), "the scan result survives");
     }
 

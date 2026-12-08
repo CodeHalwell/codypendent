@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use codypendent_protocol::{
     UiActionResult, UiCapabilities, UiCapabilitySelection, UiDispose, UiDocumentId, UiEvent,
     UiHardLimits, UiHotReload, UiProjectionUpdate, UiProtocolVersion, UiResyncRequest, UiRevision,
-    UiViewport, UiWireMessage, UI_WORKER_MESSAGE_BURST, UI_WORKER_MESSAGE_RATE_PER_SECOND,
+    UiTheme, UiViewport, UiWireMessage, UI_WORKER_MESSAGE_BURST, UI_WORKER_MESSAGE_RATE_PER_SECOND,
 };
 use codypendent_sandbox::{
     checksum_of, enforcing_executor, sanitize_untrusted, CapabilitySet, InstalledPlugin,
@@ -2441,6 +2441,15 @@ impl UiWorker {
     pub async fn update_viewport(&mut self, viewport: UiViewport) -> Result<(), UiWorkerError> {
         let mut message = wire_message("viewport", self.next_message_id("viewport"));
         message.viewport = Some(viewport);
+        self.write(message).await
+    }
+
+    /// Deliver the trusted host theme. The broker replays the session theme to
+    /// every producer on subscription, so a bridge that cannot forward it dies
+    /// on its first frame.
+    pub async fn update_theme(&mut self, theme: UiTheme) -> Result<(), UiWorkerError> {
+        let mut message = wire_message("theme", self.next_message_id("theme"));
+        message.theme = Some(theme);
         self.write(message).await
     }
 

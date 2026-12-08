@@ -30,7 +30,9 @@ use crate::daemon::{
 
 // LOCAL CONFIG (models.toml, providers.toml, auth.json). A third additive `use`
 // block, for the same reason as the one above.
-use codypendent_protocol::{ModelId, ModelReadiness, HOSTED_AUTO_MODEL_ID, HOSTED_CRITIQUE_MODEL_ID};
+use codypendent_protocol::{
+    ModelId, ModelReadiness, HOSTED_AUTO_MODEL_ID, HOSTED_CRITIQUE_MODEL_ID,
+};
 
 // Run lifecycle (`PauseRun`/`ResumeRun`) and the pending-prompt queue
 // (`QueuePrompt` and friends). A fourth additive `use` block, same reason.
@@ -136,7 +138,10 @@ impl Default for RunDefaults {
 }
 
 fn is_hosted_run_mode(model: &ModelId) -> bool {
-    matches!(model.0.as_str(), HOSTED_AUTO_MODEL_ID | HOSTED_CRITIQUE_MODEL_ID)
+    matches!(
+        model.0.as_str(),
+        HOSTED_AUTO_MODEL_ID | HOSTED_CRITIQUE_MODEL_ID
+    )
 }
 
 impl RunDefaults {
@@ -147,13 +152,9 @@ impl RunDefaults {
     /// preference.
     fn restored() -> Self {
         let stored = crate::repository::stored_run_defaults().unwrap_or_default();
-        let model = stored
-            .model
-            .map(ModelId)
-            .filter(|model| {
-                is_hosted_run_mode(model)
-                    || crate::models::model_is_configured(model).unwrap_or(false)
-            });
+        let model = stored.model.map(ModelId).filter(|model| {
+            is_hosted_run_mode(model) || crate::models::model_is_configured(model).unwrap_or(false)
+        });
         Self {
             mode: stored.mode.unwrap_or(AgentMode::Build),
             model,
@@ -924,7 +925,8 @@ fn summarize_ids(ids: &[&str], limit: usize) -> String {
 #[tauri::command]
 async fn list_models(bridge: State<'_, Bridge>) -> Result<ModelsView, String> {
     let defaults = bridge.run_defaults.lock().await.clone();
-    let mut view = crate::models::list_models(defaults.model.as_ref()).map_err(|error| format!("{error:#}"))?;
+    let mut view = crate::models::list_models(defaults.model.as_ref())
+        .map_err(|error| format!("{error:#}"))?;
     if defaults.mode == AgentMode::Build {
         view.hosted_critique = hosted_critique_readiness(&bridge).await.ok();
     }
@@ -995,7 +997,9 @@ async fn apply_discovery_default(
 /// Accepts hosted run modes and configured model IDs.
 #[tauri::command]
 async fn set_run_model(bridge: State<'_, Bridge>, model: Option<ModelId>) -> Result<(), String> {
-    let hosted_critique = model.as_ref().is_some_and(|model| model.0 == HOSTED_CRITIQUE_MODEL_ID);
+    let hosted_critique = model
+        .as_ref()
+        .is_some_and(|model| model.0 == HOSTED_CRITIQUE_MODEL_ID);
     if hosted_critique {
         match hosted_critique_readiness(&bridge).await? {
             ModelReadiness::Ready { .. } | ModelReadiness::Unverified { .. } => {}
@@ -1178,8 +1182,15 @@ async fn run_defaults(bridge: State<'_, Bridge>) -> Result<RunDefaults, String> 
 #[tauri::command]
 async fn set_run_mode(bridge: State<'_, Bridge>, mode: AgentMode) -> Result<(), String> {
     let mut defaults = bridge.run_defaults.lock().await;
-    if mode != AgentMode::Build && defaults.model.as_ref().is_some_and(|model| model.0 == HOSTED_CRITIQUE_MODEL_ID) {
-        return Err("Choose another model before leaving Build mode with Hosted Critique selected".into());
+    if mode != AgentMode::Build
+        && defaults
+            .model
+            .as_ref()
+            .is_some_and(|model| model.0 == HOSTED_CRITIQUE_MODEL_ID)
+    {
+        return Err(
+            "Choose another model before leaving Build mode with Hosted Critique selected".into(),
+        );
     }
     defaults.mode = mode;
     persist_run_defaults(&defaults)
@@ -2258,7 +2269,10 @@ mod model_selection_tests {
                 panic!("discovery should leave Hosted Auto selected")
             })
             .unwrap());
-        assert_eq!(defaults.stored().model.as_deref(), Some(HOSTED_AUTO_MODEL_ID));
+        assert_eq!(
+            defaults.stored().model.as_deref(),
+            Some(HOSTED_AUTO_MODEL_ID)
+        );
     }
 
     #[test]

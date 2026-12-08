@@ -366,7 +366,9 @@ async fn reject_critique_filters(root: &Path, index: &Path) -> Result<(), ToolEr
         capture_git_inner(check, MAX_GIT_DIFF_BYTES, &[0], Some(index), Some(paths)).await?;
     let attributes: Vec<_> = attributes.split(|byte| *byte == 0).collect();
     if attributes
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .any(|record| !matches!(record[2], b"unspecified" | b"unset" | b"set"))
     {
         return Err(ToolError::Other(anyhow::anyhow!(

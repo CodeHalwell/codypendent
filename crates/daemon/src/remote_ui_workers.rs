@@ -545,6 +545,11 @@ async fn forward_to_worker(
                 .update_viewport(message.viewport.expect("broker viewport"))
                 .await?
         }
+        "theme" => {
+            worker
+                .update_theme(message.theme.expect("broker theme"))
+                .await?
+        }
         "resync" => {
             let request = message.resync.expect("broker resync");
             worker

@@ -95,6 +95,49 @@ fn verification(actions: &[Value], completed: bool) -> Option<bool> {
     (receipt["exit_code"] == 0 && receipt["timed_out"] != true).then_some(true)
 }
 
+pub(crate) fn is_edit(a: &Value) -> bool {
+    matches!(
+        a["tool"].as_str(),
+        Some("git.apply_patch" | "workspace.edit_file" | "workspace.write_file")
+    ) && a["outcome"] == "succeeded"
+}
+
+fn is_check(a: &Value) -> bool {
+    a["command_result"]["test_runner"].is_string()
+        || (a["tool"] == "repository.test" && a["command_result"].is_object())
+}
+
+pub(crate) fn observe(
+    scope: SkillContext,
+    actions: &[Value],
+    disposition: &RunDisposition,
+    switched: bool,
+) -> SkillObservations {
+    if matches!(disposition, RunDisposition::Cancelled { .. }) {
+        return SkillObservations::default();
+    }
+    let completed = matches!(disposition, RunDisposition::Completed { .. });
+    SkillObservations {
+        navigation: scope
+            .navigation
+            .then(|| navigation(actions, completed))
+            .flatten(),
+        verification: scope
+            .verification
+            .then(|| verification(actions, completed))
+            .flatten(),
+        tools: if !scope.tools {
+            None
+        } else if switched {
+            Some(false)
+        } else if completed && actions.iter().any(|a| a["outcome"] == "succeeded") {
+            Some(true)
+        } else {
+            None
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,48 +221,5 @@ mod tests {
             ),
             SkillObservations::default()
         );
-    }
-}
-
-pub(crate) fn is_edit(a: &Value) -> bool {
-    matches!(
-        a["tool"].as_str(),
-        Some("git.apply_patch" | "workspace.edit_file" | "workspace.write_file")
-    ) && a["outcome"] == "succeeded"
-}
-
-fn is_check(a: &Value) -> bool {
-    a["command_result"]["test_runner"].is_string()
-        || (a["tool"] == "repository.test" && a["command_result"].is_object())
-}
-
-pub(crate) fn observe(
-    scope: SkillContext,
-    actions: &[Value],
-    disposition: &RunDisposition,
-    switched: bool,
-) -> SkillObservations {
-    if matches!(disposition, RunDisposition::Cancelled { .. }) {
-        return SkillObservations::default();
-    }
-    let completed = matches!(disposition, RunDisposition::Completed { .. });
-    SkillObservations {
-        navigation: scope
-            .navigation
-            .then(|| navigation(actions, completed))
-            .flatten(),
-        verification: scope
-            .verification
-            .then(|| verification(actions, completed))
-            .flatten(),
-        tools: if !scope.tools {
-            None
-        } else if switched {
-            Some(false)
-        } else if completed && actions.iter().any(|a| a["outcome"] == "succeeded") {
-            Some(true)
-        } else {
-            None
-        },
     }
 }

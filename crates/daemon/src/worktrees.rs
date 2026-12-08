@@ -887,9 +887,7 @@ async fn run_git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<String, Work
     }
 }
 
-/// Like [`run_git`], with extra environment variables — used only for the
-/// temp-index untracked capture, where `GIT_INDEX_FILE` must point at a private
-/// index so the real one is never touched.
+/// Like [`run_git`], with environment overrides scoped to this Git command.
 async fn run_git_env<S: AsRef<OsStr>>(
     dir: &Path,
     envs: &[(&str, &OsStr)],
@@ -1268,8 +1266,19 @@ async fn workspace_snapshot_commit(
     if working == base_tree && staged == base_tree {
         return Ok((base.to_string(), CheckpointKind::Commit));
     }
-    let index_parent = run_git(
+    // These are daemon-owned checkpoint objects, so they need a Git identity
+    // even on a fresh clone without user.name or user.email.
+    let name = OsStr::new("Codypendent");
+    let email = OsStr::new("codypendent@localhost");
+    let identity = [
+        ("GIT_AUTHOR_NAME", name),
+        ("GIT_AUTHOR_EMAIL", email),
+        ("GIT_COMMITTER_NAME", name),
+        ("GIT_COMMITTER_EMAIL", email),
+    ];
+    let index_parent = run_git_env(
         worktree,
+        &identity,
         &[
             "commit-tree",
             staged.trim(),
@@ -1280,8 +1289,9 @@ async fn workspace_snapshot_commit(
         ],
     )
     .await?;
-    let snapshot = run_git(
+    let snapshot = run_git_env(
         worktree,
+        &identity,
         &[
             "commit-tree",
             working.trim(),
@@ -2536,6 +2546,32 @@ mod tests {
             rows, 1,
             "the refused re-allocation must not delete the lease row"
         );
+    }
+
+    #[tokio::test]
+    async fn workspace_snapshot_uses_internal_identity_without_git_user() {
+        let dir = tempdir().unwrap();
+        let repo = init_repo(dir.path());
+        let base = run_git(&repo, &["rev-parse", "HEAD"]).await.unwrap();
+        git(&repo, &["config", "--local", "user.useConfigOnly", "true"]);
+        git(&repo, &["config", "--local", "user.name", ""]);
+        git(&repo, &["config", "--local", "user.email", ""]);
+        std::fs::write(repo.join("README.md"), "dirty workspace\n").unwrap();
+
+        let (snapshot, kind) = workspace_snapshot_commit(&repo, base.trim(), "workspace snapshot")
+            .await
+            .unwrap();
+        assert_eq!(kind, CheckpointKind::Stash);
+        let staged = format!("{snapshot}^2");
+        for commit in [&snapshot, &staged] {
+            let ident = run_git(&repo, &["show", "-s", "--format=%an|%ae|%cn|%ce", commit])
+                .await
+                .unwrap();
+            assert_eq!(
+                ident.trim(),
+                "Codypendent|codypendent@localhost|Codypendent|codypendent@localhost"
+            );
+        }
     }
 
     #[tokio::test]

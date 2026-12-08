@@ -236,7 +236,7 @@ fn explicit_commands(objective: &str) -> Vec<(String, String)> {
 
 fn trailing_command_list(line: &str) -> Option<&str> {
     let boundary = line.to_ascii_lowercase().rfind(". after ")? + 2;
-    if line[..boundary].matches('`').count() % 2 != 0 {
+    if !line[..boundary].matches('`').count().is_multiple_of(2) {
         return None;
     }
     let tail = explicit_instruction(&line[boundary..])?;

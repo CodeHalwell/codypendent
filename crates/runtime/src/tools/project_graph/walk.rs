@@ -74,10 +74,9 @@ impl<'a> Inventory<'a> {
                     .unwrap_or(allowed)
                     .components()
                     .any(|c| c.as_os_str() == ".git")
+                && scan.scan_root(allowed, focus).is_err()
             {
-                if scan.scan_root(allowed, focus).is_err() {
-                    scan.coverage.unreadable_entries += 1;
-                }
+                scan.coverage.unreadable_entries += 1;
             }
         }
         scan.paths.sort_unstable();
