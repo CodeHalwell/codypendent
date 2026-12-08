@@ -376,14 +376,14 @@ describe("RemoteUiRenderer DOM", () => {
     store.apply({ type: "snapshot", document: grid(3, 1) }, ATTESTED_PLACEMENT);
     render();
     const style = (): string => container.querySelector<HTMLElement>('[data-ui-primitive="Grid"] > div')?.style.gridTemplateColumns ?? "";
-    expect(style()).toBe("repeat(3, minmax(0, 1fr))");
+    expect(style()).toBe("repeat(3, minmax(0px, 1fr))");
 
     store.apply({ type: "snapshot", document: grid(["2fr", "40%", 120, "url(evil)"], 2) }, ATTESTED_PLACEMENT);
     render();
-    expect(style()).toBe("2fr minmax(0, 40%) 120px");
+    expect(style()).toBe("2fr minmax(0px, 40%) 120px");
 
     store.apply({ type: "snapshot", document: grid(undefined, 3) }, ATTESTED_PLACEMENT);
     render();
-    expect(style()).toBe("repeat(2, minmax(0, 1fr))");
+    expect(style()).toBe("repeat(2, minmax(0px, 1fr))");
   });
 });
