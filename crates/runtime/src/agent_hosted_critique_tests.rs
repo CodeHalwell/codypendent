@@ -109,7 +109,20 @@ fn commits(temp: &Path) -> (PathBuf, PathBuf) {
     let tree = temp.join("worktree");
     git(&repo, &["init", "-q"]);
     std::fs::write(repo.join("answer.py"), "def answer():\n    return 0\n").unwrap();
-    std::fs::write(repo.join("test_answer.py"), "import unittest\nfrom answer import answer\nclass Contract(unittest.TestCase):\n    def test_answer(self):\n        self.assertIn(answer(), (1, 2))\n").unwrap();
+    // A same-size revision can share the draft's bytecode timestamp.
+    std::fs::write(
+        repo.join("test_answer.py"),
+        r#"import runpy
+import unittest
+
+
+class Contract(unittest.TestCase):
+    def test_answer(self):
+        answer = runpy.run_path("answer.py")["answer"]
+        self.assertIn(answer(), (1, 2))
+"#,
+    )
+    .unwrap();
     git(&repo, &["add", "--", "answer.py", "test_answer.py"]);
     git(
         &repo,

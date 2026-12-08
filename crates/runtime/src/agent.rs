@@ -14344,12 +14344,18 @@ context_tokens = 1000000
                 .collect::<Vec<_>>();
             if cfg!(unix) {
                 expected.push(ListDirectory::NAME.to_string());
+                expected.push(crate::tools::ProjectGraph::NAME.to_string());
             }
             expected
         };
 
         // Ask / Explore (read_only: no writes, no commands, no network).
-        let reads = set(&[ReadFile::NAME, Search::NAME, MemoryRemember::NAME]);
+        let reads = set(&[
+            ReadFile::NAME,
+            READ_FILES,
+            Search::NAME,
+            MemoryRemember::NAME,
+        ]);
         assert_eq!(names(AgentMode::Ask), reads, "Ask offers the reads only");
         assert_eq!(
             names(AgentMode::Explore),
@@ -14361,6 +14367,7 @@ context_tokens = 1000000
         let plan_tools = set(&[
             Shell::NAME,
             ReadFile::NAME,
+            READ_FILES,
             Search::NAME,
             GitDiff::NAME,
             WriteFile::NAME,
@@ -14378,6 +14385,7 @@ context_tokens = 1000000
         let review_tools = set(&[
             Shell::NAME,
             ReadFile::NAME,
+            READ_FILES,
             Search::NAME,
             GitDiff::NAME,
             MemoryRemember::NAME,
@@ -14393,6 +14401,7 @@ context_tokens = 1000000
         let everything = set(&[
             Shell::NAME,
             ReadFile::NAME,
+            READ_FILES,
             Search::NAME,
             GitDiff::NAME,
             ApplyPatch::NAME,
