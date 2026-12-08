@@ -63,7 +63,7 @@ const UI_WORKER_CPU_SECONDS: u64 = 300;
 const UI_WORKER_OUTPUT_MB: u64 = 256;
 
 // V8 reserves address ranges independently of the resident memory it uses.
-const NODE_LINUX_ADDRESS_SPACE_HEADROOM_MB: u64 = 1024;
+const NODE_LINUX_ADDRESS_SPACE_HEADROOM_MB: u64 = 2048;
 
 /// The wall clock a `ui-component` worker runs under, given what its manifest
 /// declared.
