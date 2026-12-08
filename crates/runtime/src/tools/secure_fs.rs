@@ -33,6 +33,43 @@ pub(crate) fn open_read(path: &Path, scope: &PathScope) -> Result<ScopedFile, To
     open_scoped(path, scope, Access::Read, false)
 }
 
+pub(crate) struct ScopedDirectory {
+    pub path: PathBuf,
+    pub file: std::fs::File,
+}
+
+#[cfg(unix)]
+pub(crate) fn open_directory(path: &Path, scope: &PathScope) -> Result<ScopedDirectory, ToolError> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    let (resolved, root, components) = authorized_path(path, scope)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let mut directory = open(&root, flags, Mode::empty()).map_err(errno_to_io)?;
+    for component in components {
+        directory = openat(&directory, component, flags, Mode::empty()).map_err(errno_to_io)?;
+    }
+    Ok(ScopedDirectory {
+        path: resolved,
+        file: std::fs::File::from(directory),
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_directory(path: &Path, scope: &PathScope) -> Result<ScopedDirectory, ToolError> {
+    let (resolved, verdict) = scope.resolve(path);
+    match verdict {
+        ScopeVerdict::Denied => Err(ToolError::PathDenied(resolved)),
+        ScopeVerdict::OutsideRoots => Err(ToolError::PathOutOfScope(resolved)),
+        ScopeVerdict::Allowed => Err(ToolError::Other(anyhow::anyhow!(
+            "secure directory inspection is unsupported on this platform"
+        ))),
+    }
+}
+
+pub(crate) fn entry_allowed(path: &Path, scope: &PathScope) -> bool {
+    !scope.deny.iter().any(|denied| path.starts_with(denied))
+        && scope.classify(path) == ScopeVerdict::Allowed
+}
+
 pub(crate) fn open_edit(path: &Path, scope: &PathScope) -> Result<ScopedFile, ToolError> {
     open_scoped(path, scope, Access::ReadWrite, false)
 }
@@ -58,34 +95,20 @@ fn open_scoped(
     use rustix::fs::{fcntl_getfl, fcntl_setfl, mkdirat, open, openat, Mode, OFlags};
     use rustix::io::Errno;
 
-    let (resolved, verdict) = scope.resolve(path);
-    match verdict {
-        ScopeVerdict::Allowed => {}
-        ScopeVerdict::Denied => return Err(ToolError::PathDenied(resolved)),
-        ScopeVerdict::OutsideRoots => return Err(ToolError::PathOutOfScope(resolved)),
+    let (resolved, mut root, mut components) = authorized_path(path, scope)?;
+    if components.is_empty() && matches!(access, Access::Read) {
+        // An allow-listed file can itself be a scope root. Open only its exact leaf.
+        if let Some(name) = root.file_name() {
+            components.push(name.to_owned());
+            root.pop();
+        }
     }
-    let root = scope
-        .roots
-        .iter()
-        .filter(|root| resolved.starts_with(root))
-        .max_by_key(|root| root.components().count())
-        .ok_or_else(|| ToolError::PathOutOfScope(resolved.clone()))?;
-    let relative = resolved
-        .strip_prefix(root)
-        .map_err(|_| ToolError::PathOutOfScope(resolved.clone()))?;
-    let components = relative
-        .components()
-        .map(|component| match component {
-            Component::Normal(value) => Ok(value.to_os_string()),
-            _ => Err(ToolError::PathOutOfScope(resolved.clone())),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let Some((leaf, parents)) = components.split_last() else {
         return Err(ToolError::NotRegularFile(resolved));
     };
 
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    let mut dir = open(root, dir_flags, Mode::empty()).map_err(errno_to_io)?;
+    let mut dir = open(&root, dir_flags, Mode::empty()).map_err(errno_to_io)?;
     for component in parents {
         match openat(&dir, component, dir_flags, Mode::empty()) {
             Ok(next) => dir = next,
@@ -100,17 +123,7 @@ fn open_scoped(
         }
     }
 
-    // `O_NONBLOCK` on the leaf open, always. The refusal below rejects anything
-    // that is not a regular file, but it can only run once `openat` has
-    // *returned* — and on a FIFO the open itself is what blocks: `O_RDONLY`
-    // waits for a writer, `O_WRONLY` waits for a reader, both without bound. A
-    // `mkfifo` dropped into the worktree by any allowed build command therefore
-    // wedged the tool past the step's wall clock (which is only checked between
-    // steps) and leaked the thread that asked. With the flag set the open
-    // returns immediately — with a descriptor for a FIFO that has a peer, or
-    // `ENXIO` for one that does not — and the refusal gets to run either way.
-    // Character devices that block on open (a tty, a modem line) are closed off
-    // by the same flag.
+    // O_NONBLOCK must precede the regular-file check: opening a FIFO can block.
     let leaf_flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
     let (fd, created) = match access {
         Access::Read => (
@@ -142,13 +155,6 @@ fn open_scoped(
     if !file.metadata()?.is_file() {
         return Err(ToolError::NotRegularFile(resolved));
     }
-
-    // Regular file confirmed, so drop `O_NONBLOCK` again: it was only ever
-    // needed to survive the open. Leaving it set would hand every caller a
-    // descriptor whose `read`/`write` may legally come back short or with
-    // `EAGAIN` — and the callers here are ordinary blocking readers and
-    // writers. On Linux a regular file ignores the flag, which is exactly why
-    // leaving it would be a latent trap rather than an obvious one.
     let flags = fcntl_getfl(&file).map_err(errno_to_io)?;
     fcntl_setfl(&file, flags - OFlags::NONBLOCK).map_err(errno_to_io)?;
     Ok(ScopedFile {
@@ -158,6 +164,37 @@ fn open_scoped(
         dir,
         leaf: leaf.clone(),
     })
+}
+
+#[cfg(unix)]
+fn authorized_path(
+    path: &Path,
+    scope: &PathScope,
+) -> Result<(PathBuf, PathBuf, Vec<OsString>), ToolError> {
+    let (resolved, verdict) = scope.resolve(path);
+    match verdict {
+        ScopeVerdict::Allowed => {}
+        ScopeVerdict::Denied => return Err(ToolError::PathDenied(resolved)),
+        ScopeVerdict::OutsideRoots => return Err(ToolError::PathOutOfScope(resolved)),
+    }
+    let root = scope
+        .roots
+        .iter()
+        .filter(|root| resolved.starts_with(root))
+        .max_by_key(|root| root.components().count())
+        .ok_or_else(|| ToolError::PathOutOfScope(resolved.clone()))?
+        .clone();
+    let relative = resolved
+        .strip_prefix(&root)
+        .map_err(|_| ToolError::PathOutOfScope(resolved.clone()))?;
+    let components = relative
+        .components()
+        .map(|component| match component {
+            Component::Normal(value) => Ok(value.to_os_string()),
+            _ => Err(ToolError::PathOutOfScope(resolved.clone())),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((resolved, root, components))
 }
 
 /// Replace `scoped`'s contents with `bytes` **atomically**: write a fresh

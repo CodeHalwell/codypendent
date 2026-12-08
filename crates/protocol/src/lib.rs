@@ -91,7 +91,7 @@ pub use input::{
 };
 pub use marketplace::*;
 pub use memory::{MemoryEvidence, MemoryScope, MemoryScopeTier, MemoryView};
-pub use model::{ModelProbe, ModelReadiness};
+pub use model::{ModelProbe, ModelReadiness, HOSTED_AUTO_MODEL_ID, HOSTED_CRITIQUE_MODEL_ID};
 pub use question::{QuestionOption, QuestionOutcome, QuestionPrompt};
 pub use remote_ui::*;
 pub use run::{

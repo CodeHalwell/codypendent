@@ -272,7 +272,7 @@ async fn seed_foreign_session(
 
     sqlx::query(
         "INSERT INTO runs (id, session_id, objective, state, mode, model_policy, budget_json) \
-         VALUES (?, ?, 'their run', 'AwaitingApproval', 'Build', 'hosted-default', '{}')",
+         VALUES (?, ?, 'their run', 'WaitingForApproval', 'Build', 'hosted-default', '{}')",
     )
     .bind(run_id.to_string())
     .bind(session_id.to_string())
@@ -1067,7 +1067,7 @@ async fn seed_owned_run_and_approval(
     let now = chrono::Utc::now().to_rfc3339();
     sqlx::query(
         "INSERT INTO runs (id, session_id, objective, state, mode, model_policy, budget_json) \
-         VALUES (?, ?, 'my run', 'AwaitingApproval', 'Build', 'hosted-default', '{}')",
+         VALUES (?, ?, 'my run', 'WaitingForApproval', 'Build', 'hosted-default', '{}')",
     )
     .bind(run_id.to_string())
     .bind(session_id.to_string())

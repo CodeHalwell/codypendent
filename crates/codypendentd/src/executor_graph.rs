@@ -35,8 +35,8 @@ impl CodeGraphQueries for ReadyCodeGraph {
         if lock_recovering(&self.scanned).get(&repository) != Some(&revision) {
             return Err(
                 "The code graph has not finished indexing this repository's current revision. \
-                 Retry shortly or rebuild the code graph. Use workspace.search and \
-                 workspace.read_file in the meantime."
+                 Use graph.project for live worktree paths and file relationships, or \
+                 workspace.search to find a symbol while indexing finishes."
                     .to_string(),
             );
         }

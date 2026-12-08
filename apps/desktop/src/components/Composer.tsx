@@ -22,6 +22,8 @@ interface ComposerProps {
    */
   statusLabel?: string | null;
   onOpenModels?: () => void;
+  modelPicker?: React.ReactNode;
+  approvalPicker?: React.ReactNode;
   onOpenMode?: () => void;
   /**
    * Lifted draft state. The composer unmounts on every trip to another view
@@ -115,6 +117,8 @@ export const Composer: React.FC<ComposerProps> = ({
   onSend,
   statusLabel,
   onOpenModels,
+  modelPicker,
+  approvalPicker,
   onOpenMode,
   draft,
   onDraftChange,
@@ -279,11 +283,12 @@ export const Composer: React.FC<ComposerProps> = ({
                 <Layers3 size={14} aria-hidden="true" /><span>{modeLabel}</span><ChevronDown size={12} aria-hidden="true" />
               </button>
             ) : separatedDefaults ? <span className="composer-config"><Layers3 size={14} aria-hidden="true" />{modeLabel}</span> : null}
-            {onOpenModels ? (
+            {modelPicker ?? (onOpenModels ? (
               <button type="button" className="composer-config composer-model" onClick={onOpenModels} title="Choose the model for your next run">
                 <Cpu size={14} aria-hidden="true" /><span>{modelLabel}</span><ChevronDown size={12} aria-hidden="true" />
               </button>
-            ) : separatedDefaults ? <span className="composer-config composer-model"><Cpu size={14} aria-hidden="true" /><span>{modelLabel}</span></span> : null}
+            ) : separatedDefaults ? <span className="composer-config composer-model"><Cpu size={14} aria-hidden="true" /><span>{modelLabel}</span></span> : null)}
+            {approvalPicker}
           </div>
           <div className="composer-controls">
             {lifecycle === "pause" && onPause && (

@@ -11,6 +11,10 @@ use chrono::{DateTime, Utc};
 
 use ratatui::layout::Rect;
 
+pub use crate::tool_output::{
+    pending_tool_output_preview, supports_tool_output_preview, ToolOutputPreview,
+    ToolOutputPreviewData, MAX_TOOL_OUTPUT_PREVIEW_BYTES,
+};
 use codypendent_protocol::{
     AgentMode, ApprovalId, ArtifactRef, BudgetDimension, ChangeSetId, CheckpointId, DocumentId,
     DocumentMutation, ModelId, ProposedAction, QuestionId, QuestionPrompt, Risk, RunDisposition,
@@ -25,6 +29,21 @@ use crate::theme::{Theme, ThemeVariant};
 /// reducer paging logic, and the CLI's SQLite query so range labels and page
 /// boundaries cannot drift.
 pub const EDGE_PAGE_SIZE: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalMode {
+    Auto,
+    Ask,
+}
+
+impl ApprovalMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Ask => "Ask",
+        }
+    }
+}
 
 /// Which pane currently has keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,7 +256,9 @@ pub enum Overlay {
     None,
     /// First-run setup shell. It owns only triage, skip confirmation, and the
     /// short validation wait; provider/model discovery reuses existing flows.
-    Onboard { step: OnboardStep },
+    Onboard {
+        step: OnboardStep,
+    },
     /// Provider picker scoped to exactly one onboarding class. This is separate
     /// from `/provider` so the triage choice cannot silently dissolve into an
     /// unfiltered catalog, and so Esc has an unambiguous return destination.
@@ -255,7 +276,10 @@ pub enum Overlay {
     /// The new-run objective prompt (buffer inline).
     NewRun(String),
     /// Session/resume picker overlay (Adoption 11 S1).
-    SessionPicker { query: String, selected: usize },
+    SessionPicker {
+        query: String,
+        selected: usize,
+    },
     /// The Session Library: DAEMON-ranked global search over every session this
     /// principal owns, plus the lifecycle verbs (rename / pin / archive /
     /// restore / delete / export). Distinct from [`Overlay::SessionPicker`],
@@ -293,7 +317,9 @@ pub enum Overlay {
     /// The steering-text prompt (buffer inline).
     Steering(String),
     /// A cancellation confirmation pinned to the run the operator reviewed.
-    ConfirmCancel { run_id: RunId },
+    ConfirmCancel {
+        run_id: RunId,
+    },
     /// The Skill Studio browser (STEP 2.6): the [`AppState::skills`] list plus a
     /// detail panel that shows the selected skill's description, risk, and its
     /// requested permissions **verbatim** ("skill permissions are visible").
@@ -303,7 +329,9 @@ pub enum Overlay {
     /// been revealed by the "open source" affordance — the TUI does no I/O, so
     /// opening surfaces the full source string in place; a real file-open is the
     /// CLI's job later ("every retrieved memory opens its source").
-    Memory { source_open: bool },
+    Memory {
+        source_open: bool,
+    },
     /// Curated, governed learnings only. Unlike legacy Memory this excludes
     /// transcript-like episodic capture and never carries raw source material.
     Journey,
@@ -365,7 +393,10 @@ pub enum Overlay {
         permission_diff: String,
     },
     /// Reject the exact pending update receipt.
-    ConfirmUiPluginReject { plugin_id: String, receipt: String },
+    ConfirmUiPluginReject {
+        plugin_id: String,
+        receipt: String,
+    },
     /// Confirm enabling an installed plugin at the requested scope. Enabling is
     /// a trust transition, so the browser key opens this host-owned prompt and
     /// only confirmation emits the enable intent.
@@ -375,14 +406,23 @@ pub enum Overlay {
         permission_summary: String,
     },
     /// Revoke the selected plugin and tear down its workers.
-    ConfirmUiPluginRevoke { plugin_id: String },
+    ConfirmUiPluginRevoke {
+        plugin_id: String,
+    },
     /// Confirm cancellation of a durable workflow run.
-    ConfirmWorkflowCancel { workflow_run_id: String },
+    ConfirmWorkflowCancel {
+        workflow_run_id: String,
+    },
     /// JSON inputs for a new durable workflow run. Blank means `{}`.
-    WorkflowInputs { workflow_id: String, buffer: String },
+    WorkflowInputs {
+        workflow_id: String,
+        buffer: String,
+    },
     /// Create a repository Kanban card. Submit posts a typed `task` artifact to
     /// the repository board; Esc returns to the board without writing.
-    KanbanNew { buffer: String },
+    KanbanNew {
+        buffer: String,
+    },
     /// Post an operator-authored open question to one workflow run's
     /// Blackboard. Questions deliberately carry no unverified factual claim.
     BlackboardPost {
@@ -393,7 +433,10 @@ pub enum Overlay {
     /// so the growing feature set stays reachable without consuming a single-key
     /// binding each. `query` is the live filter; `selected` indexes the filtered
     /// results (reset to 0 whenever the query changes). Opened with `/`.
-    Palette { query: String, selected: usize },
+    Palette {
+        query: String,
+        selected: usize,
+    },
     /// Host-owned council creation wizard. It selects only configured model
     /// profiles; persistence and final validation happen in the CLI harness.
     CouncilBuilder(CouncilBuilderState),
@@ -412,10 +455,15 @@ pub enum Overlay {
     /// buffer for what the focused council should deliberate. Submitting
     /// emits `Intent::RunCouncil` and returns to the browser, which shows
     /// progress as it streams back until the host-driven run completes.
-    CouncilRunObjective { name: String, buffer: String },
+    CouncilRunObjective {
+        name: String,
+        buffer: String,
+    },
     /// Confirm removal of a council definition (`d` from the browser). Its
     /// prior saved run reports remain on disk — only the definition goes.
-    ConfirmCouncilDelete { name: String },
+    ConfirmCouncilDelete {
+        name: String,
+    },
     /// The Docs Studio block-edit prompt (Phase 4 STEP 4.3 client wiring): a
     /// single-line buffer for the text to insert into the focused block. On submit
     /// the reducer acquires the block's edit lease and, once granted, sends the
@@ -437,13 +485,21 @@ pub enum Overlay {
     /// The Docs Studio new-document prompt: a single-line title buffer. Submit
     /// sends `CreateDocument` (rubric #4 — before this the Docs Studio browsed a
     /// set nothing could populate).
-    DocNew { buffer: String },
+    DocNew {
+        buffer: String,
+    },
     /// The Docs Studio new-block prompt: text for a paragraph inserted directly
     /// below the focused block (or at the top of an empty document).
-    DocInsert { index: u32, buffer: String },
+    DocInsert {
+        index: u32,
+        buffer: String,
+    },
     /// Confirm deleting the focused block. Destructive and un-undoable from the
     /// TUI, so it never fires straight off a keypress.
-    DocDeleteConfirm { block_id: String, label: String },
+    DocDeleteConfirm {
+        block_id: String,
+        label: String,
+    },
     /// Step 1 of publishing the focused document: which of the three publish
     /// targets it is heading for (outcome 18 F10). `selected` indexes
     /// [`DOC_PUBLISH_TARGETS`]. The daemon has always supported all three and
@@ -485,7 +541,11 @@ pub enum Overlay {
     /// Marks the model serving the active run as current; `Enter` stages the
     /// focused row on [`AppState::pending_model`] (advisory only this task —
     /// MP2 wires it to actually pin the next run's model).
-    ModelPicker { query: String, selected: usize },
+    ModelPicker {
+        query: String,
+        selected: usize,
+    },
+    ModelContextEdit(ModelContextEdit),
     /// Host-owned confirmation for removing one configured model. The picker
     /// filter/cursor travel with the prompt so `n`/`Esc`, success, and failure
     /// all return to the same browsing context.
@@ -502,7 +562,10 @@ pub enum Overlay {
     /// (reset to 0 whenever the query changes) — the same shape as
     /// [`Overlay::ModelPicker`]. `Enter` (or `Tab`) begins the add-model flow
     /// for the focused provider (model-discovery).
-    ProviderPicker { query: String, selected: usize },
+    ProviderPicker {
+        query: String,
+        selected: usize,
+    },
     /// Explicit consent for Codypendent's pinned Antigravity community bridge.
     /// Google does not provide this ACP server and the bridge project warns of
     /// possible Terms/account risk. The originating picker state is retained so
@@ -521,14 +584,20 @@ pub enum Overlay {
     /// the query changes) — the same shape as [`Overlay::ModelPicker`].
     /// `Enter` sets [`AppState::default_mode`]; the current default is marked
     /// in the list.
-    ModePicker { query: String, selected: usize },
+    ModePicker {
+        query: String,
+        selected: usize,
+    },
     /// The theme picker, opened from the command palette's `/theme` entry: the
     /// seven built-in variants plus any data-only packs the CLI loaded at boot
     /// ([`AppState::themes`]). The same filter/selection shape as
     /// [`Overlay::ModePicker`]; moving the cursor previews the focused theme
     /// across the WHOLE shell (see [`AppState::effective_theme`]), and `Enter`
     /// keeps it and asks the harness to persist it.
-    ThemePicker { query: String, selected: usize },
+    ThemePicker {
+        query: String,
+        selected: usize,
+    },
     /// Add-model flow, free-text fallback (step 2): the provider-side model name,
     /// for the catalog provider chosen in step 1 (`provider_id`). `requires_key`
     /// was read from that provider's card. `api_key`:
@@ -597,7 +666,10 @@ pub enum Overlay {
     /// the query changes) — the same shape as [`Overlay::ModePicker`]. `Enter`
     /// opens the masked set/replace prompt; `Delete` on a row with a stored key
     /// opens the remove confirm.
-    ApiKeys { query: String, selected: usize },
+    ApiKeys {
+        query: String,
+        selected: usize,
+    },
     /// The `/keys` set/replace prompt (D1): a masked single-line buffer for the
     /// key being saved against `target`. `buffer` is the redacting [`SecretKey`]
     /// newtype (masked in render, redacted in `Debug`). On submit, emits
@@ -610,7 +682,9 @@ pub enum Overlay {
     /// The `/keys` remove confirmation (D1): `y`/`Enter` emits
     /// [`Intent::RemoveApiKey`]; `n`/`Esc` dismisses. Opened by `Delete` on a row
     /// whose status is [`KeyStatus::Stored`].
-    ApiKeyRemoveConfirm { target: KeyTarget },
+    ApiKeyRemoveConfirm {
+        target: KeyTarget,
+    },
 
     /// Local models: browse the Unsloth GGUF catalog, step 1 of 4 — a
     /// fuzzy-filterable list of repos fetched from the Hugging Face Hub,
@@ -718,7 +792,7 @@ pub struct ToolCard {
     /// The approval this proposal is gated on, if any.
     pub approval_id: Option<ApprovalId>,
     /// Inline output preview text for completed tools (Action 3).
-    pub output_preview: Option<String>,
+    pub output_preview: Option<ToolOutputPreview>,
     /// Whether the card is expanded to show detail.
     pub expanded: bool,
 }
@@ -923,6 +997,7 @@ pub enum TranscriptEntry {
     Model {
         text: String,
         rendered: Option<Vec<crate::markdown::RichLine>>,
+        model: Option<ModelId>,
     },
     /// A tool card (boxed: it is by far the largest variant).
     Tool(Box<ToolCard>),
@@ -952,7 +1027,11 @@ pub enum TranscriptEntry {
     /// the answer. Kept in transcript position rather than swept into
     /// [`Self::Backstage`], so it is visible WHERE the model thought — one dim
     /// foldable line — instead of being pooled at the top of the run.
-    Reasoning { text: String, expanded: bool },
+    Reasoning {
+        text: String,
+        expanded: bool,
+        model: Option<ModelId>,
+    },
     /// A note appended to the session. Long/multiline notes fold by default,
     /// mirroring [`ToolCard`]/[`PatchSummary`]; `expanded` is client-only view
     /// state — it is never part of the `NoteAppended` wire event.
@@ -988,6 +1067,14 @@ pub enum TranscriptEntry {
 pub(crate) const NOTE_INLINE_LINE_THRESHOLD: usize = 2;
 
 impl TranscriptEntry {
+    #[must_use]
+    pub fn response_model(&self) -> Option<&ModelId> {
+        match self {
+            Self::Model { model, .. } | Self::Reasoning { model, .. } => model.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Whether this entry renders a collapsible head — a tool card, a patch
     /// diff, the backstage fold, a long note, or a failed run's raw error
     /// chain. The single source of truth for RULE 3 parity here: the renderer
@@ -1739,6 +1826,24 @@ pub enum ModelReadiness {
     Unavailable(String),
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ProviderCatalogStatus {
+    #[default]
+    Idle,
+    Loading,
+    Failed(String),
+}
+
+impl ProviderCatalogStatus {
+    pub fn message(&self) -> Option<&'static str> {
+        match self {
+            Self::Idle => None,
+            Self::Loading => Some("Discovering installed providers…"),
+            Self::Failed(_) => Some("Provider discovery failed; /refresh-agents to retry"),
+        }
+    }
+}
+
 /// A model-picker card (MP1): one selectable model from `models.toml`,
 /// enriched with its measured profile from the `model_profiles` table when one
 /// exists. Self-contained — the TUI never depends on `codypendent-routing`;
@@ -1766,6 +1871,18 @@ pub struct ModelCard {
     /// The model's declared context window, in tokens, when a profile
     /// exists.
     pub context_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelContextEdit {
+    pub model_id: ModelId,
+    pub current: Option<u64>,
+    pub buffer: String,
+    pub cursor: usize,
+    pub query: String,
+    pub selected: usize,
+    pub return_to_picker: bool,
+    pub error: Option<String>,
 }
 
 impl ModelCard {
@@ -1807,6 +1924,38 @@ pub(crate) fn filter_models(models: &[ModelCard], query: &str) -> Vec<usize> {
         })
         .map(|(idx, _)| idx)
         .collect()
+}
+
+pub(crate) const HOSTED_AUTO_ROW: usize = usize::MAX;
+pub(crate) const HOSTED_AUTO_LABEL: &str = "Hosted Auto";
+pub(crate) const HOSTED_AUTO_DESCRIPTION: &str =
+    "Route by task difficulty. Primary attempts can retry on the stronger tier.";
+pub(crate) const HOSTED_CRITIQUE_ROW: usize = usize::MAX - 1;
+pub(crate) const HOSTED_CRITIQUE_LABEL: &str = "Hosted Critique";
+pub(crate) const HOSTED_CRITIQUE_DESCRIPTION: &str =
+    "GPT-6.2 Sol implements the task, then a different hosted model reviews the patch.";
+
+pub(crate) fn filter_run_models(
+    models: &[ModelCard],
+    query: &str,
+    mode: AgentMode,
+    hosted_critique_configured: bool,
+) -> Vec<usize> {
+    let mut matches = filter_models(models, query);
+    let needle = query.trim().to_ascii_lowercase();
+    if "hosted auto".contains(&needle)
+        || codypendent_protocol::HOSTED_AUTO_MODEL_ID.contains(&needle)
+    {
+        matches.push(HOSTED_AUTO_ROW);
+    }
+    if mode == AgentMode::Build
+        && hosted_critique_configured
+        && ("hosted critique".contains(&needle)
+            || codypendent_protocol::HOSTED_CRITIQUE_MODEL_ID.contains(&needle))
+    {
+        matches.push(HOSTED_CRITIQUE_ROW);
+    }
+    matches
 }
 
 /// Configured model rows matching a council-picker query, excluding profiles
@@ -2136,6 +2285,16 @@ impl ProviderCard {
 }
 
 impl AppState {
+    pub fn approval_mode_label(&self) -> &'static str {
+        if self.approval_mode_pending {
+            "updating"
+        } else {
+            self.approval_mode
+                .map(ApprovalMode::label)
+                .unwrap_or("unavailable")
+        }
+    }
+
     /// The probe result for a provider, when it was probed.
     #[must_use]
     pub fn local_endpoint(&self, provider_id: &str) -> Option<&LocalEndpoint> {
@@ -2582,6 +2741,7 @@ pub struct AppState {
     pub runs: Vec<RunView>,
     /// Index into `runs` of the selected run.
     pub selected_run: usize,
+    pub tool_output_request_id: u64,
     /// A locally-issued first `StartRun` whose durable `RunStarted` has not yet
     /// folded back. While present, another empty-session submit remains
     /// editable instead of launching a duplicate run. It is cleared by a
@@ -2741,6 +2901,8 @@ pub struct AppState {
     /// [`ModelCard`] by the CLI harness. Populated once at attach; the
     /// [`Overlay::ModelPicker`] browser reads it.
     pub models: Vec<ModelCard>,
+    /// Daemon-owned passive readiness for the optional Hosted Critique picker row.
+    pub hosted_critique: Option<codypendent_protocol::ModelReadiness>,
     /// Index into `models` of the focused card — kept resolved to the
     /// picker's live filtered selection by the reducer, so
     /// [`AppState::focused_model`] reads uniformly with every other
@@ -2773,6 +2935,11 @@ pub struct AppState {
     /// CLI harness. Populated once at attach; the [`Overlay::ProviderPicker`]
     /// browser reads it.
     pub providers: Vec<ProviderCard>,
+    pub provider_catalog_status: ProviderCatalogStatus,
+    pub local_context_models: Vec<(ModelId, Option<u64>)>,
+    pub model_context_saving: Option<ModelId>,
+    pub approval_mode: Option<ApprovalMode>,
+    pub approval_mode_pending: bool,
     /// Which local model servers answered a TCP probe (P12), by provider id.
     /// Empty until the harness has probed — and empty in a client that never
     /// probes — so first-run setup can say "Ollama is answering on
@@ -2996,6 +3163,7 @@ impl AppState {
             session_closed: false,
             runs: Vec::new(),
             selected_run: 0,
+            tool_output_request_id: 0,
             pending_run_start: None,
             pending_approvals: Vec::new(),
             selected_approval: 0,
@@ -3045,6 +3213,7 @@ impl AppState {
             kanban: Vec::new(),
             selected_card: 0,
             models: Vec::new(),
+            hosted_critique: None,
             selected_model: 0,
             pending_model: None,
             runnable_models: Vec::new(),
@@ -3052,6 +3221,11 @@ impl AppState {
             onboard_validating_since: None,
             link: Link::Connected,
             providers: Vec::new(),
+            provider_catalog_status: ProviderCatalogStatus::Idle,
+            local_context_models: Vec::new(),
+            model_context_saving: None,
+            approval_mode: None,
+            approval_mode_pending: false,
             local_endpoints: Vec::new(),
             selected_provider: 0,
             key_status: Vec::new(),
@@ -3166,6 +3340,7 @@ impl AppState {
             | Overlay::LearningEdit { .. }
             | Overlay::SessionRename { .. }
             | Overlay::AddModelId { .. }
+            | Overlay::ModelContextEdit(_)
             | Overlay::AddModelKey { .. }
             | Overlay::AddModelProviderKey { .. }
             | Overlay::ApiKeySet { .. }
@@ -3455,6 +3630,21 @@ impl AppState {
         self.models.get(self.selected_model)
     }
 
+    pub fn clamp_model_picker_selection(&mut self) {
+        if let Overlay::ModelPicker { query, selected } = &mut self.overlay {
+            let matches = filter_run_models(
+                &self.models,
+                query,
+                self.default_mode,
+                self.hosted_critique.is_some(),
+            );
+            *selected = (*selected).min(matches.len().saturating_sub(1));
+            self.selected_model = matches.get(*selected).copied().unwrap_or(0);
+        } else {
+            self.selected_model = self.selected_model.min(self.models.len().saturating_sub(1));
+        }
+    }
+
     /// Why a configured model cannot be removed yet, if it is still part of
     /// live session routing. Deletion is intentionally limited to the
     /// configured [`ModelCard`] projection; provider-catalog rows never enter
@@ -3660,14 +3850,20 @@ impl AppState {
     /// Sanitized on the same terms: reasoning is model-controlled text reaching
     /// a terminal, so the escape-injection strip applies to it no less than to
     /// a reply.
-    pub(crate) fn append_reasoning_text(run: &mut RunView, text: &str, at: DateTime<Utc>) {
+    pub(crate) fn append_reasoning_text(
+        run: &mut RunView,
+        text: &str,
+        model: Option<ModelId>,
+        at: DateTime<Utc>,
+    ) {
         let text = crate::remote_ui::sanitize_terminal_text(text);
         if let Some(TranscriptEntry::Reasoning {
             text: existing,
             expanded: _,
+            model: existing_model,
         }) = run.transcript.last_mut()
         {
-            if existing.len() + text.len() <= MAX_MODEL_ENTRY_BYTES {
+            if *existing_model == model && existing.len() + text.len() <= MAX_MODEL_ENTRY_BYTES {
                 existing.push_str(&text);
                 return;
             }
@@ -3677,23 +3873,30 @@ impl AppState {
             TranscriptEntry::Reasoning {
                 text,
                 expanded: false,
+                model,
             },
             at,
         );
     }
 
-    pub(crate) fn append_model_text(run: &mut RunView, text: &str, at: DateTime<Utc>) {
+    pub(crate) fn append_model_text(
+        run: &mut RunView,
+        text: &str,
+        model: Option<ModelId>,
+        at: DateTime<Utc>,
+    ) {
         let text = crate::remote_ui::sanitize_terminal_text(text);
         if let Some(TranscriptEntry::Model {
             text: existing,
             rendered,
+            model: existing_model,
         }) = run.transcript.last_mut()
         {
             // Bound one coalesced model entry: an hours-long stream must not grow
             // a single String without limit (the full text is in the ledger; the
             // transcript is a view). Past the cap, start a fresh entry so the
             // entry-count cap in `push_entry` takes over.
-            if existing.len() + text.len() <= MAX_MODEL_ENTRY_BYTES {
+            if *existing_model == model && existing.len() + text.len() <= MAX_MODEL_ENTRY_BYTES {
                 existing.push_str(&text);
                 // The only entry that receives appends is the never-finalized
                 // streaming tail; keep its cache empty so it renders plain.
@@ -3706,6 +3909,7 @@ impl AppState {
             TranscriptEntry::Model {
                 text,
                 rendered: None,
+                model,
             },
             at,
         );

@@ -19,7 +19,11 @@
 
 use serde_json::Value;
 
-use super::{ApplyPatch, ArtifactRead, EditFile, ReadFile, Search, Shell, WebSearch};
+use crate::tool_inspection::READ_FILES;
+
+use super::{
+    ApplyPatch, ArtifactRead, EditFile, ListDirectory, ReadFile, Search, Shell, WebSearch,
+};
 
 /// Hard ceiling on a derived label's length, in `char`s. Longer values are
 /// truncated with a trailing `…`. Short enough to sit on one line next to the
@@ -55,7 +59,14 @@ const MAX_LABEL_CHARS: usize = 80;
 ///   argument that might not be safe to show.
 pub fn tool_label(tool: &str, args: &Value) -> Option<String> {
     let raw = match tool {
-        ReadFile::NAME | "read_file" => string_arg(args, &["path", "file", "filename"]),
+        ReadFile::NAME | "read_file" => {
+            page_label(args, string_arg(args, &["path", "file", "filename"]))
+        }
+        READ_FILES => args
+            .get("paths")
+            .and_then(Value::as_array)
+            .map(|paths| format!("{} files", paths.len())),
+        ListDirectory::NAME => Some(string_arg(args, &["path"]).unwrap_or_else(|| ".".into())),
         // `git.apply_patch`'s only payload is the full patch body (file
         // content) plus a `cwd` — there is no short path-like arg to show
         // today, and the patch text itself must NEVER surface as a label.
@@ -72,9 +83,7 @@ pub fn tool_label(tool: &str, args: &Value) -> Option<String> {
         EditFile::NAME | "edit_file" => string_arg(args, &["path", "file", "filename"]),
         Shell::NAME => shell_command_label(args),
         Search::NAME | "search" => string_arg(args, &["query", "pattern"]),
-        // `artifact.read`'s only argument is the artifact id — an opaque UUID,
-        // safe to show and exactly what identifies the call.
-        ArtifactRead::NAME => string_arg(args, &["id"]),
+        ArtifactRead::NAME => page_label(args, string_arg(args, &["id"])),
         // `web.search` (PR C1): the query is the label, like `workspace.search`.
         WebSearch::NAME => string_arg(args, &["query"]),
         // MCP client (PR B): an `mcp.<server>.<tool>` args schema is
@@ -90,6 +99,13 @@ pub fn tool_label(tool: &str, args: &Value) -> Option<String> {
     } else {
         Some(sanitized)
     }
+}
+
+fn page_label(args: &Value, label: Option<String>) -> Option<String> {
+    label.map(|label| match args.get("offset").and_then(Value::as_u64) {
+        Some(offset) => format!("{label} · byte {offset}"),
+        None => label,
+    })
 }
 
 /// The first of `keys` present in `args` as a non-empty JSON string.
@@ -151,6 +167,28 @@ mod tests {
         assert_eq!(
             tool_label("workspace.read_file", &json!({"path": "services/main.py"})),
             Some("services/main.py".to_string())
+        );
+    }
+
+    #[test]
+    fn inspection_labels_show_safe_page_location_and_directory() {
+        assert_eq!(
+            tool_label(
+                ReadFile::NAME,
+                &json!({"path":"src/main.rs","offset":4096,"content":"hidden"})
+            ),
+            Some("src/main.rs · byte 4096".into())
+        );
+        assert_eq!(
+            tool_label(
+                ArtifactRead::NAME,
+                &json!({"id":"saved-output","offset":1024})
+            ),
+            Some("saved-output · byte 1024".into())
+        );
+        assert_eq!(
+            tool_label(ListDirectory::NAME, &json!({})),
+            Some(".".into())
         );
     }
 

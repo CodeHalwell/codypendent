@@ -9,6 +9,11 @@ import type { ArtifactRef } from "@codypendent/protocol";
 import type { ApprovalGrant } from "./approval.js";
 import { Transcript } from "./components/Transcript.js";
 import { Composer } from "./components/Composer.js";
+import { RunModelPicker } from "./components/RunModelPicker.js";
+import { ApprovalModePicker } from "./components/ApprovalModePicker.js";
+import { StartupModelDiscovery } from "./components/StartupModelDiscovery.js";
+import { useStartupModelDiscovery } from "./useStartupModelDiscovery.js";
+import { modelLabel } from "./modelPresentation.js";
 import { PlanHandoff } from "./components/PlanHandoff.js";
 import { completedPlanHandoff } from "./planHandoff.js";
 import { createWorkflowLaunchMemory } from "./components/workflowInputs.js";
@@ -402,8 +407,8 @@ export const App: React.FC<AppProps> = ({
    * there is always followed by a return here).
    */
   const [runDefaultsLabel, setRunDefaultsLabel] = useState<string | null>(null);
-  const [modelDiscoveryReady, setModelDiscoveryReady] = useState(!shellAvailable());
-  const discoveryPromise = useRef<Promise<unknown> | null>(null);
+  const modelDiscovery = useStartupModelDiscovery(state.status === "connected" && shellAvailable(), localConfigClient, state.connectionEpoch);
+  const modelDiscoveryReady = !shellAvailable() || modelDiscovery.settled;
   const selectedModel = useRef<string | null>(null);
   const defaultsReadGeneration = useRef(0);
   /** The composer draft, lifted so a view round-trip cannot lose it. */
@@ -429,9 +434,10 @@ export const App: React.FC<AppProps> = ({
     if (generation !== defaultsReadGeneration.current || !stillWanted()) return;
     const mode = defaults.mode.type === "Unknown" ? "Build" : defaults.mode.type;
     selectedModel.current = defaults.model;
+    modelDiscovery.notifySelection();
     setRunDefaultsLabel(`${mode} mode · ${defaults.model ?? "model: daemon chooses"}`);
     onRead?.(defaults);
-  }, []);
+  }, [modelDiscovery.notifySelection]);
   useEffect(() => {
     if (currentView !== "sessions" || !shellAvailable()) {
       return;
@@ -444,7 +450,7 @@ export const App: React.FC<AppProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [currentView, modelDiscoveryReady, refreshRunDefaults]);
+  }, [currentView, modelDiscoveryReady, modelDiscovery.catalogRevision, refreshRunDefaults]);
   useEffect(() => {
     if (currentView !== "council" || !buildingCouncil || !shellAvailable()) {
       return;
@@ -464,7 +470,7 @@ export const App: React.FC<AppProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [currentView, buildingCouncil, modelDiscoveryReady]);
+  }, [currentView, buildingCouncil, modelDiscoveryReady, modelDiscovery.catalogRevision]);
 
   const [skills, setSkills] = useState<Loaded<SkillCard>>(unloaded);
   const [memories, setMemories] = useState<Loaded<MemoryCard>>(unloaded);
@@ -476,13 +482,6 @@ export const App: React.FC<AppProps> = ({
   const [pluginNotice, setPluginNotice] = useState<string | null>(null);
 
   const connected = state.status === "connected";
-  useEffect(() => {
-    if (!connected || !shellAvailable()) return;
-    let live = true;
-    setModelDiscoveryReady(false);
-    discoveryPromise.current = localConfigClient.discoverModels?.(true).catch(() => undefined).finally(() => { if (live) setModelDiscoveryReady(true); }) ?? null;
-    return () => { live = false; };
-  }, [connected, state.connectionEpoch]);
   const openSourceFile = useCallback(async (file: string, line?: number, runId?: string | null) => {
     if (!transport?.openWorkspace || !transport.workspaceTargets || !repository?.path) {
       throw new Error("Choose a repository in the desktop app before opening a source file.");
@@ -611,7 +610,7 @@ export const App: React.FC<AppProps> = ({
     pendingObjectives.current++;
     setObjectivePending(true);
     try {
-      if (shellAvailable() && !selectedModel.current) await discoveryPromise.current;
+      if (shellAvailable() && !await modelDiscovery.waitForModel(() => selectedModel.current !== null)) return false;
       if (attachedSession.current !== session || nativeSubmit.current !== send) return false;
       return await send(text);
     } finally {
@@ -1389,6 +1388,13 @@ export const App: React.FC<AppProps> = ({
         */}
         {currentView !== "sessions" && <ViewBar view={currentView} onBack={goBack} />}
 
+        <StartupModelDiscovery
+          pending={connected && modelDiscovery.pending}
+          error={connected ? modelDiscovery.error : null}
+          onRetry={modelDiscovery.retry}
+          emptyCatalog={connected && modelDiscovery.settled && modelDiscovery.error === null && !modelDiscovery.configuredModels}
+          onManageModels={() => selectView("models")}
+        />
         <React.Suspense fallback={<div className="workspace-loading" role="status">Opening workspace…</div>}>
         {currentView === "sessions" && (
           <>
@@ -1453,8 +1459,22 @@ export const App: React.FC<AppProps> = ({
               <PlanHandoff preparing={planPreparing} error={planPreparationError} onPrepare={() => void preparePlan()} />
             )}
             <Composer
+              approvalPicker={shellAvailable() ? <ApprovalModePicker repository={repository?.path} sessionId={state.activeSessionId} /> : undefined}
               statusLabel={runDefaultsLabel}
               onOpenModels={() => selectView("models")}
+              modelPicker={shellAvailable() ? <RunModelPicker label={modelLabel(selectedModel.current ?? "model: daemon chooses")}
+                catalogRevision={modelDiscovery.catalogRevision} discoveryPending={modelDiscovery.pending}
+                onManage={() => selectView("models")}
+                onPinned={model => {
+                  modelRecovery.cancel();
+                  const revision = ++modelRevision.current;
+                  const view = viewIdentity.current;
+                  defaultsReadGeneration.current++;
+                  selectedModel.current = model;
+                  modelDiscovery.notifySelection();
+                  setRunDefaultsLabel(label => `${label?.split(" · ")[0] ?? "Choose mode"} · ${model ?? "model: daemon chooses"}`);
+                  void refreshRunDefaults(() => modelRevision.current === revision && viewIdentity.current === view).catch(() => undefined);
+                }} /> : undefined}
               onOpenMode={() => selectView("mode")}
               draft={composerDraft}
               onDraftChange={changeComposerDraft}
@@ -1615,10 +1635,12 @@ export const App: React.FC<AppProps> = ({
             unavailable state, so they take no props — see localConfig.ts. */}
         {currentView === "models" && (
           <ModelPicker
+            catalogRevision={modelDiscovery.catalogRevision}
             onModelPinned={(model) => {
               modelRecovery.cancel();
               modelRevision.current++;
               selectedModel.current = model;
+              modelDiscovery.notifySelection();
             }}
             initialProvider={pendingProvider}
             onInitialProviderUsed={() => setPendingProvider(null)}

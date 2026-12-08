@@ -76,6 +76,20 @@ pub struct ShellWriteStdin;
 impl ShellWriteStdin {
     pub const NAME: &'static str = "shell.write_stdin";
 
+    pub fn is_poll(args: &serde_json::Value) -> bool {
+        let valid_process = args
+            .get("process_id")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|id| i32::try_from(id).ok())
+            .is_some_and(|id| id > 0);
+        let empty_input = match args.get("input") {
+            None => true,
+            Some(serde_json::Value::String(input)) => input.is_empty(),
+            _ => false,
+        };
+        valid_process && empty_input
+    }
+
     pub async fn execute(
         process_id: i32,
         input: &str,
@@ -87,5 +101,35 @@ impl ShellWriteStdin {
             .write_stdin(session_id, process_id, input, read)
             .await
             .map_err(|e| ToolError::Other(anyhow::anyhow!(e)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_valid_empty_input_requests_are_observer_polls() {
+        for args in [
+            json!({"process_id": 1000}),
+            json!({"process_id": 1000, "input": ""}),
+        ] {
+            assert!(ShellWriteStdin::is_poll(&args), "{args}");
+        }
+        for args in [
+            json!({}),
+            json!({"process_id": 0}),
+            json!({"process_id": -1}),
+            json!({"process_id": 1_i64 << 32}),
+            json!({"process_id": "1000"}),
+            json!({"process_id": 1000, "input": null}),
+            json!({"process_id": 1000, "input": 0}),
+            json!({"process_id": 1000, "input": " "}),
+            json!({"process_id": 1000, "input": "\n"}),
+            json!({"process_id": 1000, "input": "data"}),
+        ] {
+            assert!(!ShellWriteStdin::is_poll(&args), "{args}");
+        }
     }
 }

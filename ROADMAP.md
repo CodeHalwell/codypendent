@@ -134,8 +134,8 @@ passes its tests, and has no production caller.
 > backlog, each implemented → independently reviewed → fixed → re-verified, closed by
 > a multi-agent whole-branch review. Hygiene is green throughout (fmt, clippy
 > `-D warnings`, `cargo test --workspace`). The current checkout declares
-> **4296 test attributes as of 2026-10-31**
-<!-- doc-count:test sources="crates" expect=4296 label="workspace total" -->
+> **4569 test attributes as of 2026-12-08**
+<!-- doc-count:test sources="crates" expect=4569 label="workspace total" -->
 > (a static `#[test]`/`#[tokio::test]` count over `crates/**/*.rs`, not a new full-suite result —
 > a live `cargo test --workspace` run is the authoritative source but is not
 > safe to run in every environment this doc is read in; re-derive with
@@ -645,8 +645,8 @@ alongside this work.)
       model, so the panes are context, not a separate mode. `F7` opens explicit
       steering, `F8` pauses/resumes, and `F9` confirms interruption of the pinned
       run. Confirmation names its target and safely handles a run that finishes
-      while the prompt is open. Pure-reducer; 761 TUI
-<!-- doc-count:test sources="crates/tui/src" expect=761 label="TUI shell tests" -->
+      while the prompt is open. Pure-reducer; 781 TUI
+<!-- doc-count:test sources="crates/tui/src" expect=781 label="TUI shell tests" -->
       test attributes in the current source (this static count is not a full-suite pass).
 - [x] **Command palette** (`/`) — one searchable surface for every command, the
       command hub now that typing composes a message rather than firing single-key
