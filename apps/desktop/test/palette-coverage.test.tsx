@@ -105,7 +105,7 @@ describe("the palette the user actually gets", () => {
     ).toEqual([]);
   });
 
-  it("navigates to a Configuration view chosen from the palette", () => {
+  it("navigates to a Configuration view chosen from the palette", async () => {
     // The four Configuration views are the ones the app's curated table never
     // listed. Prove one of them is genuinely dispatchable from the palette,
     // not merely present as a row.
@@ -118,7 +118,7 @@ describe("the palette the user actually gets", () => {
     fireEvent.click(row as Element);
 
     expect(screen.queryByRole("dialog", { name: "Command palette" })).toBeNull();
-    expect(screen.getByRole("heading", { name: "API keys" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "API keys" })).toBeTruthy();
   });
 
   it("closes on Escape without navigating", () => {

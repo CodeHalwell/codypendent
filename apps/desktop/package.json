@@ -16,6 +16,7 @@
     "check": "tsc --noEmit",
     "test": "vitest run",
     "perf": "vitest run --config vitest.perf.config.ts",
+    "perf:startup": "node scripts/measure-startup.mjs",
     "test:native": "node test/native-smoke.mjs",
     "test:native-support": "node --test test/native-smoke-support.test.mjs"
   },

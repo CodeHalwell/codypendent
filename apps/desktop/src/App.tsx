@@ -1,9 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { QuestionOutcomeView, SessionId } from "./types.js";
 import { Navigation, NAV_GROUPS, type DesktopView } from "./components/Navigation.js";
-import { NativeAgent } from "./agui/NativeAgent.js";
+import { DesktopAgent } from "./agui/DesktopAgent.js";
 import { useDesktopTools } from "./agui/useDesktopTools.js";
-import { AgentToolsView } from "./agui/AgentToolsView.js";
 import type { DesktopContext } from "./agui/types.js";
 import type { ArtifactRef } from "@codypendent/protocol";
 import type { ApprovalGrant } from "./approval.js";
@@ -22,27 +21,16 @@ import { PromptQueue } from "./components/PromptQueue.js";
 import { usePromptQueueActions } from "./usePromptQueueActions.js";
 import { ConfirmCancel, runAtStake } from "./components/ConfirmCancel.js";
 import { ConnectionBanner } from "./components/ConnectionBanner.js";
-import { ViewBar } from "./components/ViewBar.js";
+import { ViewBar, viewLabel } from "./components/ViewBar.js";
 import { WorkspaceBar } from "./components/WorkspaceBar.js";
 import { preferredWorkspaceEditor } from "./components/WorkspaceLauncher.js";
 import { useNativeDesktopActions } from "./useNativeDesktopActions.js";
 import { useWorkspacePreferences } from "./useWorkspacePreferences.js";
+import { SessionLibrary } from "./components/SessionLibrary.js";
 import { InboxView } from "./components/InboxView.js";
 import { CommandPalette, type PaletteEntry } from "./components/CommandPalette.js";
 import { ShortcutsCard } from "./components/ShortcutsCard.js";
-import { SkillsView } from "./components/SkillsView.js";
-import { MemoryView } from "./components/MemoryView.js";
-import { PluginsView } from "./components/PluginsView.js";
-import { ContextView } from "./components/ContextView.js";
-import { BacktrackView } from "./components/BacktrackView.js";
-import { SessionLibrary } from "./components/SessionLibrary.js";
-import { RepoPicker } from "./components/RepoPicker.js";
-import { CouncilBrowser } from "./components/CouncilBrowser.js";
-import { ModelPicker } from "./components/ModelPicker.js";
-import { ProviderPicker } from "./components/ProviderPicker.js";
 import type { ProviderRow, RunDefaults } from "./components/localConfig.js";
-import { ApiKeys } from "./components/ApiKeys.js";
-import { ModePicker } from "./components/ModePicker.js";
 import {
   Onboarding,
   onboardingSkipped,
@@ -75,6 +63,18 @@ import { useCommandActions } from "./useCommandActions.js";
 import type { InboxDeepLink, InboxEntry, PublishTarget } from "@codypendent/protocol";
 
 /** Load secondary tools only when their workspace is opened. */
+const AgentToolsView = React.lazy(() => import("./agui/AgentToolsView.js").then((module) => ({ default: module.AgentToolsView })));
+const SkillsView = React.lazy(() => import("./components/SkillsView.js").then((module) => ({ default: module.SkillsView })));
+const MemoryView = React.lazy(() => import("./components/MemoryView.js").then((module) => ({ default: module.MemoryView })));
+const PluginsView = React.lazy(() => import("./components/PluginsView.js").then((module) => ({ default: module.PluginsView })));
+const ContextView = React.lazy(() => import("./components/ContextView.js").then((module) => ({ default: module.ContextView })));
+const BacktrackView = React.lazy(() => import("./components/BacktrackView.js").then((module) => ({ default: module.BacktrackView })));
+const RepoPicker = React.lazy(() => import("./components/RepoPicker.js").then((module) => ({ default: module.RepoPicker })));
+const CouncilBrowser = React.lazy(() => import("./components/CouncilBrowser.js").then((module) => ({ default: module.CouncilBrowser })));
+const ModelPicker = React.lazy(() => import("./components/ModelPicker.js").then((module) => ({ default: module.ModelPicker })));
+const ProviderPicker = React.lazy(() => import("./components/ProviderPicker.js").then((module) => ({ default: module.ProviderPicker })));
+const ApiKeys = React.lazy(() => import("./components/ApiKeys.js").then((module) => ({ default: module.ApiKeys })));
+const ModePicker = React.lazy(() => import("./components/ModePicker.js").then((module) => ({ default: module.ModePicker })));
 const AnalyticsDashboard = React.lazy(() => import("./components/AnalyticsDashboard.js").then((module) => ({ default: module.AnalyticsDashboard })));
 const DocsView = React.lazy(() => import("./components/DocsView.js").then((module) => ({ default: module.DocsView })));
 const EdgesView = React.lazy(() => import("./components/EdgesView.js").then((module) => ({ default: module.EdgesView })));
@@ -110,6 +110,18 @@ const REQUIRED_COMMANDS = {
 /** Load extension rendering only after a confirmed session attachment. */
 const RemoteUiHost = React.lazy(() => import("./components/RemoteUiHost.js")
   .then((module) => ({ default: module.RemoteUiHost })));
+
+// Suspense covers pending imports. Isolate a failed one so the sidebar and
+// unsent draft stay usable, and reset the failure on the next navigation.
+class ViewBoundary extends React.Component<{ children: React.ReactNode; label: string }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    return this.state.failed
+      ? <div role="alert" style={{ padding: 16 }}>Could not load {this.props.label}. Try reopening Codypendent.</div>
+      : this.props.children;
+  }
+}
 
 /**
  * The views that read through the knowledge transport. Without one they are
@@ -218,6 +230,8 @@ export const App: React.FC<AppProps> = ({
     () => injectedKnowledge ?? makeKnowledge() ?? undefined,
   );
   const [currentView, setCurrentView] = useState<DesktopView>(initialView);
+  const [libraryQuery, setLibraryQuery] = useState("");
+  const [libraryFocusRequest, setLibraryFocusRequest] = useState(0);
   const viewIdentity = useRef({ view: currentView });
   if (viewIdentity.current.view !== currentView) viewIdentity.current = { view: currentView };
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -268,6 +282,11 @@ export const App: React.FC<AppProps> = ({
     },
     [currentView, compact, closeSidebar],
   );
+  const searchAllChats = useCallback((query: string) => {
+    setLibraryQuery(query);
+    setLibraryFocusRequest((request) => request + 1);
+    selectView("library");
+  }, [selectView]);
   /** Escape: pop back, or fall back to the session — never a dead end. */
   const goBack = useCallback(() => {
     chosenView.current = true;
@@ -299,6 +318,7 @@ export const App: React.FC<AppProps> = ({
     promoteQueuedPrompt,
     deleteQueuedPrompt,
     selectSession,
+    mutateSession,
     resolveApproval,
     resolveQuestion,
     loadInbox,
@@ -315,6 +335,11 @@ export const App: React.FC<AppProps> = ({
     try { return await startDaemon(); }
     finally { setWorkspaceStarting(false); }
   }, [startDaemon]);
+  // A new connection can point to a different workspace.
+  useEffect(() => {
+    setLibraryQuery("");
+    setLibraryFocusRequest(0);
+  }, [state.connectionEpoch]);
   const commandActions = useCommandActions(`${state.connectionEpoch}:${state.status}`);
   const [focusDecision, setFocusDecision] = useState<string | null>(null);
   const [followLatestRequest, setFollowLatestRequest] = useState(0);
@@ -347,35 +372,22 @@ export const App: React.FC<AppProps> = ({
    * `ReadBlackboard` did not return.
    */
   const [blackboardRunId, setBlackboardRunId] = useState<string | undefined>(undefined);
-  /**
-   * Whether the steering panel is open under the composer, and whether a
-   * cancellation is awaiting confirmation. Both belong to the run the operator
-   * is already looking at, so both live here rather than in a nav entry.
-   */
-  const [steeringOpen, setSteeringOpen] = useState(false);
-  const [cancelPending, setCancelPending] = useState(false);
-  /**
-   * Whether the pending-prompt queue panel is open.
-   *
-   * The panel also renders unasked when there is something to say — a queue
-   * with entries in it, or a mutation the daemon refused — so a failure is
-   * never hidden behind a toggle the operator has not clicked.
-   */
-  const [queueOpen, setQueueOpen] = useState(false);
-  /**
-   * Set by the panel's Close button. With prompts queued, `queueVisible` used
-   * to force the panel open regardless, which made Close a button that
-   * flipped a flag and changed nothing. Reset whenever the queue GROWS, so a
-   * new prompt still surfaces the panel.
-   */
-  const [queueDismissed, setQueueDismissed] = useState(false);
+  // A dismissal lasts until the queue grows, a new command fails or we
+  // switch sessions. An explicitly opened queue stays open even when empty.
+  const [queuePanel, setQueuePanel] = useState<"auto" | "open" | "dismissed">("auto");
   const previousQueueLength = useRef(0);
   useEffect(() => {
     if (state.pendingPrompts.length > previousQueueLength.current) {
-      setQueueDismissed(false);
+      setQueuePanel((panel) => panel === "dismissed" ? "auto" : panel);
     }
     previousQueueLength.current = state.pendingPrompts.length;
   }, [state.pendingPrompts.length]);
+  useEffect(() => {
+    if (state.promptQueueError !== null) {
+      setQueuePanel((panel) => panel === "dismissed" ? "auto" : panel);
+    }
+  }, [state.promptQueueError, state.promptQueueFailureCount]);
+  useEffect(() => { setQueuePanel("auto"); }, [state.activeSessionId]);
 
   /**
    * The selected repository, and the configured council names.
@@ -506,6 +518,17 @@ export const App: React.FC<AppProps> = ({
     state.attachingSessionId === null &&
     state.sessionAttachmentConfirmed &&
     state.activeRunId !== null;
+  // A completion and the next RunStarted can arrive in one render, without
+  // canControlRun ever becoming false. Bind both controls to the run that
+  // opened them so a confirmation or draft cannot move to its successor.
+  const runTarget = useMemo(
+    () => canControlRun ? { epoch: state.connectionEpoch, session: state.activeSessionId, run: state.activeRunId } : null,
+    [canControlRun, state.connectionEpoch, state.activeSessionId, state.activeRunId],
+  );
+  const [steeringTarget, setSteeringTarget] = useState<typeof runTarget>(null);
+  const [cancelTarget, setCancelTarget] = useState<typeof runTarget>(null);
+  const steeringOpen = runTarget !== null && steeringTarget === runTarget;
+  const cancelPending = runTarget !== null && cancelTarget === runTarget;
   /** Read cancellation details only while the confirmation is open. */
   const atStake = useMemo(
     () => cancelPending ? runAtStake(state.durableEvents, state.activeRunId) : null,
@@ -538,20 +561,8 @@ export const App: React.FC<AppProps> = ({
     onPromote: promoteQueuedPrompt,
     onDelete: deleteQueuedPrompt,
   });
-  /** Shown when the queue has something to say even if nobody opened it. */
-  const queueVisible =
-    !queueDismissed &&
-    (queueOpen || state.pendingPrompts.length > 0 || state.promptQueueError !== null);
-
-  // A run that ended or whose session is not confirmed on this connection is
-  // no longer controllable, so neither affordance may outlive the boundary
-  // holding a stale run id.
-  useEffect(() => {
-    if (!canControlRun) {
-      setCancelPending(false);
-      setSteeringOpen(false);
-    }
-  }, [canControlRun]);
+  const queueVisible = queuePanel === "open" ||
+    (queuePanel === "auto" && (state.pendingPrompts.length > 0 || state.promptQueueError !== null));
 
   // Stable so the memoized `Navigation` — 6 groups and 22 destinations — is
   // skipped entirely while a reply streams, instead of reconciling per token.
@@ -573,14 +584,16 @@ export const App: React.FC<AppProps> = ({
     [selectSession],
   );
   const startNewChat = useCallback(() => {
+    // The first send may still be loading the agent or checking the model
+    // before useDaemon sees the launch, even with no attached session yet.
+    if (pendingObjectives.current) return;
     modelRecovery.cancel();
     if (!newSession()) return;
     setPaletteOpen(false);
     setShortcutsOpen(false);
     setFocusDecision(null);
-    setQueueOpen(false);
-    setQueueDismissed(true);
-    setSteeringOpen(false);
+    setQueuePanel("auto");
+    setSteeringTarget(null);
     selectView("sessions");
     setComposerFocusRequested(true);
   }, [newSession, selectView]);
@@ -603,7 +616,8 @@ export const App: React.FC<AppProps> = ({
   nativeSubmit.current = submit;
   const attachedSession = useRef(state.activeSessionId);
   attachedSession.current = state.activeSessionId;
-  const [agent] = useState(() => new NativeAgent({ submit: async (text) => {
+  const [agentError, setAgentError] = useState<string | null>(null);
+  const [agent] = useState(() => new DesktopAgent({ submit: async (text) => {
     if (preparingPlan.current) return false;
     const session = attachedSession.current;
     const send = nativeSubmit.current;
@@ -618,15 +632,14 @@ export const App: React.FC<AppProps> = ({
       if (!pendingObjectives.current) setObjectivePending(false);
     }
   }, sessionId: () => attachedSession.current }));
-  useEffect(() => { agent.observeNative(); return () => agent.close(); }, [agent]);
-  useEffect(() => { if (!connected) agent.close(); }, [connected, agent]);
+  useEffect(() => {
+    if (connected) agent.observeNative();
+    return () => agent.close();
+  }, [agent, connected, state.connectionEpoch]);
   const previousAgentSession = useRef(state.activeSessionId);
   useEffect(() => {
-    if (previousAgentSession.current !== null && previousAgentSession.current !== state.activeSessionId) {
-      agent.close();
-      agent.setMessages([]);
-    }
-    if (state.activeSessionId) agent.threadId = state.activeSessionId;
+    agent.changeSession(previousAgentSession.current, state.activeSessionId);
+    setAgentError(null);
     previousAgentSession.current = state.activeSessionId;
   }, [agent, state.activeSessionId]);
   const sendWithAgent = useCallback(async (objective: string): Promise<boolean> => {
@@ -634,7 +647,11 @@ export const App: React.FC<AppProps> = ({
     pendingObjectives.current++;
     setObjectivePending(true);
     try {
-      const accepted = await agent.submitObjective(objective);
+      setAgentError(null);
+      const accepted = await agent.submitObjective(objective).catch(() => {
+        setAgentError("Could not start the workspace agent. Your draft was kept. Try again or reopen Codypendent.");
+        return false;
+      });
       if (accepted) {
         setFocusDecision(null);
         setFollowLatestRequest((request) => request + 1);
@@ -718,7 +735,7 @@ export const App: React.FC<AppProps> = ({
     view: currentView, appearance, repository: repository?.path ?? null,
     sessionId: state.activeSessionId, runId: state.activeRunId,
     selectedModel: selectedModel.current, mode: runDefaultsLabel?.split(" mode")[0] ?? "Build", draftLength: composerDraft.length,
-    title: state.sessions.find((session) => session.id === state.activeSessionId)?.title ?? "New chat",
+    title: state.activeSessionTitle ?? "New chat",
   };
   const desktopTools = useDesktopTools(connected, state.sessionAttachmentConfirmed ? state.activeSessionId : null, desktopContext, {
     context: () => desktopContext,
@@ -747,7 +764,7 @@ export const App: React.FC<AppProps> = ({
     listMemory: async () => { if (!knowledge) throw new Error("Memory is unavailable."); return knowledge.listMemories(); },
     openFile: openSourceFile,
   });
-  useEffect(() => { agent.setState(desktopContext); }, [agent, currentView, appearance, repository?.path, state.activeSessionId, state.activeRunId, runDefaultsLabel, composerDraft.length]);
+  useEffect(() => { agent.setState(desktopContext); }, [agent, currentView, appearance, repository?.path, state.activeSessionId, state.activeSessionTitle, state.activeRunId, runDefaultsLabel, composerDraft.length]);
   /** A failure card's Retry: the same objective, a new run. */
   const retryObjective = useCallback(
     (objective: string) => void sendObjective(objective),
@@ -985,7 +1002,7 @@ export const App: React.FC<AppProps> = ({
         if (cancelPending) {
           // `ConfirmCancel` has its own Escape handler and no
           // `stopPropagation`, so both fired: it dismissed AND the view moved.
-          setCancelPending(false);
+          setCancelTarget(null);
           return;
         }
         if (currentView === "council" && buildingCouncil) {
@@ -1072,7 +1089,7 @@ export const App: React.FC<AppProps> = ({
   };
 
   const paletteEntries: PaletteEntry[] = [
-    { id: "action:new-session", title: "New chat", description: state.isRunning ? "finish or cancel the current run first" : "start a separate conversation and keep your unsent draft", key: "⌘N / Ctrl-N", group: "Run" },
+    { id: "action:new-session", title: "New chat", description: objectivePending ? "wait for your message to send" : state.isRunning ? "finish or cancel the current run first" : "start a separate conversation and keep your unsent draft", key: "⌘N / Ctrl-N", group: "Run" },
     {
       id: "view:onboarding",
       title: "Get started",
@@ -1226,7 +1243,7 @@ export const App: React.FC<AppProps> = ({
     if (id === "appearance:system" || id === "appearance:light" || id === "appearance:dark") { setAppearance(id.slice(11) as "system" | "light" | "dark"); return; }
     if (id === "action:steer") {
       setCurrentView("sessions");
-      setSteeringOpen(true);
+      setSteeringTarget(runTarget);
       return;
     }
     if (id === "action:shortcuts") {
@@ -1237,7 +1254,7 @@ export const App: React.FC<AppProps> = ({
       // The palette asks the same question the composer button does. There is
       // no second path that cancels a run without confirmation.
       setCurrentView("sessions");
-      setCancelPending(true);
+      setCancelTarget(runTarget);
       return;
     }
     // The palette is a front door to the existing views, never a second code
@@ -1290,6 +1307,7 @@ export const App: React.FC<AppProps> = ({
         sessions={state.sessions}
         activeSessionId={state.activeSessionId}
         onSelectSession={selectSessionFromNav}
+        onSearchChats={connected && transport?.searchSessions ? searchAllChats : undefined}
         connectionStatus={connectionPresentation}
         statusDetail={state.detail}
         connectionInfo={state.info}
@@ -1298,7 +1316,7 @@ export const App: React.FC<AppProps> = ({
         unreadInboxCount={state.unreadInboxCount}
         onOpenPalette={openPalette}
         onNewSession={startNewChat}
-        newSessionDisabled={state.isRunning || state.attachingSessionId !== null}
+        newSessionDisabled={objectivePending || state.isRunning || state.attachingSessionId !== null}
         unavailableViews={knowledge ? undefined : KNOWLEDGE_VIEWS}
       />
       {sidebarVisible && <button className="workspace-sidebar-scrim" type="button" aria-label="Close sidebar" onClick={toggleSidebar} />}
@@ -1307,7 +1325,7 @@ export const App: React.FC<AppProps> = ({
         <WorkspaceBar
           view={currentView}
           sidebarToggleRef={sidebarToggleRef}
-          sessionTitle={state.sessions.find((session) => session.id === state.activeSessionId)?.title}
+          sessionTitle={state.activeSessionTitle}
           sessionId={connected ? state.activeSessionId : null}
           repository={repository?.path}
           connectionStatus={connectionPresentation}
@@ -1318,7 +1336,7 @@ export const App: React.FC<AppProps> = ({
           onOpenPalette={openPalette}
           onOpenRepository={() => selectView("repository")}
           onNewSession={startNewChat}
-          newSessionDisabled={state.isRunning || state.attachingSessionId !== null}
+          newSessionDisabled={objectivePending || state.isRunning || state.attachingSessionId !== null}
         />
         {/*
           The connection state lives here, across every view, not in a sidebar
@@ -1344,7 +1362,7 @@ export const App: React.FC<AppProps> = ({
           launchStatus={launchStatus}
         />
 
-        {state.error && (
+        {(state.error || agentError) && (
           // Hoisted above the per-view blocks: `command-failed` fires from a
           // dozen call sites reachable from EVERY view (inbox acks, analytics
           // queries, approvals), and the banner used to render only inside
@@ -1363,10 +1381,10 @@ export const App: React.FC<AppProps> = ({
               gap: 12,
             }}
           >
-            <span>{state.error}</span>
+            <span>{state.error || agentError}</span>
             <button
               aria-label="Dismiss error"
-              onClick={dismissError}
+              onClick={state.error ? dismissError : () => setAgentError(null)}
               style={{
                 background: "transparent",
                 border: "none",
@@ -1395,6 +1413,7 @@ export const App: React.FC<AppProps> = ({
           emptyCatalog={connected && modelDiscovery.settled && modelDiscovery.error === null && !modelDiscovery.configuredModels}
           onManageModels={() => selectView("models")}
         />
+        <ViewBoundary key={currentView} label={viewLabel(currentView)}>
         <React.Suspense fallback={<div className="workspace-loading" role="status">Opening workspace…</div>}>
         {currentView === "sessions" && (
           <>
@@ -1429,7 +1448,7 @@ export const App: React.FC<AppProps> = ({
                     ? "The daemon has not named a run id for this session, so there is nothing to steer."
                     : state.detail
                 }
-                onClose={() => setSteeringOpen(false)}
+                onClose={() => setSteeringTarget(null)}
               />
             )}
             {queueVisible && (
@@ -1449,10 +1468,7 @@ export const App: React.FC<AppProps> = ({
                 }
                 error={state.promptQueueError}
                 actions={promptQueueActions}
-                onClose={() => {
-                  setQueueOpen(false);
-                  setQueueDismissed(true);
-                }}
+                onClose={() => setQueuePanel("dismissed")}
               />
             )}
             {completedPlan && !objectivePending && shellAvailable() && preparedPlan !== `${completedPlan.sessionId}:${completedPlan.runId}` && (
@@ -1486,21 +1502,14 @@ export const App: React.FC<AppProps> = ({
               canQueue={canQueuePrompts}
               queuedCount={state.pendingPrompts.length}
               queueOpen={queueVisible}
-              onToggleQueue={
-                connected
-                  ? () => {
-                      setQueueDismissed(false);
-                      setQueueOpen(!queueVisible);
-                    }
-                  : undefined
-              }
-              onRequestCancel={() => setCancelPending(true)}
+              onToggleQueue={connected ? () => setQueuePanel(queueVisible ? "dismissed" : "open") : undefined}
+              onRequestCancel={() => setCancelTarget(runTarget)}
               isRunning={state.isRunning}
               disabled={!connected || state.attachingSessionId !== null || planPreparing}
               canCancel={canControlRun}
               canSteer={canControlRun}
               steeringOpen={steeringOpen}
-              onToggleSteering={() => setSteeringOpen((open) => !open)}
+              onToggleSteering={() => setSteeringTarget(steeringOpen ? null : runTarget)}
               lifecycle={lifecycle}
               onPause={() => void pauseRun()}
               onResume={() => void resumeRun()}
@@ -1514,10 +1523,10 @@ export const App: React.FC<AppProps> = ({
             objective={atStake.objective}
             startedAt={atStake.startedAt}
             onConfirm={() => {
-              setCancelPending(false);
+              setCancelTarget(null);
               void cancel();
             }}
-            onDismiss={() => setCancelPending(false)}
+            onDismiss={() => setCancelTarget(null)}
           />
         )}
 
@@ -1545,11 +1554,18 @@ export const App: React.FC<AppProps> = ({
 
         {currentView === "library" && (
           <SessionLibrary
+            mutateSession={mutateSession}
+            lastSessionChange={state.lastSessionChange}
+            key={state.connectionEpoch}
+            query={libraryQuery}
+            onQueryChange={setLibraryQuery}
+            focusRequest={libraryFocusRequest}
             transport={transport}
-            unavailable={connected ? null : state.detail}
-            onOpenSession={(sessionId) => {
-              setCurrentView("sessions");
-              void selectSession(sessionId);
+            unavailable={connected ? null : state.detail || "Connect to search your chats."}
+            onOpenSession={(sessionId, title) => {
+              modelRecovery.cancel();
+              selectView("sessions");
+              void selectSession(sessionId, title);
             }}
           />
         )}
@@ -1993,6 +2009,7 @@ export const App: React.FC<AppProps> = ({
           />
         )}
         </React.Suspense>
+        </ViewBoundary>
       </main>
 
       {shortcutsOpen && <ShortcutsCard onClose={() => setShortcutsOpen(false)} restoreFocusFallback={sidebarToggleRef} />}
@@ -2005,9 +2022,11 @@ export const App: React.FC<AppProps> = ({
       />}
 
       {connected && state.sessionAttachmentConfirmed && !state.attachingSessionId && state.activeSessionId && transport?.sendRemoteUi &&
-        <React.Suspense fallback={null}>
-          <RemoteUiHost key={`${state.connectionEpoch}:${state.activeSessionId}`} transport={transport} sessionId={state.activeSessionId} />
-        </React.Suspense>}
+        <ViewBoundary key={`${state.connectionEpoch}:${state.activeSessionId}`} label="interactive results">
+          <React.Suspense fallback={null}>
+            <RemoteUiHost transport={transport} sessionId={state.activeSessionId} />
+          </React.Suspense>
+        </ViewBoundary>}
     </div>
   );
 };

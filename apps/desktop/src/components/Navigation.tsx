@@ -3,6 +3,7 @@ import { ArrowUpRight, BookOpen, ChevronRight, CircleHelp, GitBranch, Inbox, Lay
 import "./Navigation.css";
 import { useFocusTrap } from "../useFocusTrap.js";
 import { relativeTime } from "../time.js";
+import { sessionResumable } from "../daemonState.js";
 import type { ConnectionStatus, SessionSummary, SessionId } from "../types.js";
 import type { ConnectionInfo } from "../transport.js";
 
@@ -139,6 +140,7 @@ interface NavigationProps {
   sessions: SessionSummary[];
   activeSessionId: SessionId | null;
   onSelectSession: (id: SessionId) => void;
+  onSearchChats?: (query: string) => void;
   connectionStatus: ConnectionStatus;
   statusDetail?: string;
   connectionInfo?: ConnectionInfo | null;
@@ -171,7 +173,7 @@ const PRIMARY_LINKS = [
 ] as const;
 
 export const Navigation: React.FC<NavigationProps> = React.memo(function Navigation({
-  hidden = false, modal = false, onClose, restoreFocusFallback, sessions, activeSessionId, onSelectSession, connectionStatus,
+  hidden = false, modal = false, onClose, restoreFocusFallback, sessions, activeSessionId, onSelectSession, onSearchChats, connectionStatus,
   statusDetail, connectionInfo, currentView = "sessions", onSelectView,
   unreadInboxCount = 0, onOpenPalette, onNewSession, newSessionDisabled, unavailableViews,
 }: NavigationProps) {
@@ -204,6 +206,10 @@ export const Navigation: React.FC<NavigationProps> = React.memo(function Navigat
     if (modal) onClose?.();
     action?.();
   };
+  const searchAll = filter.trim() && onSearchChats ? () => {
+    choose(() => onSearchChats(filter.trim()));
+    toggleFilter();
+  } : undefined;
   useFocusTrap(asideRef, { active: modal && !hidden, restoreFocusFallback, onEscape: (event) => {
     if (event.target === filterRef.current) {
       toggleFilter();
@@ -266,16 +272,31 @@ export const Navigation: React.FC<NavigationProps> = React.memo(function Navigat
         </div>
         {filterOpen && <input ref={filterRef} className="cody-nav-filter" type="search" value={filter}
           onChange={(event) => setFilter(event.target.value)} placeholder="Find a recent chat…" aria-label="Filter recent chats"
-          onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); toggleFilter(); filterToggleRef.current?.focus(); } }} />}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (event.key === "Escape") {
+              event.stopPropagation();
+              toggleFilter();
+              filterToggleRef.current?.focus();
+            } else if (event.key === "Enter" && searchAll) {
+              event.preventDefault();
+              searchAll();
+            }
+          }} />}
         <div className="cody-nav-session-list">
+          {searchAll && <button type="button" className="cody-nav-all" onClick={searchAll}>
+            <Search size={13} aria-hidden="true" />Search all chats<kbd aria-hidden="true">↵</kbd>
+          </button>}
           {visibleSessions.length === 0 ? <p className="cody-nav-empty">
             {filter.trim() ? "No matching chats" : connected ? "Your chats will appear here." : "Connect to load your chats."}
           </p> : visibleSessions.map((session) => {
             const active = session.id === activeSessionId && currentView === "sessions";
+            const canResume = sessionResumable(session.state);
             return <button key={session.id} type="button" className="workspace-session-item cody-nav-session"
+              disabled={!canResume}
               onClick={() => choose(() => { onSelectView?.("sessions"); onSelectSession(session.id); })}
               aria-label={`Session ${session.title || "Untitled Session"}`} aria-current={active ? "true" : undefined}
-              title={session.title || "Untitled Session"}>
+              title={canResume ? session.title || "Untitled Session" : "Closed sessions cannot be resumed"}>
               <span className="cody-nav-session-title">{session.title || "Untitled Session"}</span>
               <span className="cody-nav-session-meta"><span>{session.state}</span><span>{relativeTime(session.updated_at)}</span></span>
             </button>;

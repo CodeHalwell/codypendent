@@ -30,12 +30,20 @@ usual sign of a daemon left running across an upgrade.
 ## Native workspace integration
 
 The desktop keeps chat, search and recent sessions in the sidebar, with Councils,
-Workflow, Workspace and Configuration available in collapsible groups. Filter
-recent chats by title, or use the command palette to reach every surface. The
-centred conversation and composer share Codypendent's ivory, petrol and gold
-palette in light and dark appearances. Model and mode controls in the composer
-open the existing configuration screens; run, approval and queue controls retain
-their existing behaviour. Smaller windows use a dismissible sidebar drawer.
+Workflow, Workspace and Configuration available in collapsible groups.
+Use the command palette to reach every surface. The centred conversation and
+composer share Codypendent's ivory, petrol and gold palette in light and dark
+appearances. Model and mode controls in the composer open the configuration
+screens. Smaller windows use a dismissible sidebar drawer.
+
+Filter **Recent chats** by title. Press Enter in the filter or choose **Search
+all chats** to search messages, files and archived conversations too. Results
+are grouped by chat, with matching terms highlighted in titles and excerpts.
+Long messages show up to 240 characters around the match. Distant terms can
+appear in separate passages joined by an ellipsis.
+Expand a chat’s additional matches to see more context. Open a result and
+press Esc outside text fields to return to your search. In the search field,
+Esc clears the query.
 
 The workspace toolbar's **Open in** menu detects installed editors and opens the
 selected checkout in VS Code, VS Code Insiders, Cursor, Zed, Windsurf, RustRover
@@ -111,6 +119,9 @@ share the same locked, comment-preserving model-file writer.
   provider response folded underneath, and the next step as a button: **Open
   API keys** for an authentication refusal, **Choose a model** when none is
   configured, **Retry** with the same objective.
+- **Queue** opens or collapses the follow-up list. A growing queue or a new
+  queue error brings it back. Cancellation and steering stay tied to the run
+  you opened them for, even when a queued follow-up starts immediately.
 - New objectives and queued follow-ups clear only after acceptance. Refusals
   and connection errors preserve the draft, including edits made while a request
   is pending or after navigating away and back. Enter used to confirm IME text
@@ -231,6 +242,33 @@ Packaged users need no separate Python, Monty or Node installation.
 `npm run check`, `npm run build` and scoped `npx vitest run test/<file>` remain
 available separately. Linux needs the Tauri platform dependencies.
 
+`npm run perf:startup` builds in memory and reports the bytes in the JavaScript
+entry and all its static imports, counting shared files once. Chat, All chats
+and Inbox are available immediately. The AG-UI client loads on first send and
+secondary views load when opened. The measurement excludes those deferred
+imports, styles and native startup time.
+
+### Native chat smoke test on Linux
+
+With the linked SDKs built, a matching debug CLI, WebKitGTK WebDriver and a
+display available, run these commands from `apps/desktop`.
+
+```bash
+npm run build:native-window-smoke
+npm run test:native
+npm run test:native -- --desktop-submit
+```
+
+The first test starts a run from the SDK. The second uses the desktop composer.
+Each opens a real Tauri window, closes it during the run and checks replay,
+search, pinning, workflow preview and memory after reopening. A local model
+fixture and isolated settings keep these checks independent of credentials.
+Set `CODYPENDENT_XVFB` to the Xvfb executable for a private virtual display.
+Set `CODYPENDENT_TEST_BINARY` and `CODYPENDENT_DESKTOP_BINARY` if the CLI and
+desktop binaries are outside their default Cargo target directories.
+`CODYPENDENT_SMOKE_OUTPUT` selects a directory for screenshots and a JSON report.
+Use a separate directory per run to keep both reports.
+
 The Rust side is its own Cargo workspace (`src-tauri/`), checked, linted and
 tested separately: `cargo test --manifest-path src-tauri/Cargo.toml`.
 For direct Cargo builds, first run
@@ -269,6 +307,7 @@ Session lifecycle actions show a pending state and reject duplicate sends.
 Rename/delete dialogs retain failures for retry; rename preserves the typed
 title. Keyboard focus stays inside pending dialogs and returns to the draft or
 Cancel after a refusal. Deleting a row returns focus to search. A successful
-mutation refreshes search results and
-invalidates old cursors. Session search also offers an explicit retry after a
-failed request.
+mutation refreshes search results and invalidates old cursors. Renames and
+deletions also update Recent chats. Deleting the attached chat keeps your
+unsent draft and starts the next prompt in a new chat. Session search offers
+an explicit retry after a failed request.

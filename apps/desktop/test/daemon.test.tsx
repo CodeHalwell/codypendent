@@ -15,6 +15,7 @@ import type {
   SessionSummary,
 } from "@codypendent/protocol";
 import { App } from "../src/App.js";
+import { sendObjective } from "./fixtures/sendObjective.js";
 import { useDaemon } from "../src/useDaemon.js";
 import type {
   ApprovalChoice,
@@ -331,9 +332,7 @@ describe("daemon transport and session lifecycle integration", () => {
     // 3. Create: start an objective to create a new session
     const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(textarea, { target: { value: "Implement authentication" } });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    });
+    await sendObjective();
 
     expect(transport.startObjectiveCalls).toEqual(["Implement authentication"]);
 

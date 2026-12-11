@@ -212,6 +212,8 @@ export const Steering: React.FC<SteeringProps> = ({
         value={text}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
+          // Enter can confirm an IME candidate, including Safari's final 229.
+          if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
           if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             void send();

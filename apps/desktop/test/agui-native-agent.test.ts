@@ -4,6 +4,7 @@ import { AbstractAgent } from "@ag-ui/client";
 import { EventType, type BaseEvent } from "@ag-ui/core";
 import type { EventBody, SessionEvent } from "@codypendent/protocol";
 import { NativeAgent } from "../src/agui/NativeAgent.js";
+import { DesktopAgent } from "../src/agui/DesktopAgent.js";
 import { publishFrame, resetFrameBus } from "../src/frameBus.js";
 
 let sequence = 0;
@@ -26,6 +27,87 @@ function agentWith(submit: (objective: string) => Promise<boolean> = async () =>
 }
 beforeEach(() => { sequence = 0; resetFrameBus(); });
 afterEach(() => { agents.splice(0).forEach((agent) => agent.dispose()); resetFrameBus(); });
+
+it("loads the client once on first send and keeps replay markers from before and during loading", async () => {
+  const submit = vi.fn(async () => true);
+  const events: BaseEvent[] = [];
+  class ObservedAgent extends NativeAgent {
+    override observeNative() {
+      super.observeNative();
+      this.subscribe({ onEvent: ({ event }) => { events.push(event); } });
+    }
+  }
+  const load = vi.fn(async () => ({ NativeAgent: ObservedAgent }));
+  const desktop = new DesktopAgent({ submit }, load);
+  desktop.observeNative();
+  started("Do the work", "prior");
+  expect(await desktop.submitObjective(" ")).toBe(false);
+  expect(load).not.toHaveBeenCalled();
+  const sending = desktop.submitObjective("Do the work");
+  started("Do the work", "during");
+  expect(await desktop.submitObjective("Duplicate")).toBe(false);
+  expect(await sending).toBe(true);
+  expect(load).toHaveBeenCalledOnce();
+  expect(submit).toHaveBeenCalledExactlyOnceWith("Do the work");
+  started("Do the work", "prior");
+  started("Do the work", "during");
+  event({ type: "RunStarted", run_id: "stale", objective: "Do the work", mode: { type: "Build" } }, "session-1", 2);
+  started();
+  event({ type: "RunStateChanged", run_id: "native-run", state: { type: "Completed" } });
+  await waitFor(() => expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED));
+  expect(events.find((item) => item.type === EventType.RUN_STARTED)?.metadata?.codypendent).toMatchObject({ runId: "native-run" });
+  desktop.close();
+});
+
+it.each(["disconnect", "switch away and back", "close"])("drops a pending first send on %s", async (action) => {
+  const submit = vi.fn(async () => true);
+  const desktop = new DesktopAgent({ submit, sessionId: () => "session-1" }, async () => ({ NativeAgent }));
+  desktop.observeNative();
+  const sending = desktop.submitObjective("Stay in the original chat");
+  if (action === "disconnect") publishFrame({ kind: "disconnected", reason: "Lost connection" });
+  else if (action === "close") desktop.close();
+  else {
+    desktop.changeSession("session-1", "session-2");
+    desktop.changeSession("session-2", "session-1");
+  }
+  expect(await sending).toBe(false);
+  expect(submit).not.toHaveBeenCalled();
+  desktop.close();
+});
+
+it("allows a retry after failing to load the client without submitting twice", async () => {
+  const load = vi.fn(async () => ({ NativeAgent })).mockRejectedValueOnce(new Error("Unavailable"));
+  const submit = vi.fn(async () => true);
+  const desktop = new DesktopAgent({ submit }, load);
+  desktop.observeNative();
+  await expect(desktop.submitObjective("Retry me")).rejects.toThrow("Unavailable");
+  expect(submit).not.toHaveBeenCalled();
+  expect(await desktop.submitObjective("Retry me")).toBe(true);
+  expect(submit).toHaveBeenCalledExactlyOnceWith("Retry me");
+  desktop.close();
+});
+
+it("detaches the previous run and assigns a fresh thread on New chat", async () => {
+  let session: string | null = "session-1";
+  const threads: string[] = [];
+  class ObservedAgent extends NativeAgent {
+    override observeNative() {
+      super.observeNative();
+      threads.push(this.threadId);
+    }
+  }
+  const desktop = new DesktopAgent({ submit: async () => true, sessionId: () => session },
+    async () => ({ NativeAgent: ObservedAgent }));
+  desktop.observeNative();
+  expect(await desktop.submitObjective("First")).toBe(true);
+  session = null;
+  desktop.changeSession("session-1", null);
+  expect(await desktop.submitObjective("Next")).toBe(true);
+  expect(threads).toHaveLength(2);
+  expect(threads[0]).toBe("session-1");
+  expect(threads[1]).not.toBe(threads[0]);
+  desktop.close();
+});
 
 it("is a standard AbstractAgent and resolves acceptance before native completion", async () => {
   const submit = vi.fn(async () => true);

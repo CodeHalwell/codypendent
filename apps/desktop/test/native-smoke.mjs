@@ -29,7 +29,9 @@ await writeFile(path.join(workflowDirectory, 'native-window-proof.yaml'),
   + 'inputs:\n  request:\n    type: string\n    required: true\n'
   + 'steps:\n  - id: verify\n    tool: repository.test\n');
 const workspace = randomUUID();
-await writeFile(path.join(env.CODYPENDENT_CONFIG_DIR, 'desktop.json'), JSON.stringify({ repository, workspace }));
+const desktopSubmit = process.argv.includes('--desktop-submit');
+const runDefaults = desktopSubmit ? { mode: { type: 'Ask' }, model: 'hosted-default' } : undefined;
+await writeFile(path.join(env.CODYPENDENT_CONFIG_DIR, 'desktop.json'), JSON.stringify({ repository, workspace, runDefaults }));
 let releaseModel;
 const gate = new Promise(resolve => { releaseModel = resolve; });
 let requested = false;
@@ -79,6 +81,13 @@ const request = async (method, route, body) => {
   assert.ok(response.ok && !result.value?.error, JSON.stringify(result)); return result.value;
 };
 const execute = (script, args = []) => request('POST', `/session/${session}/execute/sync`, { script, args });
+const fillField = (selector, text) => until(() => execute(`
+  const field = document.querySelector(arguments[0]);
+  if (!field || field.disabled) return false;
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value').set.call(field, arguments[1]);
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  return true;
+`, [selector, text]), `Native input ${selector}`);
 const saveScreenshot = async name => {
   if (!process.env.CODYPENDENT_SMOKE_OUTPUT) return;
   await mkdir(process.env.CODYPENDENT_SMOKE_OUTPUT, { recursive: true });
@@ -122,9 +131,14 @@ try {
   await issuer.rememberMemory('I prefer explicit validation evidence.');
   const record = (await issuer.listSessions()).find(item => item.session_id === id);
   assert.ok(record); await observer.connect(record);
-  await issuer.submit('Keep this run alive while the native desktop closes.', 'Ask');
+  // Put the search term beyond the first excerpt window.
+  const objective = 'Check the saved conversation, its repository context and the workflow catalog. '
+    + 'After reconnecting, verify that the completed response is present and the saved session can still be found. '
+    + 'The desktop should be able to follow an existing run across a restart. '
+    + 'Keep this run alive while the native desktop closes.';
+  if (!desktopSubmit) await issuer.submit(objective, 'Ask');
   issuer.disconnect();
-  await until(() => requested, 'Loopback model request');
+  if (!desktopSubmit) await until(() => requested, 'Loopback model request');
   const portProbe = createServer();
   await new Promise(resolve => portProbe.listen(0, '127.0.0.1', resolve));
   const port = portProbe.address().port; await new Promise(resolve => portProbe.close(resolve));
@@ -132,6 +146,18 @@ try {
   start(process.env.CODYPENDENT_WEBDRIVER || 'WebKitWebDriver', [`--port=${port}`, '--host=127.0.0.1']);
   await until(() => fetch(driverUrl + '/status').then(response => response.ok, () => false), 'Native WebDriver');
   await attachWindow();
+  if (desktopSubmit) {
+    await until(() => execute(`
+      return !!document.querySelector('button[aria-label="Session Native desktop proof"][aria-current=true]');
+    `), 'Attached desktop session');
+    await fillField('textarea[aria-label="Objective"]', objective);
+    await until(() => execute(`
+      const send = document.querySelector('button[aria-label="Send"]');
+      if (!send || send.disabled) return false;
+      send.click(); return true;
+    `), 'Native first send');
+    await until(() => requested, 'Loopback model request from the desktop');
+  }
   await until(async () => { lastText = await execute('return document.body.innerText'); return lastText.includes('Keep this run alive'); }, 'Native pending transcript');
   await detachWindow();
   releaseModel();
@@ -140,6 +166,20 @@ try {
   await until(async () => { lastText = await execute('return document.body.innerText'); return lastText.includes('Native desktop handoff verified.'); }, 'Native replay after reopen');
   await until(() => completionKinds.memoryExtraction === 1, 'Automatic post-run memory extraction');
   const beforeCatalogRequests = completionRequests;
+  await navigate('Run', 'Session Library View');
+  await fillField('input[aria-label="Search sessions"]', 'alive');
+  await until(() => execute(`
+    const match = [...document.querySelectorAll('.library-excerpt mark')].find(mark => mark.textContent === 'alive');
+    const pin = [...(match?.closest('.library-chat')?.querySelectorAll('button') ?? [])]
+      .find(button => button.textContent === 'Pin');
+    if (!pin || pin.disabled) return false;
+    pin.click(); return true;
+  `), 'Search excerpt and pin action beyond the first 240 characters');
+  await until(() => execute(`
+    return [...document.querySelectorAll('.library-chat button')]
+      .some(button => button.textContent === 'Unpin' && !button.disabled);
+  `), 'Pinned chat in updated native search results');
+  await saveScreenshot('search.png');
   await navigate('Workflow', 'Workflows View');
   await until(() => execute(`
     const button = [...document.querySelectorAll('ul[aria-label="Available Workflows"] button')]
@@ -152,12 +192,21 @@ try {
   await navigate('Workspace', 'Memory View');
   await until(async () => { lastText = await execute('return document.body.innerText'); return lastText.includes('I prefer explicit validation evidence.'); }, 'Authenticated knowledge in native window');
   await execute(`const button = [...document.querySelectorAll('button')].find(item => item.getAttribute('aria-label') === 'Session Native desktop proof'); button.click();`);
-  assert.equal(completionRequests, beforeCatalogRequests, 'catalog browsing and input preview must not start another model request');
+  assert.equal(completionRequests, beforeCatalogRequests, 'chat search, pinning and catalog browsing must not start another model request');
   assert.deepEqual(completionKinds, { ask: 1, memoryExtraction: 1, unexpected: 0 }, 'only the Ask run and its automatic memory extraction may call the loopback model');
   if (process.env.CODYPENDENT_SMOKE_OUTPUT) {
     await mkdir(process.env.CODYPENDENT_SMOKE_OUTPUT, { recursive: true });
     await saveScreenshot('desktop.png');
-    completedReport = { success: true, sessionId: id, nativeWindow: true, authenticatedKnowledge: true, workflowCatalog: true, workflowExecution: 'not exercised', model: 'loopback fixture', completionRequests, completionKinds, catalogModelRequests: completionRequests - beforeCatalogRequests, webkitRendererSandboxOverride: env.WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS === '1', daemonAndWorkerExecutionPolicy: 'unchanged', distributionAssets: 'not assessed by this window test', handoff: 'SDK → Tauri → disconnect → daemon completes → Tauri replay' };
+    completedReport = {
+      success: true, sessionId: id, nativeWindow: true, chatSearchAndPin: true, authenticatedKnowledge: true,
+      workflowCatalog: true, workflowExecution: 'not exercised', model: 'loopback fixture',
+      completionRequests, completionKinds, catalogModelRequests: completionRequests - beforeCatalogRequests,
+      webkitRendererSandboxOverride: env.WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS === '1',
+      daemonAndWorkerExecutionPolicy: 'unchanged', distributionAssets: 'not assessed by this window test',
+      handoff: desktopSubmit
+        ? 'SDK creates session → desktop first send → disconnect → daemon completes → Tauri replay'
+        : 'SDK → Tauri → disconnect → daemon completes → Tauri replay',
+    };
   }
 } catch (error) {
   if (session) {
@@ -181,4 +230,4 @@ try {
 if (completedReport) {
   await writeFile(path.join(process.env.CODYPENDENT_SMOKE_OUTPUT, 'report.json'), JSON.stringify({ ...completedReport, elapsedMs: Date.now() - started, cleanupCompleted: true }, null, 2));
 }
-console.log('Native Tauri/daemon handoff, catalog preview and restart replay passed; owned cleanup completed.');
+console.log('Native handoff, restart replay, chat search, pinning and catalog preview passed. Fixture cleanup completed.');

@@ -2,6 +2,7 @@ import { AbstractAgent, randomUUID, type AgentConfig, type AgentSubscriber, type
 import { contentToText, EventType, type BaseEvent, type RunAgentInput } from "@ag-ui/core";
 import type { EventBody, SessionEvent } from "@codypendent/protocol";
 import { Observable, type Subscriber } from "rxjs";
+import { NativeHistory } from "./NativeHistory.js";
 import { subscribeToFrames } from "../frameBus.js";
 import type { DaemonFrame } from "../transport.js";
 
@@ -29,8 +30,6 @@ class Acceptance {
 export class NativeAgent extends AbstractAgent {
   private readonly submitNative: NativeAgentConfig["submit"];
   private readonly sessionId: () => string | null;
-  private readonly sequences = new Map<string | null, number>();
-  private readonly nativeRuns = new Set<string>();
   private unsubscribe: (() => void) | null = null;
   private active: NativeRun | null = null;
   private acceptance: Acceptance | null = null;
@@ -38,7 +37,10 @@ export class NativeAgent extends AbstractAgent {
   private generation = 0;
   private requestGeneration: number | null = null;
 
-  constructor({ submit, sessionId, ...config }: NativeAgentConfig) {
+  constructor(
+    { submit, sessionId, ...config }: NativeAgentConfig,
+    private readonly history = new NativeHistory(),
+  ) {
     super({ agentId: "codypendent", description: "Codypendent native workspace agent", ...config });
     this.submitNative = submit;
     this.sessionId = sessionId ?? (() => null);
@@ -80,7 +82,7 @@ export class NativeAgent extends AbstractAgent {
       const user = [...input.messages].reverse().find((message) => message.role === "user");
       const objective = user ? contentToText(user.content) : "";
       const acceptance = this.acceptance ?? new Acceptance();
-      const run = new NativeRun(input, objective, this.sessionId(), new Map(this.sequences), observer);
+      const run = new NativeRun(input, objective, this.sessionId(), this.history.baseline(), observer);
       this.active = run;
       if (!objective.trim()) {
         acceptance.settle(false);
@@ -120,11 +122,8 @@ export class NativeAgent extends AbstractAgent {
       return;
     }
     if (frame.kind !== "event") return;
-    const body = frame.event.body;
-    const oldRun = body.type === "RunStarted" && this.nativeRuns.has(body.run_id);
+    const oldRun = this.history.record(frame.session_id, frame.event);
     this.active?.receive(frame.session_id, frame.event, oldRun);
-    this.sequences.set(frame.session_id, Math.max(this.sequences.get(frame.session_id) ?? -1, frame.event.sequence));
-    if (body.type === "RunStarted") this.nativeRuns.add(body.run_id);
   }
 }
 

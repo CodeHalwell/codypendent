@@ -1,0 +1,79 @@
+.library-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  color: var(--cody-text-muted);
+}
+.library-search > svg { position: absolute; left: 12px; pointer-events: none; }
+.library-search input {
+  width: 100%;
+  padding: 0 42px 0 37px;
+  border: 1px solid var(--cody-border-strong);
+  border-radius: 9px;
+  background: var(--cody-panel-raised);
+  color: var(--cody-text);
+  font-size: 13px;
+}
+.library-search button {
+  position: absolute;
+  right: 5px;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  border: 0;
+  border-radius: 6px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.library-search button:hover { color: var(--cody-text); }
+.library-count { margin-top: 9px; font-size: 12px; color: var(--cody-text-muted); }
+.library-chat {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 16px 18px;
+  background: var(--cody-panel-raised);
+  border: 1px solid var(--cody-border);
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+.library-heading, .library-repo, .library-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--cody-text-muted);
+}
+.library-heading, .library-actions { flex-wrap: wrap; }
+.library-heading strong { font-size: 15px; color: var(--cody-text); }
+.library-heading svg, .library-excerpts summary { color: var(--cody-link); }
+.library-heading time { margin-left: auto; }
+.library-archived { padding: 1px 6px; border-radius: 5px; background: var(--cody-inset); }
+.library-repo svg { flex-shrink: 0; }
+.library-chat mark { color: inherit; background: color-mix(in srgb, var(--cody-accent) 28%, transparent); border-radius: 2px; }
+.library-excerpt {
+  margin: 0;
+  padding: 7px 12px;
+  border-left: 2px solid var(--cody-border-strong);
+  color: var(--cody-text-secondary);
+  font-size: 13px;
+  white-space: pre-line;
+}
+.library-excerpt span { display: block; font-size: 11px; color: var(--cody-text-muted); }
+.library-excerpts summary { cursor: pointer; font-size: 12px; width: fit-content; }
+.library-excerpts .library-excerpt { margin-top: 8px; }
+.library-actions { gap: 5px; padding-top: 4px; }
+.library-actions button {
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  font: inherit;
+  color: var(--cody-text-secondary);
+  cursor: pointer;
+}
+.library-actions button:hover:not(:disabled) { background: var(--cody-panel-hover); }
+.library-actions .library-open { color: var(--cody-canvas); background: var(--cody-text); padding-inline: 16px; }
+.library-actions .library-open:hover:not(:disabled) { background: var(--cody-text-secondary); }
+.library-actions .library-delete { margin-left: auto; color: var(--cody-danger-text); }

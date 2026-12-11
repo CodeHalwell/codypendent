@@ -1,6 +1,7 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App.js";
+import { sendObjective } from "./fixtures/sendObjective.js";
 import { NO_SHELL_DETAIL } from "../src/useDaemon.js";
 import type { ConnectionInfo, DaemonFrame, DesktopTransport, RunHandle, SessionRow } from "../src/transport.js";
 
@@ -23,6 +24,7 @@ import type {
 class StubTransport implements DesktopTransport {
   readonly objectives: string[] = [];
   readonly cancelled: string[] = [];
+  readonly steering: Array<{ runId: string; text: string }> = [];
   readonly attached: string[] = [];
   readonly approvals: Array<{ approvalId: string; decision: "approve" | "reject" }> = [];
   readonly inboxMutations: InboxMutation[] = [];
@@ -76,6 +78,11 @@ class StubTransport implements DesktopTransport {
 
   cancelRun(runId: string): Promise<void> {
     this.cancelled.push(runId);
+    return Promise.resolve();
+  }
+
+  queueSteering(runId: string, text: string): Promise<void> {
+    this.steering.push({ runId, text });
     return Promise.resolve();
   }
 
@@ -248,7 +255,7 @@ describe("desktop client connected to a daemon", () => {
     // second submit, not typing — so an unconditional clear on acceptance
     // deleted the next objective somebody had already started writing.
     const transport = new StubTransport();
-    let release: (handle: RunHandle) => void = () => undefined;
+    let release!: (handle: RunHandle) => void;
     transport.startObjective = (objective: string) => {
       transport.objectives.push(objective);
       return new Promise<RunHandle>((resolve) => {
@@ -259,7 +266,8 @@ describe("desktop client connected to a daemon", () => {
 
     const objective = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(objective, { target: { value: "the first objective" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await sendObjective();
+    await waitFor(() => expect(transport.objectives).toEqual(["the first objective"]));
 
     // Still in flight: type the next one.
     fireEvent.change(objective, { target: { value: "the next objective" } });
@@ -277,10 +285,8 @@ describe("desktop client connected to a daemon", () => {
 
     const objective = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(objective, { target: { value: "ship it" } });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    });
-    expect(objective.value).toBe("");
+    await sendObjective();
+    await waitFor(() => expect(objective.value).toBe(""));
   });
 
   it("turns a submitted objective into a real outbound command and shows only daemon output", async () => {
@@ -289,12 +295,10 @@ describe("desktop client connected to a daemon", () => {
 
     const objective = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(objective, { target: { value: "refactor the parser" } });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    });
+    await sendObjective();
 
     // The command really went out...
-    expect(transport.objectives).toEqual(["refactor the parser"]);
+    await waitFor(() => expect(transport.objectives).toEqual(["refactor the parser"]));
     // ...and nothing appeared in the transcript that the daemon did not emit.
     expect(screen.queryByText("refactor the parser")).toBeNull();
 
@@ -313,9 +317,8 @@ describe("desktop client connected to a daemon", () => {
     await renderWith(transport);
 
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "build it" } });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    });
+    await sendObjective();
+    await waitFor(() => expect(transport.objectives).toEqual(["build it"]));
     await transport.push(event(1, { type: "RunStarted", run_id: "run-1", objective: "build it" }));
 
     await act(async () => {
@@ -332,6 +335,49 @@ describe("desktop client connected to a daemon", () => {
     expect(transport.cancelled).toEqual(["run-1"]);
   });
 
+  it("retires cancellation and steering when a follow-up starts in the same batch", async () => {
+    const transport = new StubTransport();
+    await renderWith(transport);
+    await transport.push(event(1, { type: "RunStarted", run_id: "run-1", objective: "build it" }));
+    fireEvent.click(screen.getByTestId("composer-steer"));
+    fireEvent.change(screen.getByLabelText("Steering text"), { target: { value: "skip the release build" } });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel Run" }));
+    expect(screen.getByTestId("cancel-confirm-objective").textContent).toBe("build it");
+
+    act(() => {
+      transport.emit(event(2, { type: "RunCompleted", run_id: "run-1", disposition: { type: "Completed" } }));
+      transport.emit(event(3, { type: "RunStarted", run_id: "run-2", objective: "test it" }));
+    });
+    expect(screen.queryByTestId("cancel-confirm")).toBeNull();
+    expect(screen.queryByTestId("steering-panel")).toBeNull();
+    expect(transport.cancelled).toEqual([]);
+    expect(transport.steering).toEqual([]);
+
+    fireEvent.click(screen.getByTestId("composer-steer"));
+    expect((screen.getByLabelText("Steering text") as HTMLTextAreaElement).value).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel Run" }));
+    expect(screen.getByTestId("cancel-confirm-objective").textContent).toBe("test it");
+    fireEvent.click(screen.getByTestId("cancel-confirm-yes"));
+    expect(transport.cancelled).toEqual(["run-2"]);
+  });
+
+  it("sends steering only after Enter has finished confirming the IME candidate", async () => {
+    const transport = new StubTransport();
+    await renderWith(transport);
+    await transport.push(event(1, { type: "RunStarted", run_id: "run-1", objective: "build it" }));
+    fireEvent.click(screen.getByTestId("composer-steer"));
+    const input = screen.getByLabelText("Steering text") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "日本語で" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    expect(transport.steering).toEqual([]);
+    expect(input.value).toBe("日本語で");
+
+    await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+    expect(transport.steering).toEqual([{ runId: "run-1", text: "日本語で" }]);
+    expect(input.value).toBe("");
+  });
+
   it("shows cancellation metadata when RunStarted precedes a new session's launch reply", async () => {
     const transport = new StubTransport();
     await renderWith(transport);
@@ -342,8 +388,8 @@ describe("desktop client connected to a daemon", () => {
       return { session_id: "session-1", run_id: "run-1" };
     };
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "run the acceptance tests" } });
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send" })));
-    fireEvent.click(screen.getByRole("button", { name: "Cancel Run" }));
+    await sendObjective();
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel Run" }));
     expect(screen.getByTestId("cancel-confirm-objective").textContent).toBe("run the acceptance tests");
     expect(screen.getByTestId("cancel-confirm-elapsed").textContent).not.toContain("Unknown");
   });
@@ -477,11 +523,9 @@ describe("desktop client connected to a daemon", () => {
     await renderWith(transport);
 
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "rm -rf /" } });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    });
+    await sendObjective();
 
-    expect(screen.getByRole("alert").textContent).toContain("StartRun rejected: policy denied");
+    expect((await screen.findByRole("alert")).textContent).toContain("StartRun rejected: policy denied");
     expect(screen.getByRole("heading", { name: "Your workspace. Your agents." })).toBeTruthy();
   });
 

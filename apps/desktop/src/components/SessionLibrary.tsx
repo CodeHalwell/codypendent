@@ -1,4 +1,6 @@
-import { PageShell } from "./PageShell.js";
+import { FolderGit2, Pin, Search, X } from "lucide-react";
+import "./SessionLibrary.css";
+import { EmptyState, PageShell } from "./PageShell.js";
 /**
  * The Session Library: ranked, cursor-paged search over `SearchSessions`, plus
  * the lifecycle mutations `MutateSessionLifecycle` carries.
@@ -28,16 +30,25 @@ import { ArtifactSaveButton } from "./ArtifactActions.js";
 import type { ArtifactRef } from "@codypendent/protocol";
 import { useFocusTrap } from "../useFocusTrap.js";
 import { relativeTime } from "../time.js";
+import { sessionResumable, type SessionChange } from "../daemonState.js";
 import type { PageCursor, SessionLifecycleAction, SessionSearchResult } from "@codypendent/protocol";
 import type { DesktopTransport, SessionLifecycleOutcome } from "../transport.js";
 
 export interface SessionLibraryProps {
   /** The shell bridge, or `null` outside the shell. */
   transport: DesktopTransport | null;
+  /** Keep application-wide session state current even if this view unmounts. */
+  mutateSession?: DesktopTransport["mutateSession"];
+  /** The controller's latest accepted change, including work begun on a prior visit. */
+  lastSessionChange?: SessionChange | null;
   /** Why there is no transport, shown instead of an empty library. */
   unavailable?: string | null;
   /** Resume a session: the caller attaches and switches to the transcript. */
-  onOpenSession?: (sessionId: string) => void;
+  onOpenSession?: (sessionId: string, title: string) => void;
+  /** App keeps the search when a reader opens a result and comes back. */
+  query?: string;
+  onQueryChange?: (query: string) => void;
+  focusRequest?: number;
 }
 
 type SearchState =
@@ -93,19 +104,28 @@ function validTitle(candidate: string): boolean {
   return true;
 }
 
-/** A closed session cannot be resumed. The library ranks more rows; it does not
- *  relax what can be resumed. */
-function resumable(state: string): boolean {
-  return state.toLowerCase() !== "closed";
-}
-
 export const SessionLibrary: React.FC<SessionLibraryProps> = ({
   transport,
-  unavailable,
+  mutateSession,
+  lastSessionChange,
+  query: externalQuery,
+  onQueryChange,
+  focusRequest,
+  unavailable: reason,
   onOpenSession,
 }) => {
-  const [query, setQuery] = useState("");
+  const unavailable = reason || (!transport?.searchSessions ? "This connection does not support chat search." : null);
+  const [localQuery, setLocalQuery] = useState("");
+  const query = externalQuery ?? localQuery;
+  const setQuery = onQueryChange ?? setLocalQuery;
   const searchInput = useRef<HTMLInputElement | null>(null);
+  React.useEffect(() => {
+    if (focusRequest) searchInput.current?.focus();
+  }, [focusRequest]);
+  const clearSearch = () => {
+    setQuery("");
+    searchInput.current?.focus();
+  };
   const [results, setResults] = useState<SessionSearchResult[]>([]);
   const [nextCursor, setNextCursor] = useState<PageCursor | null>(null);
   const [search, setSearch] = useState<SearchState>({ status: "idle" });
@@ -150,9 +170,7 @@ export const SessionLibrary: React.FC<SessionLibraryProps> = ({
           // is discarded — and the newer search's own answer sets the state.
           return;
         }
-        setResults((previous) =>
-          answer.cursor === null ? answer.page.items : [...previous, ...answer.page.items],
-        );
+        setResults((previous) => mergePage(cursor === null ? [] : previous, answer.page.items));
         setNextCursor(answer.page.next_cursor ?? null);
         setSearch({ status: "loaded" });
       } catch (error) {
@@ -168,7 +186,7 @@ export const SessionLibrary: React.FC<SessionLibraryProps> = ({
   // Debounced first page. Every keystroke restarts from no cursor: a cursor is
   // only meaningful for the query that issued it.
   useLayoutEffect(() => {
-    ++searchGeneration.current;
+    const generation = ++searchGeneration.current;
     setResults([]);
     setNextCursor(null);
     setSearch({ status: "idle" });
@@ -177,15 +195,29 @@ export const SessionLibrary: React.FC<SessionLibraryProps> = ({
     }
     setSearch({ status: "searching" });
     const timer = setTimeout(() => {
-      setResults([]);
-      setNextCursor(null);
-      void runSearch(query, null);
+      // A mutation may have already refreshed this query during the debounce.
+      if (generation === searchGeneration.current) void runSearch(query, null);
     }, SEARCH_DEBOUNCE_MS);
     return () => {
       ++searchGeneration.current;
       clearTimeout(timer);
     };
   }, [query, transport, unavailable, runSearch]);
+
+  const refreshAfterChange = useCallback((change: SessionChange) => {
+    applyOutcome(change, setResults);
+    // A mutation can invalidate membership, ranking and every existing cursor.
+    setNextCursor(null);
+    void runSearch(liveQuery.current, null);
+  }, [runSearch]);
+
+  // Skip changes predating this visit. Its initial search already covers them.
+  const seenChange = useRef(lastSessionChange);
+  useLayoutEffect(() => {
+    if (lastSessionChange === seenChange.current) return;
+    seenChange.current = lastSessionChange;
+    if (lastSessionChange && !unavailable) refreshAfterChange(lastSessionChange);
+  }, [lastSessionChange, unavailable, refreshAfterChange]);
 
   const mutate = useCallback(
     async (sessionId: string, action: SessionLifecycleAction): Promise<boolean> => {
@@ -197,17 +229,16 @@ export const SessionLibrary: React.FC<SessionLibraryProps> = ({
       setNotice(null);
       if (action.type === "Export") setExported(null);
       try {
-        const outcome = await transport.mutateSession(sessionId, action);
+        const outcome = await (mutateSession
+          ? mutateSession(sessionId, action)
+          : transport.mutateSession(sessionId, action));
         if (generation !== mutationGeneration.current) return false;
         setNotice(describeOutcome(outcome));
         if (outcome.outcome === "exported") {
           setExported(outcome.artifact);
-        } else {
-          applyOutcome(outcome, setResults);
-          // A lifecycle change can alter search membership, ranking, and cursor
-          // validity. Requery from the first page and retire older responses.
-          setNextCursor(null);
-          void runSearch(liveQuery.current, null);
+        } else if (lastSessionChange === undefined) {
+          // Standalone libraries receive the change directly from the bridge.
+          refreshAfterChange(outcome);
         }
         return true;
       } catch (error) {
@@ -223,7 +254,7 @@ export const SessionLibrary: React.FC<SessionLibraryProps> = ({
         }
       }
     },
-    [transport, unavailable, runSearch],
+    [transport, unavailable, refreshAfterChange, mutateSession, lastSessionChange],
   );
 
   const confirmPending = async () => {
@@ -240,7 +271,20 @@ export const SessionLibrary: React.FC<SessionLibraryProps> = ({
     if (accepted) setPending((current) => current === request ? null : current);
   };
 
-  const total = results.length;
+  // The daemon ranks individual sources. Preserve the first hit's rank
+  // across cursor pages, with a single set of actions for the whole chat.
+  const groups = useMemo(() => {
+    const chats = new Map<string, SessionSearchResult[]>();
+    for (const hit of results) {
+      const id = hit.session.session_id;
+      const matches = chats.get(id);
+      if (matches) matches.push(hit);
+      else chats.set(id, [hit]);
+    }
+    return [...chats.values()];
+  }, [results]);
+  const highlight = useMemo(() => searchPattern(query), [query]);
+  const total = groups.length;
   const truncated = nextCursor !== null;
 
   const body = useMemo(() => {
@@ -281,8 +325,10 @@ export const SessionLibrary: React.FC<SessionLibraryProps> = ({
     }
     if (total === 0) {
       return (
-        <div data-testid="library-empty" style={notePanel("var(--cody-text-muted)")}>
-          No sessions matched “{query}”.
+        <div data-testid="library-empty" role="status">
+          {query.trim()
+            ? <EmptyState title="No matching chats" description={`No results for “${query.trim()}”. Try fewer words or a file name.`} />
+            : <EmptyState title="No recent chats" description="Start a new chat or search for an archived conversation." />}
         </div>
       );
     }
@@ -294,13 +340,14 @@ export const SessionLibrary: React.FC<SessionLibraryProps> = ({
             {!search.continuation && <button type="button" style={{ ...button, marginLeft: 8 }} onClick={() => void runSearch(query, null)}>Retry search</button>}
           </div>
         )}
-        {results.map((result) => (
+        {groups.map((matches) => (
           <SessionRow
-            key={result.stable_identity}
-            result={result}
+            key={matches[0].session.session_id}
+            matches={matches}
+            highlight={highlight}
             onOpen={onOpenSession}
             onRefuse={setNotice}
-            busy={busySessions.has(result.session.session_id)}
+            busy={busySessions.has(matches[0].session.session_id)}
             canMutate={Boolean(transport?.mutateSession)}
             onMutate={(id, action) => { void mutate(id, action); }}
             onAskRename={(sessionId, title) => {
@@ -312,36 +359,38 @@ export const SessionLibrary: React.FC<SessionLibraryProps> = ({
         ))}
       </div>
     );
-  }, [unavailable, search, total, query, results, onOpenSession, mutate, busySessions, transport, runSearch]);
+  }, [unavailable, search, total, query, groups, highlight, onOpenSession, mutate, busySessions, transport, runSearch]);
 
   return (
     <PageShell role="region" aria-label="Session Library" style={panel}>
       <div className="cody-page-header" style={{ padding: "20px 24px 12px", borderBottom: "1px solid var(--cody-inset)" }}>
         <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>All chats</h1>
         <p style={{ margin: "4px 0 12px", fontSize: 13, color: "var(--cody-text-muted)" }}>
-          Pick up a previous conversation or find work across your chats.
+          Search titles, messages and files, including archived chats.
         </p>
-        <input
-          aria-label="Search sessions"
-          ref={searchInput}
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder="Search sessions…"
-          style={{
-            width: "100%",
-            padding: "8px 10px",
-            background: "var(--cody-canvas)",
-            border: "1px solid var(--cody-border-strong)",
-            borderRadius: 6,
-            color: "var(--cody-text)",
-            fontSize: 13,
-          }}
-        />
-        {search.status !== "idle" && total > 0 && (
-          <div data-testid="library-count" style={{ marginTop: 8, fontSize: 12, color: "var(--cody-text-muted)" }}>
-            {truncated
-              ? `${total} chats loaded · more available`
-              : `${total} ${total === 1 ? "result" : "results"}.`}
+        <div className="library-search">
+          <Search size={16} aria-hidden="true" />
+          <input
+            aria-label="Search sessions"
+            ref={searchInput}
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key !== "Escape" || !query || event.nativeEvent.isComposing || event.keyCode === 229) return;
+              event.stopPropagation();
+              clearSearch();
+            }}
+            placeholder="Search all chats…"
+          />
+          {query && <button type="button" aria-label="Clear search" title="Clear search (Esc)" onClick={clearSearch}>
+            <X size={16} aria-hidden="true" />
+          </button>}
+        </div>
+        {total > 0 && (
+          <div role="status" data-testid="library-count" className="library-count">
+            {query.trim() && `${results.length} ${results.length === 1 ? "match" : "matches"} in `}
+            {total} {total === 1 ? "chat" : "chats"}
+            {truncated && " loaded · more available"}
           </div>
         )}
       </div>
@@ -400,8 +449,9 @@ export const SessionLibrary: React.FC<SessionLibraryProps> = ({
 };
 
 interface SessionRowProps {
-  result: SessionSearchResult;
-  onOpen?: (sessionId: string) => void;
+  matches: SessionSearchResult[];
+  highlight: RegExp | null;
+  onOpen?: SessionLibraryProps["onOpenSession"];
   busy: boolean;
   canMutate: boolean;
   onRefuse: (message: string) => void;
@@ -411,7 +461,8 @@ interface SessionRowProps {
 }
 
 const SessionRow: React.FC<SessionRowProps> = ({
-  result,
+  matches,
+  highlight,
   busy,
   canMutate,
   onOpen,
@@ -420,63 +471,41 @@ const SessionRow: React.FC<SessionRowProps> = ({
   onAskRename,
   onAskDelete,
 }) => {
-  const session = result.session;
+  const session = matches[0].session;
+  const title = session.title || "Untitled Session";
+  const excerpts = matches.filter((hit) => hit.source.type !== "Title" || hit.excerpt);
   const id = session.session_id;
   const archived = session.archived_at !== null && session.archived_at !== undefined;
-  const canResume = resumable(session.state);
+  const canResume = sessionResumable(session.state);
 
   return (
     <div
       data-testid={`library-row-${id}`}
       aria-busy={busy}
-      style={{
-        padding: 14,
-        background: "var(--cody-panel-raised)",
-        border: "1px solid var(--cody-border-strong)",
-        borderRadius: 8,
-        display: "flex",
-        flexDirection: "column",
-        gap: 8,
-      }}
+      role="group"
+      aria-label={title}
+      className="library-chat"
     >
-      <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <strong style={{ fontSize: 15 }}>{session.title || "Untitled Session"}</strong>
-          {session.pinned && <Badge tone="var(--cody-accent-strong)">pinned</Badge>}
-          {archived && <Badge tone="var(--cody-text-faint)">archived</Badge>}
-          <Badge tone={canResume ? "var(--cody-success-strong)" : "var(--cody-text-faint)"}>{session.state}</Badge>
-          <Badge tone="var(--cody-border-strong)">{result.source.type}</Badge>
-          <Badge tone="var(--cody-border-strong)">scope: {result.scope.type}</Badge>
-        </div>
-        <span style={{ fontSize: 11, color: "var(--cody-text-muted)" }} title={session.updated_at}>
-          {relativeTime(session.updated_at)}
-        </span>
+      <div className="library-heading">
+        {session.pinned && <Pin size={14} role="img" aria-label="Pinned" />}
+        <strong>{highlightText(title, highlight)}</strong>
+        {archived && <span className="library-archived">Archived</span>}
+        <span>{session.state}</span>
+        <time dateTime={session.updated_at} title={session.updated_at}>{relativeTime(session.updated_at)}</time>
       </div>
+      {session.repository && <div className="library-repo">
+        <FolderGit2 size={14} aria-hidden="true" />{session.repository}
+      </div>}
+      {excerpts.length > 0 && <MatchExcerpt hit={excerpts[0]} highlight={highlight} />}
+      {excerpts.length > 1 && <details className="library-excerpts">
+        <summary>{excerpts.length - 1} more {excerpts.length === 2 ? "match" : "matches"} in this chat</summary>
+        {excerpts.slice(1).map((hit) => <MatchExcerpt key={hit.stable_identity} hit={hit} highlight={highlight} />)}
+      </details>}
 
-      {result.excerpt && (
-        <p
-          style={{
-            margin: 0,
-            fontSize: 12,
-            color: "var(--cody-text-muted)",
-            whiteSpace: "pre-wrap",
-            // Clamped: a long transcript excerpt used to make one hit fill
-            // the whole viewport. Ranked hits are a scan, not a read.
-            maxHeight: 72,
-            overflow: "hidden",
-          }}
-        >
-          {result.excerpt}
-        </p>
-      )}
-      {session.repository && (
-        <span style={{ fontSize: 11, color: "var(--cody-text-faint)" }}>repo: {session.repository}</span>
-      )}
-
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingTop: 6, borderTop: "1px solid var(--cody-inset)" }}>
+      <div className="library-actions">
         <button
-          style={{ ...button, background: canResume ? "var(--cody-success-strong)" : "var(--cody-inset)", color: canResume ? "var(--cody-on-accent)" : "var(--cody-text-muted)" }}
-          aria-label={`Open ${session.title}`}
+          className="library-open"
+          aria-label={`Open ${title}`}
           disabled={busy || !canResume || !onOpen}
           title={!canResume ? "Closed sessions cannot be resumed" : undefined}
           onClick={() => {
@@ -484,30 +513,27 @@ const SessionRow: React.FC<SessionRowProps> = ({
               onRefuse("cannot resume a closed session");
               return;
             }
-            onOpen?.(id);
+            onOpen?.(id, session.title);
           }}
         >
           Open
         </button>
-        <button style={button} disabled={busy || !canMutate} onClick={() => onAskRename(id, session.title)}>
+        <button disabled={busy || !canMutate} onClick={() => onAskRename(id, session.title)}>
           Rename
         </button>
         <button
-          style={button}
           disabled={busy || !canMutate}
           onClick={() => void onMutate(id, session.pinned ? { type: "Unpin" } : { type: "Pin" })}
         >
           {session.pinned ? "Unpin" : "Pin"}
         </button>
         <button
-          style={button}
           disabled={busy || !canMutate}
           onClick={() => void onMutate(id, archived ? { type: "Restore" } : { type: "Archive" })}
         >
           {archived ? "Restore" : "Archive"}
         </button>
         <button
-          style={button}
           disabled={busy || !canMutate}
           onClick={() =>
             void onMutate(id, {
@@ -520,7 +546,7 @@ const SessionRow: React.FC<SessionRowProps> = ({
         </button>
         <button
           disabled={busy || !canMutate}
-          style={{ ...button, color: "var(--cody-danger-soft)", borderColor: "var(--cody-danger-soft)" }}
+          className="library-delete"
           onClick={() => onAskDelete(id, session.title)}
         >
           Delete
@@ -531,19 +557,28 @@ const SessionRow: React.FC<SessionRowProps> = ({
   );
 };
 
-const Badge: React.FC<{ tone: string; children: React.ReactNode }> = ({ tone, children }) => (
-  <span
-    style={{
-      padding: "1px 7px",
-      borderRadius: 10,
-      fontSize: 11,
-      background: tone,
-      color: "var(--cody-text)",
-    }}
-  >
-    {children}
-  </span>
-);
+// Mirror the daemon's whitespace-separated terms. Highlight only literal
+// text and keep unusually large queries out of the regex compiler.
+function searchPattern(query: string): RegExp | null {
+  if (!query.trim() || query.length > 512) return null;
+  const terms = query.trim().split(/\s+/).sort((a, b) => b.length - a.length);
+  const literal = terms.map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return new RegExp(`(${literal.join("|")})`, "iu");
+}
+
+function highlightText(text: string, pattern: RegExp | null) {
+  if (!pattern) return text;
+  return text.split(pattern).map((part, index) => index % 2 ? <mark key={index}>{part}</mark> : part);
+}
+
+function MatchExcerpt({ hit, highlight }: { hit: SessionSearchResult; highlight: RegExp | null }) {
+  const source = hit.source.type === "ToolObservation" ? "Tool output"
+    : hit.source.type === "ChangedPath" ? "Changed file" : hit.source.type;
+  return <p className="library-excerpt">
+    <span>{source}{hit.scope.type !== "Session" && ` · ${hit.scope.type}`}</span>
+    {hit.excerpt && highlightText(hit.excerpt, highlight)}
+  </p>;
+}
 
 interface PromptProps {
   title: string;
@@ -712,12 +747,23 @@ function describeOutcome(outcome: SessionLifecycleOutcome): string {
   }
 }
 
+/** Keep first-seen rank, but take all chat metadata from its newest page. */
+function mergePage(previous: SessionSearchResult[], page: SessionSearchResult[]): SessionSearchResult[] {
+  const latest = new Map(page.map((hit) => [hit.session.session_id, hit.session]));
+  const hits = new Map(previous.map((hit) => [hit.stable_identity, hit]));
+  for (const hit of page) hits.set(hit.stable_identity, hit);
+  return Array.from(hits.values(), (hit) => {
+    const session = latest.get(hit.session.session_id);
+    return session && session !== hit.session ? { ...hit, session } : hit;
+  });
+}
+
 /**
  * Fold the daemon's projection back into the loaded page. A mutation's reply is
  * authoritative; nothing here toggles a local flag and calls that the state.
  */
 function applyOutcome(
-  outcome: SessionLifecycleOutcome,
+  outcome: SessionChange,
   setResults: React.Dispatch<React.SetStateAction<SessionSearchResult[]>>,
 ): void {
   if (outcome.outcome === "applied") {

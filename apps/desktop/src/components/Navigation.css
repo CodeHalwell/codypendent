@@ -33,9 +33,13 @@
 .cody-nav-filter { width: calc(100% - 8px); margin: 2px 4px 7px; padding: 7px 9px; border: 1px solid var(--cody-border-strong); border-radius: 7px; background: var(--cody-canvas); color: var(--cody-text); font: inherit; font-size: 11px; }
 .cody-nav-filter::placeholder { color: var(--cody-text-faint); }
 .cody-nav-session-list { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+.cody-nav-all { display: flex; align-items: center; gap: 7px; width: 100%; padding: 7px 10px; border: 0; border-radius: 7px; background: transparent; color: var(--cody-link); font: inherit; font-size: 12px; cursor: pointer; }
+.cody-nav-all:hover { background: var(--cody-panel-hover); }
+.cody-nav-all kbd { margin-left: auto; font-size: 14px; }
 .cody-nav-empty { margin: 8px 10px; color: var(--cody-text-faint); font-size: 12px; line-height: 1.6; }
 .cody-nav-session { display: block; width: 100%; padding: 8px 10px; border: 0; border-radius: 7px; margin-bottom: 2px; background: transparent; color: var(--cody-text-secondary); text-align: left; cursor: pointer; }
 .cody-nav-session[aria-current="true"] { background: var(--cody-panel-hover); color: var(--cody-text); }
+.cody-nav-session:disabled { color: var(--cody-text-muted); cursor: not-allowed; }
 .cody-nav-session-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 450; line-height: 1.5; }
 .cody-nav-session[aria-current="true"] .cody-nav-session-title { font-weight: 600; }
 .cody-nav-session-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 2px; color: var(--cody-text-faint); font-size: 10px; line-height: 1.4; }

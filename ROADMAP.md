@@ -9,9 +9,10 @@ For the full narrative and exit criteria see
 [`docs/docs/15-roadmap.md`](docs/docs/15-roadmap.md); for step-by-step build
 plans see the [End-to-End Build Guide](docs/docs/build/00-how-to-use-this-guide.md).
 
-**What actually gates a release** is the `ci` workflow — `lint`, `test`,
-`eval-smoke`, `eval-regression`, `doc-counts`, `deny`, `extension` — plus the
-release workflow's own gates. That is the gate every shipped release has passed.
+The [CI workflow](.github/workflows/ci.yml) covers Rust, macOS sandbox tests,
+generated protocol files, the SDKs, the desktop frontend and native Tauri app,
+the extension, control-plane web, evals, dependency policy and documentation.
+The [release workflow](.github/workflows/release.yml) has separate gates.
 The [Master Acceptance Checklist](docs/docs/build/99-master-acceptance-checklist.md)
 is the *aspirational* acceptance document for the finished product: **0 of its 34
 boxes are ticked** (counted 2026-08-13) and v0.5.1 shipped anyway, so calling it
@@ -55,20 +56,17 @@ passes its tests, and has no production caller.
 > daemon⇄control-plane sync engine, and the remote runner. Details, per item, in
 > [`docs/releases/v0.11.0.md`](docs/releases/v0.11.0.md).
 
-> ¹ Phase 4's collaborative-documents vertical is closed (client-side CRDT replica
-> + live TUI editing, and `PublishPlan` execution through the approval-gated write
-> path). Remaining follow-up: spawning a live language server (rust-analyzer /
-> pyright) — the adapter reports the capability; edges are proven with synthesized
-> data today. ² Phase 5's workflow/multi-agent slice is complete (declarative
-> workflows, durable checkpoints + crash recovery, the blackboard channel, tool-node
-> execution with a meaningful patch→verify handoff, per-run isolated worktrees,
-> nested budgets, node-level cost/provenance, observability + cancel, and `/fix-ci`
-> on the declarative engine). Remaining overlay: session forking (STEP 5.6). Phases
-> 6 and 7 landed their engines **and** their first wiring — OS sandbox enforcement
-> v1, and a default-off model-router daemon seam + eval-run CLI + promotion
-> persistence — but keep 🟡 for the genuinely-remaining slices (WASM runtime +
-> client capture for 6; a live measured routing run + real shadow/canary execution
-> for 7). See each phase below.
+**Desktop today.** In [the desktop app](apps/desktop/README.md), **All chats**
+searches titles, messages and files, including archived chats. You can reopen,
+rename, pin, archive and restore sessions. The Tauri bridge uses the daemon's
+`SearchSessions` and `MutateSessionLifecycle` commands.
+
+> ¹ Phase 4 includes live document editing, approval-gated publication and
+> best-effort language-server diagnostics. Integrating live semantic edges into
+> the code graph remains open.
+>
+> ² Phase 5 includes workflow recovery, isolated worktrees, nested budgets,
+> the blackboard, declarative `/fix-ci` and session forking.
 
 > **You are here:** Phases 0–5 are complete and verified; Phases 6 and 7 have their
 > engines **and** their first production wiring, with defined remaining slices. The
@@ -84,8 +82,8 @@ passes its tests, and has no production caller.
 > (seeded from the authoritative snapshot, idempotent merge — proven with two-client
 > socket convergence), and **`PublishPlan` executes through the approval-gated write
 > path** (repository file / docs branch / documentation PR), parking a durable approval
-> that shows target + changed files + git action before any write. Remaining follow-up:
-> spawning a live language server (rust-analyzer / pyright).
+> that shows target + changed files + git action before any write. The daemon also
+> starts available language servers for file diagnostics.
 >
 > **Phase 5 — complete.** Declarative `workflow.yaml` → validated graph → durable
 > runs / node records / checkpoints with crash recovery; the model-free
@@ -103,25 +101,19 @@ passes its tests, and has no production caller.
 > workflow genuinely verify a fix (the implementer's diff becomes an artifact; verify
 > applies it into its own worktree under approval before testing), and **`/fix-ci` now
 > runs that declarative workflow** (the hard-coded prompt template is gone),
-> resolved from an embedded built-in shadowable by `.codypendent/workflows`. Remaining
-> overlay: session forking (STEP 5.6). The Codex-informed **conversation-centred TUI
-> shell** (palette, layout toggle, auto-scroll, contextual footer, live theming) has
-> shipped.
+> resolved from an embedded built-in shadowable by `.codypendent/workflows`. The TUI
+> supports checkpoint-based session forks, layout switching and live theming.
 >
-> **Phase 6 — sandbox enforcement v1 landed (🟡 overall).** Beyond the `codypendent-sandbox`
-> decision layer (signed-manifest verification, permission-diff, closed `SandboxProfile`,
-> multimodal input model, themes), a real **OS enforcement** executor now consumes a
-> profile — genuine macOS Seatbelt confinement (verified by real filesystem/network
-> denial tests), a Linux bubblewrap arg-generator, fail-closed elsewhere — plus a
-> **trusted-publisher key store** wired into verification and **sandboxed skill-script
-> execution**. Remaining: the WASM/wasmtime component runtime, the hook engine,
-> client capture (voice/clipboard), and the setup assistant.
+> **Phase 6 — plugins and multimodal input (🟡).** Native sandbox execution,
+> the `wasmi` guest host, daemon hooks and TUI voice capture are implemented.
+> Remaining work includes end-to-end skill invocation, multimedia clipboard
+> input, IDE drag-and-drop and a restricted setup assistant.
 >
 > **Phase 7 — routing + eval + promotion wired (🟡 overall).** The router
 > (`codypendent-routing`) now has a **daemon seam** (default-OFF; when enabled, the
 > classification hard-filter fails closed so classified data never reaches a hosted
 > provider), a persisted `model_profiles` store (migration 0014), a local **bench**
-> harness, and first-use capability probes. The learning loop (`codypendent-eval`) has
+> harness and optional capability probes. The learning loop (`codypendent-eval`) has
 > a **`codypendent eval run` CLI** + a runnable fixture corpus + CI smoke, and the
 > **promotion pipeline is persisted** (migration 0015) and driven through daemon
 > commands with the ADR-010 human-approval gate (nothing promotes itself). Remaining:
@@ -129,19 +121,10 @@ passes its tests, and has no production caller.
 > execution + eval-export scrubbing (the mechanisms and gates are real; the live
 > measurement paths are the remaining slice).
 >
-> This state was reached by the **roadmap-completion effort** (branch
-> `claude/roadmap-completion-w20`, PR #19): 19 tasks + the two–project-review defect
-> backlog, each implemented → independently reviewed → fixed → re-verified, closed by
-> a multi-agent whole-branch review. Hygiene is green throughout (fmt, clippy
-> `-D warnings`, `cargo test --workspace`). The current checkout declares
-> **4569 test attributes as of 2026-12-08**
-<!-- doc-count:test sources="crates" expect=4569 label="workspace total" -->
-> (a static `#[test]`/`#[tokio::test]` count over `crates/**/*.rs`, not a new full-suite result —
-> a live `cargo test --workspace` run is the authoritative source but is not
-> safe to run in every environment this doc is read in; re-derive with
-> `git ls-tree -r --name-only HEAD -- crates | grep '\.rs$' | xargs -I{} git
-> show HEAD:{} | grep -cE '#\[(tokio::)?test\]'` summed, or just run the
-> suite), `cargo deny`, VS Code extension typecheck/lint/test).
+> The current checkout declares **4573 test attributes as of 2026-12-11**
+<!-- doc-count:test sources="crates" expect=4573 label="workspace total" -->
+> across `crates/**/*.rs`. This counts `#[test]` and `#[tokio::test]` in source.
+> Use `cargo test --workspace` for execution results.
 
 ---
 
@@ -260,8 +243,8 @@ typecheck/lint/test green.
 
 ## Phase 4 — Docs Studio & richer code intelligence ✅
 
-Engine complete and tested in `codypendent-knowledge` + `codypendent-protocol`;
-client-surface wiring is the remaining slice.
+The TUI consumes the document sync stream and the daemon handles publication.
+Live language-server diagnostics and graph enrichment are tracked separately.
 
 - [x] **4.1** CRDT benchmark (Loro vs Automerge vs Yrs, `benches/crdt-bench`) → **ADR-016 selects Loro**, with the measured report in `docs/docs/benchmarks/`
 - [x] **4.2** Document model + storage (migration `0008`): `KnowledgeDocument`/`DocumentBlock`/authorship, a Loro CRDT layer (block↔CRDT bijection), lossless export/import, concurrent-merge convergence, per-mutation attribution, `DocumentChanged` outbox
@@ -270,12 +253,15 @@ client-surface wiring is the remaining slice.
 - [x] **4.5** `LanguageAdapter` trait + Rust/Python/TypeScript adapters (graceful syntax-only degradation), **LSP-edge supersession** + confidence tiers, revision-aware queries (`callers_of`/`blast_radius`/`tests_covering`/`changed_between`), hierarchical repository map with evidence
 - [x] **4.6** Staleness engine: `{{ symbol:… }}` link resolution, signature-change/disappearance findings with evidence, Maintain-mode suggestions, `/update-docs` command
 
-**Deferred to a client-wiring follow-up (not blocking the engine):**
+**Client and daemon integration**
 
 - [x] TUI Docs view (tree / editor / review rail) and the graph-edge inspector — read-only render over the existing document + code-graph data, wired through the CLI projection seam and reached from the command palette (in the conversation shell the bare `D`/`G` keys compose text; they act only once a browser overlay is open); the inspector surfaces each edge's relation + confidence + evidence + revision (exit criterion 4). Live editing is the next bullet
 - [x] Live daemon CRDT-sync transport for the `Document` subscription + block-range edit-lease enforcement — *engines:* (a) `apply_mutation` maps a protocol `DocumentMutation` onto the authoritative CRDT + suggestion store under the collaboration-mode gate (Edit applies directly; Suggest/Co-author/Maintain route to the review rail; Ask/Review deny; accept/reject resolve) and returns the `DocumentSync` (`Payload::DocumentSync` carries it on the wire); (b) `DocumentLeaseStore` (migration 0009) enforces **one writer per block-range** — a whole-document lease conflicts with any block lease both ways, leases expire and are reclaimed lazily, the same writer renews, and `require()` is the pre-mutation guard. *Transport (now wired):* `MutateDocument` is intercepted at the connection level (like `AttachSession`/`UpdateIdeContext`, since documents live outside the session ledger) and applied through a daemon `DocumentMutator` seam — implemented in the `codypendentd` assembly over `apply_mutation` (mode derived from the document's **scope** via a lightweight `DocumentStore::scope` read) with lease `require` enforced first; the resulting `DocumentSync` fans out to `Subscription::Document` subscribers over a per-document `DocumentHub` (idempotent CRDT merge ⇒ no watermark needed). *Lease-acquire (now wired):* `CommandBody::AcquireDocumentLease`/`ReleaseDocumentLease` are intercepted at the connection level like `MutateDocument` and applied through a daemon `DocumentLeaser` seam (bundled onto the `RunExecutor`, implemented in the assembly over the same `DocumentLeaseStore`), so a client takes a real block-range lease before editing and is recognised as that writer when its mutation runs `require`; the reply is a `Payload::DocumentLeaseGranted` carrying the minted lease id + expiry, an Observer is role-denied, and a conflicting holder is `document.range-leased`. *Now wired:* the client-side CRDT replica (`DocumentReplica`) consumes the sync stream for live TUI editing — seeded from the authoritative snapshot, idempotent merge (proven by two-client socket convergence + range-lease exclusion + byte-exact suggest-mode accept)
 - [x] Executing a `PublishPlan` through the approval-gated change set / Phase 3 GitHub write path (repository-file / docs-branch / documentation-PR targets; the plan's target + changed files + git action park a durable approval before any write; `(revision ↔ commit)` publication record persisted)
-- [ ] Spawning a live language server (rust-analyzer/pyright) and folding its resolved edges (the adapter reports the capability; supersession is proven with synthesized edges)
+- [x] Start available language servers through `LspManager`. The agent requests
+      file diagnostics and can continue when a server is unavailable.
+- [ ] Feed resolved edges from live servers into the code graph and verify
+      supersession against real workspace data.
 
 **Exit:** concurrent edits merge ✅; document snapshot reproducible ✅; symbol
 changes flag affected docs with evidence ✅; graph edges expose evidence +
@@ -446,8 +432,9 @@ suggest-by-default enforced ✅; `fmt`/`clippy`/`test` green ✅.
       review agent** (T8): a step's `agent.toml` `mode` is enforced by the *policy*
       engine, so a `review`-mode reviewer is structurally denied writes (not merely
       prompted) — the ADR-008 structural independence.
-- [x] **STEP 5.6 note:** session forking (`ForkSession{checkpoint}`) remains as the
-      one Fleet-adjacent overlay not built; the rest of Phase 5 is complete.
+- [x] **5.6 Session forking.** The TUI dispatches `Intent::ForkSession`,
+      the CLI sends `CommandBody::ForkSession` and the daemon handles the fork
+      in [forks.rs](crates/daemon/src/forks.rs).
 
 **Exit:** multi-agent edits never share writable worktrees ✅ (per-run isolated
 worktrees, concurrent-writer test); workflow resumes after restart ✅ (startup
@@ -458,12 +445,10 @@ declarative `repair-github-check` engine ✅; budget exhaustion blocks visibly �
 
 ## Phase 6 — Plugin & multimodal ecosystem 🟡
 
-The security-decision engines landed as daemon-free crates, and **OS enforcement
-v1 now consumes their profiles**: a real macOS Seatbelt executor (verified by
-filesystem/network denial tests), a Linux bubblewrap arg-generator, fail-closed
-elsewhere; a trusted-publisher key store wired into verification; and sandboxed
-skill-script execution. The **WASM/wasmtime** runtime, the hook engine, and the
-live client-capture paths (voice/clipboard) are the remaining wiring.
+The [native executor](crates/sandbox/src/executor.rs) runs profiles with
+macOS Seatbelt or Linux bubblewrap. The daemon enables executable hooks when
+an enforcing backend is available. The [WASM host](crates/sandbox/src/wasm.rs)
+uses `wasmi` with fuel, memory, time and I/O limits.
 
 - [x] **6.1 (plugin manifests, verification, lifecycle, permission-diff)** — the
       new `codypendent-sandbox` crate (the manual's "crate justified by a
@@ -512,20 +497,22 @@ live client-capture paths (voice/clipboard) are the remaining wiring.
       capabilities/permissions (README: theme plugins get no execution
       permissions). 29 tests (legibility invariants per variant; measured 2026-08-16: `crates/tui/src/theme.rs` 19 + `theme_pack.rs` 10).
 <!-- doc-count:test sources="crates/tui/src/theme.rs,crates/tui/src/theme_pack.rs" expect=29 label="theme tests" -->
-- [ ] **6.2/6.3/6.4 (enforcement + WASM + executable hooks)** — the native OS
-      sandbox (bubblewrap+seccomp / sandbox-exec / AppContainer), the `wasmtime`
-      component runtime + WASM SDK, the brokered-secrets host, and executing hooks
-      / skill `scripts/` through the sandbox. These *consume* the STEP 6.1
-      `SandboxProfile`; this is the "OS sandbox enforcement gates Phase 6"
-      cross-cutting item.
-- [ ] **6.5/6.7 (client capture + setup assistant)** — TUI clipboard/voice
-      capture and IDE drag-drop feeding the input model; the agentic `setup`
-      assistant under a restricted profile.
+- [x] **6.2–6.4 Sandbox and hooks.** The daemon installs `HookEngine` with an
+      enforcing executor. `SkillRunner` supports script and WASM guests. The
+      guest `read_secret` call authorizes and returns a secret name reference.
+- [ ] Verify skill invocation and brokered secret use from a production client.
+      Track the guest SDK, Linux seccomp coverage and Windows AppContainer separately.
+- [x] **6.5 TUI capture.** Push-to-talk records a WAV through an available recorder,
+      uploads it as an artifact and submits it as user input. The composer accepts
+      bounded multiline text paste.
+- [ ] Verify microphone capture on target hardware and complete multimedia
+      clipboard input and IDE drag-and-drop.
+- [ ] **6.7 Setup assistant.** Desktop model discovery and onboarding are available.
+      A restricted assistant that proposes changes for approval remains open.
 
-**Exit:** plugin cannot access undeclared path/network (decision layer ✅,
-OS enforcement pending); permission-expansion on update requires approval ✅;
-original audio/image artifacts linked ✅ (model); setup assistant proposes,
-never silently changes (pending).
+**Exit criteria.** Verify path and network isolation on each supported platform,
+require approval for permission expansion, retain original input artifacts and
+ensure setup changes require consent.
 
 ## Phase 7 — Intelligent routing & learning 🟡
 
@@ -533,7 +520,7 @@ The routing and learning engines landed as two daemon-free crates, and their
 **first daemon wiring** is now in place: a **default-off routing seam** (when
 enabled, the classification hard-filter fails closed — classified data never
 reaches a hosted provider), a persisted `model_profiles` store (migration 0014) +
-a local `models bench` harness + first-use capability probes; a **`codypendent
+a local `models bench` harness and an optional capability probe, a **`codypendent
 eval run` CLI** + a runnable fixture corpus + a CI gate that runs it for real
 (`eval-regression`, baseline 13/13 — and see
 [`evals/README.md`](evals/README.md)'s "What this gate can and cannot detect"
@@ -583,9 +570,9 @@ and tested; only the live measurement is deferred).
       `ModelCapabilities` (the Chapter 09 shape) + `RequiredCapabilities` hard
       filter, and a `ModelProfile` carrying **measured** performance (reliability,
       per-task-class success, cost/latency), a `ModelExecutionProfile`, and the
-      `LocalBench` shape the harness fills. *Remaining:* migration `model_profiles`,
-      the `codypendent models bench` harness that measures a local model, and
-      first-use capability probes.
+      `LocalBench` shape the harness fills. `codypendent models bench` stores
+      profiles in `model_profiles` (migration 0014). The production daemon uses
+      declared capabilities. Only tests inject a first-use `CapabilityProber`.
 - [x] **7.3 (the router)** — the Chapter 09 pipeline exactly, per task node: a
       version-stamped rule-based task classifier; **security/privacy hard filters
       first** (classified data can never be scored against — let alone routed to —
@@ -595,9 +582,10 @@ and tested; only the live measurement is deferred).
       failed node on the next chain tier preserving artifacts and recording a
       complete transition. The five eval-route arms + the release-gate report
       (router+escalation ≥ quality at cost < static-strongest) land here too (exit
-      criterion 1). 55 tests (measured 2026-08-17, `crates/routing/src/*.rs`). *Remaining:* daemon wiring behind the model-execution
+      criterion 1). 55 tests (measured 2026-08-17, `crates/routing/src/*.rs`).
 <!-- doc-count:test sources="crates/routing/src" expect=55 label="router tests" -->
-      seam and running the arms over a real suite.
+      Unpinned runs use the router when enabled. Compare the routing policies
+      on a live suite before claiming a quality or cost improvement.
 - [x] **7.4 (graders + clustering + regression suite)** — execution-grounded
       `Signal`s (+patch-applies … −policy-violation) from a terminal-run `Trace`
       (no model-vibes grading); deterministic `FailureCluster`ing by (task-class,
@@ -615,8 +603,9 @@ and tested; only the live measurement is deferred).
       reversible, exit criterion 4); synthesized skill candidates must pass
       permission review first. 21 tests incl. "an agent cannot promote itself" (measured 2026-08-13: `crates/eval/src/promote.rs`'s own `#[test]` count).
 <!-- doc-count:test sources="crates/eval/src/promote.rs" expect=21 label="promotion pipeline tests" -->
-      *Remaining:* the daemon commands + persistence and the real shadow/canary
-      execution + eval-export privacy scrubbing.
+      Daemon commands persist promotion state. `observe_measured_canary` derives
+      model-profile evidence from execution records. Verify live traffic assignment
+      and eval-export privacy scrubbing separately.
 
 **Exit:** routing meets quality threshold at lower cost than static
 strongest-model ✅ (engine + gate; measured run pending); no learned artifact
@@ -664,11 +653,10 @@ alongside this work.)
       stays pinned to the bottom); PgUp leaves follow to read history, PgDn (or
       sending a message) snaps back. The renderer measures the wrapped height and
       caches the bottom so paging is exact.
-- [ ] **Composer polish** — the persistent composer exists; the rich editor
-      remains: multiline, input history + reverse-search, `@` file/symbol mentions,
-      large-paste placeholders, queue-while-working.
-- [ ] **Side conversations & forks** — inspect or branch without derailing the
-      main run; converges with Phase 5 STEP 5.6 `ForkSession{checkpoint}`.
+- [x] **Composer.** The TUI supports multiline editing, input history and reverse
+      search, `@` file mentions, large-paste placeholders and queued follow-ups.
+- [ ] Complete symbol mentions and side conversations. Session forking is
+      available through Phase 5 step 5.6.
 - [ ] **Terminal-native polish** — resize reflow, paste-burst detection, IME
       input, terminal hyperlinks, copy-friendly output (folds into Phase 6 themes).
 
@@ -676,28 +664,18 @@ alongside this work.)
 
 From the broader Codex comparison, sequencing notes that touch several phases:
 
-- [ ] **OS sandbox enforcement gates Phase 6.** The policy engine *decides*
-      (deny / allow / approve); it does not yet *enforce*. Native isolation
-      (bubblewrap + seccomp / Seatbelt / AppContainer) should land as a
-      prerequisite for the plugin host and untrusted content, not after it — treat
-      the policy engine as the compiler that emits a sandbox profile.
-- [ ] **Finish the Phase 4 document vertical before deepening Phase 5.** One
-      end-to-end slice (open → concurrent-edit → review suggestions → inspect graph
-      evidence → publish through approval → reconnect) demonstrates the thesis
-      better than breadth. The mutation engine, `DocumentSync` payload, edit-lease
-      store, **the daemon transport, and lease acquire/release** now exist
-      (`MutateDocument` applies through the assembly `DocumentMutator` seam and
-      fans out to `Document` subscribers; `AcquireDocumentLease`/`ReleaseDocumentLease`
-      take a real block-range lease through the `DocumentLeaser` seam). What still
-      closes the loop: a client-side CRDT replica that consumes the sync stream,
-      and publishing a `PublishPlan` through the approval-gated write path.
+- [x] **Native sandbox enforcement.** Phase 6 tracks supported backends and
+      outstanding platform work.
+- [x] **Collaborative documents.** The TUI's `DocumentReplica` consumes
+      `DocumentSync`, the daemon enforces block leases and a `PublishPlan`
+      enters the approval-gated write path.
 - [ ] **Trust boundary as plumbing, not new design.** Retrieved memories, skill
       descriptions, and CI/PR text must render as *evidence*, not instructions —
       the fabric already carries `EvidenceRef` / `TrustTier` / `DataClassification`
       / `Scope`, so this is finishing the wiring, not inventing it.
-- [ ] **Generate the protocol SDK.** The VS Code extension hand-duplicates the
-      Rust wire codec; a generated TypeScript + JSON-Schema pipeline from the
-      protocol crate removes that drift risk as the protocol grows.
+- [x] **Generate protocol bindings.** [The SDK](sdk/protocol/) generates
+      TypeScript bindings from exported schemas. VS Code uses its shared
+      `NodeDaemonClient`. CI checks both the schemas and generated SDK.
 
 ---
 

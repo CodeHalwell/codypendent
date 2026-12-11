@@ -257,6 +257,28 @@ describe("pausing and resuming a live run", () => {
 });
 
 describe("the pending-prompt queue", () => {
+  it("toggles a populated queue and reopens it when a prompt is added", async () => {
+    const transport = new QueueStub();
+    await liveRun(transport);
+    const first = { id: "p1", text: "write tests", mode: { type: "Build" }, delivery: { type: "Queue" } };
+    await transport.push(event(3, { type: "PendingPromptsChanged", prompts: [first] }));
+    const toggle = screen.getByTestId("composer-queue");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByTestId("prompt-queue-row")).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(screen.getByTestId("prompt-queue-row")).toBeTruthy();
+    fireEvent.click(toggle);
+    await transport.push(event(4, {
+      type: "PendingPromptsChanged",
+      prompts: [first, { ...first, id: "p2", text: "run tests" }],
+    }));
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getAllByTestId("prompt-queue-row")).toHaveLength(2);
+  });
+
   it("queues a follow-up from the composer while a run is live instead of refusing the text", async () => {
     const transport = new QueueStub();
     await liveRun(transport);
@@ -365,6 +387,9 @@ describe("the pending-prompt queue", () => {
   it("renders a refused mutation as a refusal, not as an empty queue", async () => {
     const transport = new QueueStub();
     await liveRun(transport);
+    const toggle = screen.getByTestId("composer-queue");
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
     transport.queueFailure = "QueuePrompt rejected: queued prompt text cannot be empty (prompt-queue.empty)";
 
     const box = screen.getByPlaceholderText(
@@ -385,6 +410,32 @@ describe("the pending-prompt queue", () => {
     expect(screen.getByTestId("prompt-queue-empty")).toBeTruthy();
     expect(screen.getByTestId("prompt-queue-empty").getAttribute("role")).toBeNull();
     expect(transport.queued).toEqual([]);
+    fireEvent.click(toggle);
+    expect(screen.queryByTestId("prompt-queue-error")).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.getByTestId("prompt-queue-error").textContent).toContain("prompt-queue.empty");
+  });
+
+  it("reopens a dismissed queue for a second refusal with the same message", async () => {
+    const transport = new QueueStub();
+    await liveRun(transport);
+    transport.queueFailure = "The prompt queue is full";
+    const box = screen.getByLabelText("Follow-up prompt") as HTMLTextAreaElement;
+    const submit = () => act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
+    fireEvent.change(box, { target: { value: "run tests" } });
+    await submit();
+    expect(screen.getByTestId("prompt-queue-error").textContent).toContain(transport.queueFailure);
+    fireEvent.click(screen.getByTestId("prompt-queue-close"));
+    await transport.push(event(3, { type: "ModelStreamDelta", run_id: "run-1", text: "Thinking" }));
+    expect(screen.queryByTestId("prompt-queue")).toBeNull();
+
+    await submit();
+    expect(screen.getByTestId("prompt-queue-error").textContent).toContain(transport.queueFailure);
+    expect(box.value).toBe("run tests");
+    transport.queueFailure = null;
+    await submit();
+    expect(screen.queryByTestId("prompt-queue-error")).toBeNull();
+    expect(box.value).toBe("");
   });
 
   it("edits a queued prompt in place through UpdateQueuedPrompt", async () => {

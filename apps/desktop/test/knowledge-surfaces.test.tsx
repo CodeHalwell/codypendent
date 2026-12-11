@@ -71,6 +71,7 @@ describe("command palette ranking", () => {
 
   it("runs nothing when Enter is pressed against a zero-match filter", async () => {
     render(<App initialView="skills" />);
+    await screen.findByText(/list_skills/);
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });
 
     const filter = screen.getByLabelText("Command palette filter");
@@ -81,27 +82,29 @@ describe("command palette ranking", () => {
     expect(screen.getByText(/No command matches/)).toBeTruthy();
   });
 
-  it("navigates to a mounted view and only to a mounted view", () => {
+  it("navigates to a mounted view and only to a mounted view", async () => {
     render(<App initialView="sessions" />);
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     // Palette rows are listbox options now (aria-activedescendant follows
     // the keyboard highlight), so the accessible role is option, not button.
     fireEvent.click(screen.getByRole("option", { name: /Skills/ }));
-    expect(screen.getByRole("heading", { name: "Skills" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Skills" })).toBeTruthy();
   });
 });
 
 describe("a surface with no bridge command", () => {
-  it("says which command is missing instead of drawing an empty list", () => {
+  it("says which command is missing instead of drawing an empty list", async () => {
     render(<App initialView="skills" />);
+    await screen.findByText(/list_skills/);
     const status = screen.getAllByRole("status").map((node) => node.textContent ?? "");
     expect(status.some((text) => text.includes("list_skills"))).toBe(true);
     // Never the empty state: that would assert there are no skills.
     expect(screen.queryByText("No skills are registered in this workspace.")).toBeNull();
   });
 
-  it("offers no refresh affordance it could not honour", () => {
+  it("offers no refresh affordance it could not honour", async () => {
     render(<App initialView="plugins" />);
+    await screen.findByText(/list_ui_plugins/);
     expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
     expect(
       screen.getAllByRole("status").some((node) => node.textContent?.includes("list_ui_plugins")),

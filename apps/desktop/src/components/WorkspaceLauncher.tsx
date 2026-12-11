@@ -45,7 +45,7 @@ export function WorkspaceLauncher({ repository, sessionId }: { repository?: stri
         <ExternalLink size={14} aria-hidden="true" />
         <select aria-label="Open repository in" value="" disabled={!repository || opening || targets.length === 0}
           onChange={(event) => void open(event.target.value)}>
-          <option value="">{opening ? "Opening…" : "Open repository in…"}</option>
+          <option value="">{opening ? "Opening…" : "Open in…"}</option>
           {(["editor", "terminal", "files"] as const).map((kind) => {
             const rows = targets.filter((target) => target.kind === kind);
             return rows.length ? <optgroup key={kind} label={kind === "editor" ? "Editors" : kind === "terminal" ? "Terminals" : "Files"}>

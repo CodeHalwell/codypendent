@@ -8,6 +8,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::str::FromStr;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1176,7 +1177,7 @@ fn push_text_candidate(
     query: &str,
     base_score: f64,
 ) {
-    let Some(score) = text_score(text, query, base_score) else {
+    let Some((score, excerpt)) = text_match(text, query, base_score) else {
         return;
     };
     candidates.push(Candidate {
@@ -1187,7 +1188,7 @@ fn push_text_candidate(
             stable_identity: format!("session:{}:{identity_suffix}", session.session_id),
             deep_link,
             score,
-            excerpt: Some(bounded_excerpt(text)),
+            excerpt: Some(excerpt),
         },
         pinned: session.pinned,
         updated_at: session.updated_at,
@@ -1220,26 +1221,33 @@ fn push_artifact_candidate(
     );
 }
 
-fn text_score(text: &str, query: &str, base: f64) -> Option<f64> {
-    let text = text.to_lowercase();
+fn text_match(text: &str, query: &str, base: f64) -> Option<(f64, String)> {
+    let folded = text.to_lowercase();
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return None;
     }
-    let terms = query.split_whitespace().collect::<Vec<_>>();
-    if terms.iter().any(|term| !text.contains(term)) {
-        return None;
-    }
-    let quality = if text == query {
-        100.0
-    } else if text.starts_with(&query) {
-        80.0
-    } else if text.contains(&query) {
-        60.0
+    // Show the phrase that earned the score even if isolated terms occur earlier.
+    let mut spans = Vec::new();
+    let quality = if let Some(start) = folded.find(&query) {
+        spans.push(start..start + query.len());
+        if folded == query {
+            100.0
+        } else if start == 0 {
+            80.0
+        } else {
+            60.0
+        }
+    } else if query.contains(char::is_whitespace) {
+        for term in query.split_whitespace() {
+            let start = folded.find(term)?;
+            spans.push(start..start + term.len());
+        }
+        40.0 + spans.len() as f64
     } else {
-        40.0 + terms.len() as f64
+        return None;
     };
-    Some(base + quality)
+    Some((base + quality, bounded_excerpt(text, spans)))
 }
 
 fn text_score_ceiling(base: f64, query: &str) -> f64 {
@@ -1248,10 +1256,89 @@ fn text_score_ceiling(base: f64, query: &str) -> f64 {
     base + 100.0_f64.max(40.0 + query.split_whitespace().count() as f64)
 }
 
-fn bounded_excerpt(text: &str) -> String {
+/// Convert non-overlapping, ordered hits in the lowercased text to character
+/// ranges in the original. A single source character may expand (İ → i + dot)
+/// or shrink in bytes (K → k). Walk the source once, without a full offset map.
+fn source_ranges(text: &str, spans: &mut [Range<usize>]) {
+    if text.is_ascii() {
+        return;
+    }
+    let mut chars = text.chars().enumerate();
+    let mut folded_end = 0;
+    let mut position = 0;
+    let mut source_index = |byte: usize| {
+        while folded_end <= byte {
+            let Some((index, ch)) = chars.next() else {
+                break;
+            };
+            position = index;
+            folded_end += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        }
+        position
+    };
+    for span in spans {
+        *span = source_index(span.start)..source_index(span.end - 1) + 1;
+    }
+}
+
+fn bounded_excerpt(text: &str, mut spans: Vec<Range<usize>>) -> String {
     const MAX_EXCERPT_CHARS: usize = 240;
-    let mut excerpt = text.chars().take(MAX_EXCERPT_CHARS).collect::<String>();
-    if text.chars().count() > MAX_EXCERPT_CHARS {
+    let length = text.chars().count();
+    if length <= MAX_EXCERPT_CHARS {
+        return text.to_owned();
+    }
+
+    spans.sort_unstable_by_key(|span| span.start);
+    spans.dedup_by(|later, earlier| {
+        if later.start > earlier.end {
+            return false;
+        }
+        earlier.end = earlier.end.max(later.end);
+        true
+    });
+    source_ranges(text, &mut spans);
+
+    // Prefer one continuous passage. For distant terms, divide the remaining
+    // context between them, reserving space for ellipses at every cut.
+    let end = spans[spans.len() - 1].end;
+    if end - spans[0].start <= MAX_EXCERPT_CHARS - 2 {
+        spans[0].end = end;
+        spans.truncate(1);
+    }
+    let required = spans.iter().map(Range::len).sum::<usize>() + spans.len() + 1;
+    let context = MAX_EXCERPT_CHARS.saturating_sub(required) / spans.len();
+    let mut excerpt = String::new();
+    let mut chars = text.chars();
+    let mut offset = 0;
+    let mut remaining = MAX_EXCERPT_CHARS;
+    for span in spans {
+        if remaining <= 2 {
+            break;
+        }
+        let width = (span.len() + context).min(remaining);
+        let start = span.start.saturating_sub(context / 2).min(length - width);
+        let end = start + width;
+        if start > offset {
+            excerpt.push('…');
+            remaining -= 1;
+        }
+        let count = end.saturating_sub(start.max(offset));
+        // Reserve a final ellipsis only when some source text will be omitted.
+        let count = if end == length && count <= remaining {
+            count
+        } else {
+            count.min(remaining - 1)
+        };
+        excerpt.extend(
+            chars
+                .by_ref()
+                .skip(start.saturating_sub(offset))
+                .take(count),
+        );
+        offset = start.max(offset) + count;
+        remaining -= count;
+    }
+    if offset < length {
         excerpt.push('…');
     }
     excerpt
@@ -1462,7 +1549,7 @@ fn run_state_from_db(value: &str) -> Result<RunState, SessionLibraryError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        body_prefilter, load_visible_events, load_visible_sessions, text_score, text_score_ceiling,
+        body_prefilter, load_visible_events, load_visible_sessions, text_match, text_score_ceiling,
         BodyPrefilter, NOTE_BASE_SCORE,
     };
     use crate::principal::PeerPrincipal;
@@ -1480,11 +1567,60 @@ mod tests {
     }
 
     #[test]
+    fn excerpts_prefer_the_scored_phrase_and_preserve_case_and_context() {
+        let padding = "x".repeat(400);
+        let text = format!("parser {padding} before Parser Change after {padding}");
+        let (score, excerpt) = text_match(&text, "  parser change  ", 0.0).unwrap();
+        assert_eq!(score, 60.0);
+        assert_eq!(excerpt.chars().count(), 240);
+        assert!(excerpt.starts_with('…') && excerpt.ends_with('…'));
+        assert!(excerpt.contains("before Parser Change after"));
+
+        let (_, excerpt) = text_match("短い text", "TEXT", 0.0).unwrap();
+        assert_eq!(excerpt, "短い text");
+        assert!(text_match(&text, "parser missing", 0.0).is_none());
+        assert!(text_match(&text, "  ", 0.0).is_none());
+    }
+
+    #[test]
+    fn excerpts_map_folded_offsets_to_original_characters() {
+        let padding = "Kİ🦀".repeat(300);
+        let text = format!("{padding} Kelvin İndex");
+        let (_, excerpt) = text_match(&text, "kelvin i", 0.0).unwrap();
+        assert!(excerpt.starts_with('…'));
+        assert!(excerpt.ends_with("Kelvin İndex"));
+        assert!(excerpt.chars().count() <= 240);
+    }
+
+    #[test]
+    fn excerpts_keep_distant_terms_in_source_order_and_merge_overlaps() {
+        let text = format!("abcdefghij k {} Résumé", ".".repeat(600));
+        let (score, excerpt) = text_match(&text, "résumé k abcdefghij abc abc", 0.0).unwrap();
+        assert_eq!(score, 45.0);
+        assert!(excerpt.starts_with("abcdefghij k "));
+        assert!(excerpt.ends_with(" Résumé"));
+        assert_eq!(excerpt.matches('…').count(), 1);
+        assert!(excerpt.chars().count() <= 240);
+    }
+
+    #[test]
+    fn excerpt_caps_oversized_matches_including_ellipses() {
+        let term = "字".repeat(300);
+        let text = format!("{} {term} tail", "a".repeat(300));
+        let (_, excerpt) = text_match(&text, &term, 0.0).unwrap();
+        assert_eq!(excerpt, format!("…{}…", "字".repeat(238)));
+
+        let term = "字".repeat(239);
+        let (_, excerpt) = text_match(&format!("prefix {term}"), &term, 0.0).unwrap();
+        assert_eq!(excerpt, format!("…{term}"));
+    }
+
+    #[test]
     fn transcript_score_ceiling_covers_long_discontiguous_queries() {
         let query = std::iter::repeat_n("needle", 200)
             .collect::<Vec<_>>()
             .join(" ");
-        let score = text_score("needle x", &query, NOTE_BASE_SCORE).unwrap();
+        let (score, _) = text_match("needle x", &query, NOTE_BASE_SCORE).unwrap();
         assert_eq!(score, 840.0);
         assert_eq!(score, text_score_ceiling(NOTE_BASE_SCORE, &query));
         assert_eq!(text_score_ceiling(NOTE_BASE_SCORE, "needle"), 700.0);

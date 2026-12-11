@@ -20,6 +20,7 @@ import type {
   ConnectionInfo,
   DaemonFrame,
   RunHandle,
+  SessionLifecycleOutcome,
   SessionRow,
 } from "./transport.js";
 import type {
@@ -32,6 +33,8 @@ import type {
 } from "./types.js";
 import { diagnoseFailure, sanitizeFailureText } from "./failure.js";
 import type { StructuredFailure } from "./failure.js";
+
+export type SessionChange = Exclude<SessionLifecycleOutcome, { outcome: "exported" }>;
 
 export interface DaemonState {
   status: ConnectionStatus;
@@ -63,6 +66,8 @@ export interface DaemonState {
    */
   pendingGap: { sessionId: string; after: number; through: number } | null;
   sessions: SessionSummary[];
+  /** A mounted library can receive a mutation started by a previous visit. */
+  lastSessionChange: SessionChange | null;
   /**
    * The session currently being attached, before the daemon has accepted it.
    *
@@ -75,6 +80,8 @@ export interface DaemonState {
   /** Whether the current native connection has confirmed `activeSessionId`. */
   sessionAttachmentConfirmed: boolean;
   activeSessionId: string | null;
+  /** A session opened from search may be outside the recent list. */
+  activeSessionTitle?: string;
   activeRunId: string | null;
   isRunning: boolean;
   transcript: TranscriptItem[];
@@ -128,6 +135,8 @@ export interface DaemonState {
    * queue panel renders them differently. Cleared when a mutation is accepted.
    */
   promptQueueError: string | null;
+  /** Each refusal can reopen a dismissed queue, even if the message repeats. */
+  promptQueueFailureCount: number;
   /** What the run on screen is doing right now. `idle` when there is none. */
   activity: RunActivity;
   /**
@@ -158,9 +167,10 @@ export type DaemonAction =
   | { type: "connected"; info: ConnectionInfo }
   | { type: "connect-failed"; detail: string }
   | { type: "sessions"; sessions: SessionRow[] }
+  | { type: "session-changed"; change: SessionChange }
   | { type: "session-attach-started"; sessionId: string }
   | { type: "session-attach-failed"; sessionId: string }
-  | { type: "session-selected"; sessionId: string }
+  | { type: "session-selected"; sessionId: string; title?: string }
   | { type: "new-session" }
   | { type: "session-reattached"; sessionId: string }
   | { type: "session-history-incomplete"; sessionId: string; through: number }
@@ -184,6 +194,7 @@ export const initialState: DaemonState = {
   detail: "No connection attempted yet.",
   info: null,
   sessions: [],
+  lastSessionChange: null,
   attachingSessionId: null,
   sessionAttachmentConfirmed: false,
   activeSessionId: null,
@@ -200,6 +211,7 @@ export const initialState: DaemonState = {
   runState: null,
   pendingPrompts: [],
   promptQueueError: null,
+  promptQueueFailureCount: 0,
   activity: { kind: "idle" },
   usage: null,
   activeObjective: null,
@@ -253,6 +265,20 @@ export function runLifecycleAffordance(
   return pausable.includes(state.runState) ? "pause" : null;
 }
 
+export function sessionResumable(state: string): boolean {
+  return state.toLowerCase() !== "closed";
+}
+
+function sessionSummary(session: SessionRow): SessionSummary {
+  return {
+    id: session.session_id,
+    title: session.title,
+    state: session.state,
+    created_at: session.created_at,
+    updated_at: session.updated_at,
+  };
+}
+
 export function reduce(state: DaemonState, action: DaemonAction): DaemonState {
   switch (action.type) {
     case "shell-missing":
@@ -278,6 +304,7 @@ export function reduce(state: DaemonState, action: DaemonAction): DaemonState {
         ...state,
         status: "connecting",
         detail: action.detail,
+        lastSessionChange: null,
         attachingSessionId: null,
         sessionAttachmentConfirmed: false,
       };
@@ -304,14 +331,33 @@ export function reduce(state: DaemonState, action: DaemonAction): DaemonState {
     case "sessions":
       return {
         ...state,
-        sessions: action.sessions.map((session) => ({
-          id: session.session_id,
-          title: session.title,
-          state: session.state,
-          created_at: session.created_at,
-          updated_at: session.updated_at,
-        })),
+        sessions: action.sessions.map(sessionSummary),
+        activeSessionTitle: action.sessions.find((row) => row.session_id === state.activeSessionId)?.title
+          ?? state.activeSessionTitle,
       };
+
+    case "session-changed": {
+      const change = action.change;
+      if (change.outcome === "applied") {
+        const session = change.session;
+        return {
+          ...state,
+          lastSessionChange: change,
+          sessions: state.sessions.map((row) =>
+            row.id === session.session_id ? sessionSummary(session) : row),
+          activeSessionTitle: session.session_id === state.activeSessionId
+            ? session.title : state.activeSessionTitle,
+        };
+      }
+      const active = change.session_id === state.activeSessionId;
+      return {
+        ...(active ? resetSessionProjection(state, null) : state),
+        lastSessionChange: change,
+        sessionAttachmentConfirmed: !active && state.sessionAttachmentConfirmed,
+        attachingSessionId: state.attachingSessionId === change.session_id ? null : state.attachingSessionId,
+        sessions: state.sessions.filter((row) => row.id !== change.session_id),
+      };
+    }
 
     case "session-attach-started":
       return { ...state, attachingSessionId: action.sessionId };
@@ -322,7 +368,7 @@ export function reduce(state: DaemonState, action: DaemonAction): DaemonState {
         : state;
 
     case "session-selected":
-      return resetSessionProjection(state, action.sessionId);
+      return resetSessionProjection(state, action.sessionId, action.title);
 
     case "new-session":
       return { ...resetSessionProjection(state, null), sessionAttachmentConfirmed: false, error: null };
@@ -427,7 +473,11 @@ export function reduce(state: DaemonState, action: DaemonAction): DaemonState {
     case "prompt-queue-failed":
       // The queue itself is untouched: a refused mutation changed nothing on
       // the daemon, so blanking the projection here would invent a state.
-      return { ...state, promptQueueError: action.detail };
+      return {
+        ...state,
+        promptQueueError: action.detail,
+        promptQueueFailureCount: state.promptQueueFailureCount + 1,
+      };
 
     case "prompt-queue-accepted":
       // Accepted, not applied. The queue still only changes when the daemon's
@@ -524,12 +574,13 @@ function applyFrame(state: DaemonState, frame: DaemonFrame): DaemonState {
   }
 }
 
-function resetSessionProjection(state: DaemonState, sessionId: string | null): DaemonState {
+function resetSessionProjection(state: DaemonState, sessionId: string | null, title?: string): DaemonState {
   return {
     ...state,
     attachingSessionId: null,
     sessionAttachmentConfirmed: true,
     activeSessionId: sessionId,
+    activeSessionTitle: title ?? state.sessions.find((row) => row.id === sessionId)?.title,
     activeRunId: null,
     isRunning: false,
     transcript: [],

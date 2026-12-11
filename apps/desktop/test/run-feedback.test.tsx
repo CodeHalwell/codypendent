@@ -8,10 +8,11 @@
  * were never shown), and a `Failed` disposition (rendered as dim grey centred
  * text with no way forward).
  */
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { App } from "../src/App.js";
+import { sendObjective } from "./fixtures/sendObjective.js";
 import type {
   ConnectionInfo,
   DaemonFrame,
@@ -125,9 +126,8 @@ async function startRun(stub: FeedbackStub, objective = "Fix the flaky test") {
   await act(async () => undefined);
   const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
   fireEvent.change(textarea, { target: { value: objective } });
-  await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-  });
+  await sendObjective();
+  await waitFor(() => expect(stub.objectives).toEqual([objective]));
   await stub.emit(1, { type: "RunStarted", run_id: "run-1", objective, mode: { type: "Build" } });
   return textarea;
 }
@@ -256,11 +256,9 @@ describe("run feedback", () => {
     await act(async () => undefined);
     const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(textarea, { target: { value: "A long, carefully typed objective" } });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    });
+    await sendObjective();
+    expect(await screen.findByText("no model configured (no models.toml)")).toBeTruthy();
     expect(textarea.value).toBe("A long, carefully typed objective");
-    expect(screen.getByText("no model configured (no models.toml)")).toBeTruthy();
   });
 
   it("clears an accepted draft that was typed with surrounding whitespace", async () => {
@@ -274,11 +272,9 @@ describe("run feedback", () => {
     await act(async () => undefined);
     const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(textarea, { target: { value: "  Refactor the parser\n" } });
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    });
+    await sendObjective();
     // Trimmed on the way out, and gone from the box on the way back.
+    await waitFor(() => expect(textarea.value).toBe(""));
     expect(stub.objectives).toEqual(["Refactor the parser"]);
-    expect(textarea.value).toBe("");
   });
 });

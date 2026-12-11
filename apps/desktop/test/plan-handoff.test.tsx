@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App.js";
+import { sendObjective } from "./fixtures/sendObjective.js";
 import * as config from "../src/components/localConfig.js";
 import type { DesktopTransport } from "../src/transport.js";
 import type { SessionEvent } from "@codypendent/protocol";
@@ -133,7 +134,7 @@ describe("desktop Plan to Build draft handoff", () => {
       return { session_id: "plan-session", run_id: "new-run" };
     });
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "A different objective" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await sendObjective();
     await waitFor(() => expect(transport.starts).toHaveLength(1));
     expect(transport.histories.get("plan-session")).toHaveLength(3);
     expect(screen.queryByRole("button", { name: "Implement This Plan" })).toBeNull();

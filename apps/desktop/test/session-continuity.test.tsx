@@ -1,6 +1,7 @@
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../src/App.js";
+import { sendObjective } from "./fixtures/sendObjective.js";
 import { useDaemon } from "../src/useDaemon.js";
 import type { DesktopTransport } from "../src/transport.js";
 import { ContinuityTransport } from "./fixtures/ContinuityTransport.js";
@@ -57,13 +58,15 @@ describe("desktop conversation continuity", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeTruthy());
     const draft = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(draft, { target: { value: "Hello" } });
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send" })); });
+    await sendObjective();
+    await screen.findByText("Reply to: Hello");
     fireEvent.change(draft, { target: { value: "Keep my draft" } });
     fireEvent.click(screen.getByRole("button", { name: "New chat" }));
     expect(draft.value).toBe("Keep my draft");
     expect(screen.queryByText("Reply to: Hello")).toBeNull();
     expect(document.activeElement).toBe(draft);
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send" })); });
+    await sendObjective();
+    await screen.findByText("Reply to: Keep my draft");
     fireEvent.change(draft, { target: { value: "Keyboard draft" } });
     fireEvent.keyDown(window, { key: "n", metaKey: true });
     expect(draft.value).toBe("Keyboard draft");
@@ -79,7 +82,8 @@ describe("desktop conversation continuity", () => {
       await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeTruthy());
       const draft = screen.getByRole("textbox") as HTMLTextAreaElement;
       fireEvent.change(draft, { target: { value: "Hello" } });
-      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send" })));
+      await sendObjective();
+      await screen.findByText("Reply to: Hello");
       act(() => {
         for (let index = 0; index < 650; index++) {
           transport.emit("session-1", { type: "NoteAppended", text: `Older message ${index}` });
@@ -92,7 +96,7 @@ describe("desktop conversation continuity", () => {
       const olderWindow = list.dataset.transcriptWindow;
       transport.failNext = refused;
       fireEvent.change(draft, { target: { value: "My next turn" } });
-      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send" })));
+      await sendObjective();
       if (refused) {
         expect(list.dataset.transcriptWindow).toBe(olderWindow);
         expect(list.scrollTop).toBe(100);

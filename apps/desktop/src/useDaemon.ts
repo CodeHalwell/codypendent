@@ -121,7 +121,8 @@ export interface DaemonController {
   /** Remove a queued prompt without running it. */
   deleteQueuedPrompt: (promptId: string) => Promise<boolean>;
   /** True only after the daemon confirms the attachment. */
-  selectSession: (sessionId: string) => Promise<boolean>;
+  selectSession: (sessionId: string, title?: string) => Promise<boolean>;
+  mutateSession: NonNullable<DesktopTransport["mutateSession"]>;
   resolveApproval: (approvalId: string, decision: ApprovalChoice, scope?: ApprovalGrant) => Promise<void>;
   /** Answer or reject a parked question; the caller presents refusal feedback. */
   resolveQuestion: (questionId: string, outcome: QuestionOutcomeView) => Promise<void>;
@@ -230,6 +231,10 @@ export function useDaemon(
   activeSession.current = state.activeSessionId;
   /** Session titles, for naming the parked session in a notification. */
   const sessionTitles = useRef(new Map<string, string>());
+  // A list begun before a successful mutation may still contain the old row.
+  // Retain changes only for the duration of the latest outstanding read.
+  const pendingListChanges = useRef<Map<string, SessionRow | null> | null>(null);
+  const pendingMutations = useRef(new Set<string>());
   /**
    * Approvals and questions are the only two things that stop a run until a
    * human acts, so they are the only two that raise an OS notification. Every
@@ -288,10 +293,9 @@ export function useDaemon(
     freshSession.current = false;
     confirmedAttachment.current = pending.sessionId;
     activeSession.current = pending.sessionId;
-    dispatch({
-      type: preserveProjection ? "session-reattached" : "session-selected",
-      sessionId: pending.sessionId,
-    });
+    dispatch(preserveProjection
+      ? { type: "session-reattached", sessionId: pending.sessionId }
+      : { type: "session-selected", sessionId: pending.sessionId, title: sessionTitles.current.get(pending.sessionId) });
     for (const frame of pending.frames) {
       deliverFrame(frame);
     }
@@ -398,6 +402,67 @@ export function useDaemon(
     return queued;
   }, [performAttachment]);
 
+  const loadSessions = useCallback(async (client: DesktopTransport, reportFailure: boolean) => {
+    const connection = connectionGeneration.current;
+    const changes = new Map<string, SessionRow | null>();
+    pendingListChanges.current = changes;
+    const current = () => connectionGeneration.current === connection && pendingListChanges.current === changes;
+    try {
+      const rows = await client.listSessions();
+      if (!current()) return;
+      const sessions = rows.flatMap((row) => {
+        const change = changes.get(row.session_id);
+        return change === null ? [] : [change ?? row];
+      });
+      rememberTitles(sessionTitles.current, sessions);
+      dispatch({ type: "sessions", sessions });
+    } catch (error) {
+      if (current() && reportFailure) dispatch({ type: "command-failed", message: describe(error) });
+    } finally {
+      if (pendingListChanges.current === changes) pendingListChanges.current = null;
+    }
+  }, []);
+
+  const mutateSession = useCallback<DaemonController["mutateSession"]>(async (sessionId, action) => {
+    const client = transport.current;
+    if (!client?.mutateSession || !connectionReady.current) throw new Error("Reconnect to update the session.");
+    const connection = connectionGeneration.current;
+    // Leaving and reopening the library must not allow a second mutation to
+    // race the first one on the same session.
+    const busy = pendingMutations.current;
+    if (busy.has(sessionId)) throw new Error("This session is already being updated.");
+    busy.add(sessionId);
+    try {
+      const outcome = await client.mutateSession(sessionId, action);
+      if (connection !== connectionGeneration.current || outcome.outcome === "exported") return outcome;
+      if (outcome.outcome === "applied") {
+        const row = outcome.session;
+        pendingListChanges.current?.set(row.session_id, row);
+        sessionTitles.current.set(row.session_id, row.title);
+      } else {
+        const id = outcome.session_id;
+        pendingListChanges.current?.set(id, null);
+        sessionTitles.current.delete(id);
+        if (pendingAttachment.current?.sessionId === id) {
+          pendingAttachment.current = null;
+          if (activeSession.current === null) freshSession.current = true;
+        }
+        if (activeSession.current === id) {
+          // Retire old frames and launches just as for New chat, without
+          // interrupting an attachment to another session or clearing drafts.
+          attachmentGeneration.current += 1;
+          freshSession.current = true;
+          confirmedAttachment.current = null;
+          activeSession.current = null;
+        }
+      }
+      dispatch({ type: "session-changed", change: outcome });
+      return outcome;
+    } finally {
+      busy.delete(sessionId);
+    }
+  }, []);
+
   const loadInbox = useCallback(async (query?: InboxListQuery) => {
     const client = transport.current;
     if (!client || !connectionReady.current) {
@@ -419,6 +484,8 @@ export function useDaemon(
     let live = true;
     connectionGeneration.current += 1;
     connectionReady.current = false;
+    pendingListChanges.current = null;
+    pendingMutations.current = new Set();
     const client = factory.current();
     transport.current = client;
     setBridge(client);
@@ -476,19 +543,7 @@ export function useDaemon(
         if (resume) {
           await enqueueAttachment(resume, client, true);
         }
-        try {
-          const sessions = await client.listSessions();
-          if (live) {
-            rememberTitles(sessionTitles.current, sessions);
-            dispatch({ type: "sessions", sessions });
-          }
-        } catch (error) {
-          // Listing is not the connection: a daemon that answered the
-          // handshake but refused this command is still connected.
-          if (live) {
-            dispatch({ type: "command-failed", message: describe(error) });
-          }
-        }
+        if (live && generation === connectionGeneration.current) await loadSessions(client, true);
         if (live) await loadInbox();
       })
       .catch(async (error) => {
@@ -526,7 +581,7 @@ export function useDaemon(
         .catch(() => undefined)
         .then(() => client.disconnect(generation).catch(() => undefined));
     };
-  }, [deliverFrame, enqueueAttachment, loadInbox, reconnectTick, settleReconnect]);
+  }, [deliverFrame, enqueueAttachment, loadInbox, loadSessions, reconnectTick, settleReconnect]);
 
   /**
    * Reconnect on demand, for a surface that needs the daemon to pick up a
@@ -698,13 +753,7 @@ export function useDaemon(
         if (sessionFrameId(frame) === handle.session_id) deliverFrame(frame);
       }
       dispatch({ type: "run-submitted", handle, objective });
-      try {
-        const sessions = await client.listSessions();
-        rememberTitles(sessionTitles.current, sessions);
-        dispatch({ type: "sessions", sessions });
-      } catch {
-        // Ignore session refresh failure
-      }
+      await loadSessions(client, false);
       return true;
     } catch (error) {
       dispatch({ type: "command-failed", message: describe(error) });
@@ -713,7 +762,7 @@ export function useDaemon(
       if (launchFrames.current === frames) launchFrames.current = null;
       launchInFlight.current = false;
     }
-  }, [deliverFrame]);
+  }, [deliverFrame, loadSessions]);
 
   const newSession = useCallback(() => {
     if (launchInFlight.current || state.isRunning || pendingAttachment.current) {
@@ -955,7 +1004,8 @@ export function useDaemon(
     [runQueueMutation],
   );
 
-  const selectSession = useCallback(async (sessionId: string) => {
+  const selectSession = useCallback(async (sessionId: string, title?: string) => {
+    if (title !== undefined) sessionTitles.current.set(sessionId, title);
     return enqueueAttachment(sessionId);
   }, [enqueueAttachment]);
 
@@ -1035,6 +1085,7 @@ export function useDaemon(
     promoteQueuedPrompt,
     deleteQueuedPrompt,
     selectSession,
+    mutateSession,
     resolveApproval,
     resolveQuestion,
     loadInbox,
@@ -1047,7 +1098,7 @@ export function useDaemon(
   };
 }
 
-/** Titles come from the daemon's own session list; nothing is invented. */
+/** Cache only titles returned by the daemon. */
 function rememberTitles(titles: Map<string, string>, sessions: readonly SessionRow[]): void {
   for (const session of sessions) {
     titles.set(session.session_id, session.title);

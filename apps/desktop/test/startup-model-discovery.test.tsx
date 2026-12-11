@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App.js";
+import { sendObjective } from "./fixtures/sendObjective.js";
 import { ModelDiscoveryPanel } from "../src/components/ModelDiscoveryPanel.js";
 import { ModelPicker } from "../src/components/ModelPicker.js";
 import * as config from "../src/components/localConfig.js";
@@ -50,7 +51,7 @@ describe("startup model discovery", () => {
     const automatic = await screen.findByRole("button", { name: /Automatic selection/ });
     await act(async () => fireEvent.click(automatic));
     fireEvent.change(screen.getByRole("textbox", { name: "Objective" }), { target: { value: "Use automatic selection" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await sendObjective();
     await waitFor(() => expect(fixture.transport.starts).toEqual([{ objective: "Use automatic selection", sessionId: null }]));
     await act(async () => fixture.scan.resolve(report));
     expect(fixture.transport.starts).toHaveLength(1);
@@ -58,7 +59,7 @@ describe("startup model discovery", () => {
   it("keeps an empty catalog from releasing a waiting objective and says why", async () => {
     const fixture = await startup();
     fireEvent.change(screen.getByRole("textbox", { name: "Objective" }), { target: { value: "Keep this draft" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await sendObjective();
     await act(async () => fixture.publish([], null));
     expect(fixture.transport.starts).toEqual([]);
     await act(async () => fixture.scan.resolve({ ...report, added: [], default_model: null }));
@@ -78,14 +79,14 @@ describe("startup model discovery", () => {
     // dropping into the empty-catalog state or closing the submit gate).
     expect((await screen.findByText(/Could not read configured models: Models file unreadable/))).toBeTruthy();
     fireEvent.change(screen.getByRole("textbox", { name: "Objective" }), { target: { value: "draft" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await sendObjective();
     expect(fixture.transport.starts).toEqual([]);
   });
   it("keeps a failed model-list read from releasing a waiting Automatic objective", async () => {
     const fixture = await startup();
     vi.mocked(config.localConfigClient.listModels).mockRejectedValue(new Error("Models file unreadable"));
     fireEvent.change(screen.getByRole("textbox", { name: "Objective" }), { target: { value: "Keep this failed-read draft" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await sendObjective();
     await act(async () => fixture.publish(["fixture-fast"], null));
     expect(fixture.transport.starts).toEqual([]);
     expect((await screen.findByText(/Could not read configured models: Models file unreadable/)).getAttribute("role")).toBe("alert");
@@ -108,9 +109,9 @@ describe("startup model discovery", () => {
   it("releases an already submitted objective as soon as its first default is persisted", async () => {
     const fixture = await startup();
     fireEvent.change(screen.getByRole("textbox", { name: "Objective" }), { target: { value: "Use the first available model" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await act(async () => undefined);
+    await sendObjective();
     expect(fixture.transport.starts).toEqual([]);
+    expect(screen.getByRole("button", { name: "New chat" })).toHaveProperty("disabled", true);
     await act(async () => fixture.publish());
     await waitFor(() => expect(fixture.transport.starts).toEqual([{ objective: "Use the first available model", sessionId: null }]));
     await act(async () => fixture.scan.resolve(report));
@@ -126,7 +127,7 @@ describe("startup model discovery", () => {
   it("uses an explicitly selected partial result for a waiting objective without waiting for slow providers", async () => {
     const fixture = await startup();
     fireEvent.change(screen.getByRole("textbox", { name: "Objective" }), { target: { value: "Use my selected model" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await sendObjective();
     await act(async () => fixture.publish(["fixture-fast"], null));
     fireEvent.click(screen.getByTitle("Choose the model for your next run"));
     const option = await screen.findByRole("button", { name: "Use Fixture Fast" });

@@ -1,10 +1,9 @@
 # Codypendent Improvement Plan
 
-Last scan: 2026-08-15 · Baseline `5c9dbbc` + uncommitted working tree
-Re-verified: 2026-08-16 by a second independent scan — every P0/P1 item spot-checked against the
-current tree still stands; `cargo check` and `cargo clippy --workspace --all-targets` remain clean.
-See "Re-verification" in `findings-register.md`.
-Detailed evidence: [`findings-register.md`](findings-register.md)
+For current status and open work, see the [checklist](checklist.md).
+This plan and the [findings register](findings-register.md) describe the
+2026-08-15 scan of `5c9dbbc` plus uncommitted changes, reviewed again on 2026-08-16.
+Priorities, line numbers and references to the working tree below refer to that baseline.
 
 ## Document map
 
@@ -12,26 +11,15 @@ Detailed evidence: [`findings-register.md`](findings-register.md)
 |---|---|
 | `README.md` (this file) | Prioritised plan — what to do, in what order, and why. |
 | [`findings-register.md`](findings-register.md) | Evidence for every finding: file, line, quoted code, reproduction, severity — plus a "verified sound" list so future scans don't re-litigate settled ground. |
-| [`checklist.md`](checklist.md) | Task checklist. Independently corroborates the three headline items below and adds areas the register does not cover — see "Coverage boundary". |
+| [`checklist.md`](checklist.md) | Current status, remaining work and verification results. |
 | [`ratatui-styling-review.md`](ratatui-styling-review.md) | Architectural review & gap analysis against Ratatui production styling standards (Ratatui 0.30.2 design systems). |
 
 ### Coverage boundary
 
-`checklist.md` raises items **not** verified in the register. Treat these as leads until checked:
-
-- the four untracked SDK components' conformance to the sibling `SurfaceOptions` contract;
-- SDK worker lifecycle — `bridge.ts:454` abort-path rejection, `runtime.ts:402` `#shutdown`
-  idempotency, `stdio.ts:19` drain wait;
-- a missed wakeup in `unified_exec/process.rs:257-292` (the register read
-  `collect_output_until_deadline` for output loss, not wakeup correctness);
-- a hardcoded `"deny"` verdict in `hook_exec.rs:241/354` (the register did not read `hook_exec.rs`);
-- an uncapped `Content-Length` allocation in `knowledge/src/lsp/transport.rs:116-129`, and
-  sanitising diagnostics before they enter model context;
-- the Phase 3 low-severity sweep, and the CI gaps — no macOS job, so the Seatbelt executor is
-  never exercised, and no Dependabot/renovate.
-
-Where the documents overlap, the register's line numbers are the verified ones: the phantom
-`/undo` key conflicts with `input.rs:488`, not `:383`.
+The original checklist went beyond the August register. It also covered SDK
+components and worker shutdown, PTY notifications, hook audit records, LSP
+message limits and diagnostics, lower-severity issues and CI coverage. See the
+[checklist](checklist.md) for the current status of those items.
 
 ## Purpose
 
