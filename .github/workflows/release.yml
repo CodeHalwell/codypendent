@@ -583,11 +583,12 @@ jobs:
           set -euo pipefail
           npm ci
           # Stage the complete runtime before applying any distribution signature.
-          runtime_config=()
+          # macOS Bash 3.2 treats an empty array as unset under nounset.
+          bundle_args=(--bundles "${{ matrix.bundles }}" --no-sign)
           if [ "${{ runner.os }}" = "Linux" ]; then
-            runtime_config=(--config "$PWD/src-tauri/target/linux-runtime-bundle.json")
+            bundle_args+=(--config "$PWD/src-tauri/target/linux-runtime-bundle.json")
           fi
-          npm run tauri:build -- --bundles ${{ matrix.bundles }} --no-sign "${runtime_config[@]}"
+          npm run tauri:build -- "${bundle_args[@]}"
 
       - name: Verify the complete Linux AppImage
         if: runner.os == 'Linux'
