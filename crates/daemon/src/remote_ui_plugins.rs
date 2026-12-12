@@ -1971,6 +1971,10 @@ mod tests {
     use flate2::{write::GzEncoder, Compression};
     use tempfile::tempdir;
 
+    // Attaching schedules a real sandboxed Node process. Allow for a cold
+    // start, both readiness exchanges and delivery of its initial messages.
+    const WORKER_ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
     fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
         let encoder = GzEncoder::new(Vec::new(), Compression::default());
         let mut builder = tar::Builder::new(encoder);
@@ -2301,7 +2305,10 @@ targets = ["terminal"]"#,
     async fn terminal_and_web_attach_launch_only_their_verified_real_contributions() {
         let (runtime, supervisor) = match system_remote_ui_runtime() {
             Ok(value) => value,
-            Err(_) => return,
+            Err(error) => {
+                eprintln!("skipping enforcing Remote UI fallback fixture: {error}");
+                return;
+            }
         };
         let source = std::fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2403,20 +2410,22 @@ targets = ["terminal"]
             1
         );
         assert_eq!(service.active_count(session_id), 1);
-        let (saw_terminal, saw_snapshot) =
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                let mut contribution = false;
-                let mut snapshot = false;
-                while !contribution || !snapshot {
-                    let frame = renderer.receiver.recv().await.unwrap();
-                    contribution |= declared_contribution(&frame.message, "fallback.TerminalPanel");
-                    snapshot |= frame.message.snapshot.is_some();
-                }
-                (contribution, snapshot)
-            })
-            .await
-            .expect("terminal renderer receives the declared fallback contribution");
-        assert!(saw_terminal && saw_snapshot);
+        let mut saw_terminal = false;
+        let mut saw_snapshot = false;
+        tokio::time::timeout(WORKER_ATTACH_TIMEOUT, async {
+            while !saw_terminal || !saw_snapshot {
+                let frame = renderer.receiver.recv().await.unwrap();
+                saw_terminal |= declared_contribution(&frame.message, "fallback.TerminalPanel");
+                saw_snapshot |= frame.message.snapshot.is_some();
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "terminal attach timed out (contribution={saw_terminal}, snapshot={saw_snapshot}, active workers={})",
+                service.active_count(session_id)
+            )
+        });
 
         let web_client = ClientId::new();
         let mut web_renderer = broker.subscribe_renderer(session_id, web_client).unwrap();
@@ -2440,7 +2449,7 @@ targets = ["terminal"]
             1
         );
         assert_eq!(service.active_count(session_id), 2);
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(WORKER_ATTACH_TIMEOUT, async {
             loop {
                 let frame = web_renderer.receiver.recv().await.unwrap();
                 if declared_contribution(&frame.message, "fallback.WebPanel") {
@@ -2449,7 +2458,12 @@ targets = ["terminal"]
             }
         })
         .await
-        .expect("web renderer receives the declared web contribution");
+        .unwrap_or_else(|_| {
+            panic!(
+                "web contribution timed out (active workers={})",
+                service.active_count(session_id)
+            )
+        });
         assert_eq!(service.stop_session_target(session_id, UiTarget::Web), 1);
         assert_eq!(service.active_count(session_id), 1);
         assert_eq!(service.stop_session(session_id), 1);
@@ -2665,7 +2679,7 @@ maximum_output_mb = 8
             1
         );
 
-        let subscriptions = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let subscriptions = tokio::time::timeout(WORKER_ATTACH_TIMEOUT, async {
             let mut subscriptions = std::collections::BTreeMap::new();
             while subscriptions.len() < 4 {
                 if let Some(UiWorkerRequest::Subscription { subscription, .. }) =
