@@ -205,7 +205,7 @@
     "@codypendent/ui": "file:../../sdk/ui",
     "@eslint/js": "^10.0.1",
     "@types/node": "^26.6.12",
-    "@types/react": "19.3.3",
+    "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
     "@types/vscode": "^1.90.0",
     "@typescript-eslint/eslint-plugin": "^8.75.0",
