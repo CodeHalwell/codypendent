@@ -222,7 +222,39 @@ async fn read_frame(stream: &mut UnixStream) -> Envelope {
 
 async fn send_recv(stream: &mut UnixStream, request: &Envelope) -> Envelope {
     write_envelope(stream, request).await.expect("write frame");
-    read_frame(stream).await
+    // A previous attach can still deliver presence or run events while the
+    // next command is in flight. Only the correlated frame is its reply.
+    for _ in 0..16 {
+        let reply = read_frame(stream).await;
+        if reply.correlation_id == Some(request.message_id) {
+            return reply;
+        }
+        assert!(
+            matches!(reply.payload, Payload::Event(_) | Payload::Ping),
+            "unexpected uncorrelated reply: {:?}",
+            reply.payload
+        );
+    }
+    panic!("no reply for request {:?}", request.message_id);
+}
+
+#[tokio::test]
+async fn command_reply_skips_an_earlier_session_event_and_heartbeat() {
+    let (mut client, mut peer) = UnixStream::pair().unwrap();
+    let id = ClientId::new();
+    let request = Envelope::request(id, Payload::Ping);
+    let mut event = Envelope::request(id, Payload::Event(note_event(1, "previous session")));
+    event.session_id = Some(SessionId::new());
+    write_envelope(&mut peer, &event).await.unwrap();
+    write_envelope(&mut peer, &Envelope::request(id, Payload::Ping))
+        .await
+        .unwrap();
+    write_envelope(&mut peer, &Envelope::reply_to(&request, Payload::Pong))
+        .await
+        .unwrap();
+    let reply = send_recv(&mut client, &request).await;
+    assert!(matches!(reply.payload, Payload::Pong));
+    assert_eq!(reply.correlation_id, Some(request.message_id));
 }
 
 fn command(body: CommandBody, key: &str) -> Command {
@@ -1413,6 +1445,7 @@ async fn editor_actions_reach_executor_with_frozen_context_and_reject_changed_tr
             ),
         )
         .await;
+        assert!(matches!(created.payload, Payload::CommandAccepted { .. }));
         let session_id = created.session_id.unwrap();
         attach(
             &mut stream,

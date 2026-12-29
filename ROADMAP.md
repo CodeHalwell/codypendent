@@ -121,8 +121,8 @@ rename, pin, archive and restore sessions. The Tauri bridge uses the daemon's
 > execution + eval-export scrubbing (the mechanisms and gates are real; the live
 > measurement paths are the remaining slice).
 >
-> The current checkout declares **4812 test attributes as of 2026-12-29**
-<!-- doc-count:test sources="crates" expect=4812 label="workspace total" -->
+> The current checkout declares **4813 test attributes as of 2026-12-29**
+<!-- doc-count:test sources="crates" expect=4813 label="workspace total" -->
 > across `crates/**/*.rs`. This counts `#[test]` and `#[tokio::test]` in source.
 > Use `cargo test --workspace` for execution results.
 
