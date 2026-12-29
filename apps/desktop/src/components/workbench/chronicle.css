@@ -1,0 +1,6 @@
+.git-credit { position: absolute; pointer-events: none; z-index: 2; font: 12px/var(--ide-source-line) var(--cody-mono); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--cody-text-muted); }
+.version-comparison { overflow: auto; border-block: 1px solid var(--cody-border); }
+.version-comparison pre { margin: 0; font: 12px/1.6 var(--cody-mono, monospace); width: max-content; min-width: 100%; }
+.version-comparison :is(ins, del) { display: block; padding-inline: 14px; text-decoration: none; }
+.version-comparison del { background: #e85c611c; }
+.version-comparison ins { background: #31bd831c; }

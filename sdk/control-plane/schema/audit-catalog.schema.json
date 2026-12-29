@@ -13,10 +13,8 @@
           "type": "string"
         },
         {
-          "description": "Unrecognized or newer actor kind. Retained verbatim in the hash chain so that an old reader can still verify a record written by a newer writer.",
-          "enum": [
-            "unknown"
-          ],
+          "const": "unknown",
+          "description": "Unrecognized or newer actor kind. Retained verbatim in the hash chain so that an\nold reader can still verify a record written by a newer writer.",
           "type": "string"
         }
       ]
@@ -37,9 +35,13 @@
           ]
         },
         "cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "from_time": {
@@ -51,7 +53,7 @@
         },
         "limit": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -86,7 +88,7 @@
           "type": "string"
         },
         "action_digest": {
-          "type": "string"
+          "$ref": "#/definitions/Sha256Digest"
         },
         "actor_id": {
           "type": [
@@ -98,35 +100,40 @@
           "$ref": "#/definitions/AuditActorKind"
         },
         "correlation_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CorrelationId"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "detail": {
           "default": null
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/AuditRecordId"
         },
         "occurred_at": {
           "format": "date-time",
           "type": "string"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "prev_hash": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Sha256Digest"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "record_hash": {
-          "type": "string"
+          "$ref": "#/definitions/Sha256Digest"
         },
         "target_id": {
           "type": "string"
@@ -136,17 +143,40 @@
         }
       },
       "required": [
-        "action",
-        "action_digest",
-        "actor_kind",
         "id",
-        "occurred_at",
         "organization_id",
-        "record_hash",
+        "actor_kind",
+        "action",
+        "target_kind",
         "target_id",
-        "target_kind"
+        "action_digest",
+        "record_hash",
+        "occurred_at"
       ],
       "type": "object"
+    },
+    "AuditRecordId": {
+      "description": "Stable identity of an immutable audit record.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "CorrelationId": {
+      "description": "Distributed correlation identity for tracing actions across daemons and control plane.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "OrganizationId": {
+      "description": "Stable identity of an organization.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "PageCursor": {
+      "description": "An opaque, stable keyset pagination cursor.",
+      "type": "string"
+    },
+    "Sha256Digest": {
+      "description": "A 64-character lowercase hexadecimal SHA-256 digest.",
+      "type": "string"
     }
   },
   "properties": {
@@ -161,9 +191,9 @@
     }
   },
   "required": [
-    "actor_kind",
+    "record",
     "query",
-    "record"
+    "actor_kind"
   ],
   "title": "AuditCatalog",
   "type": "object"

@@ -114,19 +114,23 @@ def main():
         if process.poll() is None:
             raise subprocess.TimeoutExpired(process.args, timeout)
 
+    def prompt_visible(text):
+        return any(label in text for label in (
+            "What should we build?", "❯ Start setup…", "❯ Describe a task or ask a question…",
+            "❯ Queue a follow-up…", "❯ Ask Codypendent…",
+        ))
+
     try:
-        wait_for(lambda text: "ENTER" in text, "ready splash", timeout=180)
-        capture("01-splash")
-        send("\r")
-        wait_for(lambda text: "MESSAGE" in text or "Connect a model" in text,
-                 "onboarding or composer visible")
+        wait_for(lambda text: prompt_visible(text) or "Connect a model" in text,
+                 "onboarding or prompt opens without a keypress", timeout=180)
+        capture("01-startup")
         # First launch without a model opens onboarding. Skip only in the
         # disposable fixture so keyboard checks need no provider credentials.
         if "Connect a model" in visible():
             send("\x1b")
             wait_for(lambda text: "Skip model setup?" in text, "skip setup confirmation")
             send("\r")
-        wait_for(lambda text: "MESSAGE" in text and "Skip model setup?" not in text
+        wait_for(lambda text: prompt_visible(text) and "Skip model setup?" not in text
                  and "Connect a model" not in text, "composer visible")
         if args.inspect_only or args.review_patch:
             capture("02-existing-transcript")

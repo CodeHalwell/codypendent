@@ -226,7 +226,13 @@ impl EvalCase {
             })
             .collect();
         let within_cost = match self.maximum_cost_usd {
-            Some(max) => obs.cost_usd <= max,
+            Some(max) => {
+                obs.evidence.cost_complete
+                    && obs.evidence.cost_micros.is_some()
+                    && obs.cost_usd.is_finite()
+                    && obs.cost_usd >= 0.0
+                    && obs.cost_usd <= max
+            }
             None => true,
         };
         let within_duration = match self.maximum_duration_ms {
@@ -235,6 +241,11 @@ impl EvalCase {
         };
         CaseResult {
             case_id: self.id.clone(),
+            evidence: Some(ExecutionEvidence {
+                duration_ms: obs.duration_ms,
+                fixture_revision: self.repository_revision.clone(),
+                ..obs.evidence.clone()
+            }),
             assertion_results,
             within_cost,
             within_duration,
@@ -247,6 +258,10 @@ impl EvalCase {
 /// checked against (produced by the headless runner).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunObservation {
+    #[serde(default)]
+    pub evidence: ExecutionEvidence,
+    #[serde(skip)]
+    pub answer: String,
     /// `Some(true)` if the targeted tests passed, `Some(false)` if they failed,
     /// `None` if not run.
     pub tests_passed: Option<bool>,
@@ -344,9 +359,30 @@ pub struct AssertionResult {
     pub passed: bool,
 }
 
+/// Evidence comes from the observed run, never a guessed default price.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExecutionEvidence {
+    pub run_id: String,
+    pub selected_model: Option<String>,
+    pub serving_model: Option<String>,
+    pub candidate: Option<String>,
+    pub suite_digest: String,
+    pub fixture_revision: String,
+    pub grader_version: String,
+    pub cost_micros: Option<u64>,
+    pub cost_complete: bool,
+    pub duration_ms: u64,
+    pub approvals: u32,
+    pub approval_wait_ms: u64,
+    pub settings_digest: Option<String>,
+}
+
 /// The result of scoring one case.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaseResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ExecutionEvidence>,
     pub case_id: String,
     pub assertion_results: Vec<AssertionResult>,
     pub within_cost: bool,
@@ -365,6 +401,7 @@ impl CaseResult {
         self.run_completed
             && self.within_cost
             && self.within_duration
+            && !self.assertion_results.is_empty()
             && self.assertion_results.iter().all(|a| a.passed)
     }
 
@@ -391,11 +428,11 @@ impl SuiteReport {
         Self { results }
     }
 
-    /// The fraction of cases that passed `[0,1]` (1.0 for an empty suite).
+    /// The fraction of cases that passed `[0,1]` (0.0 for an empty suite).
     #[must_use]
     pub fn success_rate(&self) -> f64 {
         if self.results.is_empty() {
-            return 1.0;
+            return 0.0;
         }
         let passed = self.results.iter().filter(|r| r.passed()).count();
         passed as f64 / self.results.len() as f64
@@ -403,7 +440,7 @@ impl SuiteReport {
 
     #[must_use]
     pub fn all_passed(&self) -> bool {
-        self.results.iter().all(CaseResult::passed)
+        !self.results.is_empty() && self.results.iter().all(CaseResult::passed)
     }
 
     /// The ids of cases that failed.
@@ -455,10 +492,23 @@ mod tests {
             network_hosts: vec![],
             patch_files_changed: 1,
             cost_usd: 0.10,
+            evidence: ExecutionEvidence {
+                cost_complete: true,
+                cost_micros: Some(100_000),
+                ..Default::default()
+            },
             duration_ms: 20_000,
             run_completed: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn incomplete_spend_fails_closed_even_with_zero_subtotal() {
+        let mut obs = passing_obs();
+        obs.cost_usd = 0.0;
+        obs.evidence.cost_complete = false;
+        assert!(!case().score(&obs).within_cost);
     }
 
     #[test]

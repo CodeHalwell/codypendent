@@ -25,3 +25,30 @@ it("navigates every catalogued page including extensions and rejects unknown vie
   await expect(host("desktop.navigate", { view: "executeAnything" })).rejects.toThrow("Invalid choice");
   expect(navigate).toHaveBeenCalledTimes(allowed.view.enum.length);
 });
+
+it("opens only the advertised workbench panes beside chat", async () => {
+  const navigate = vi.fn();
+  const host = createHostCall(() => ({ navigate } as unknown as HostBindings));
+  const { workbench } = await host("desktop.listFeatures", {}) as ReturnType<typeof featureCatalog>;
+  const allowed = HOST_TOOLS.find(({ name }) => name === "desktop.navigate")!.parameters.properties as Record<string, { enum: string[] }>;
+  expect(workbench.view).toBe("sessions");
+  expect(workbench.panes).toEqual(["files", "changes", "browser"]);
+  expect(allowed.pane.enum).toEqual(workbench.panes);
+  for (const pane of workbench.panes) {
+    const result = await host("desktop.navigate", { view: workbench.view, pane });
+    expect(result).toEqual({ opened: "sessions", pane });
+    expect(navigate).toHaveBeenLastCalledWith("sessions", pane);
+  }
+});
+
+it("rejects terminal access, non-session panes and attempts to operate pane controls", async () => {
+  const navigate = vi.fn();
+  const host = createHostCall(() => ({ navigate } as unknown as HostBindings));
+  const open = (args: Record<string, string>) => host("desktop.navigate", { view: "sessions", ...args });
+  await expect(open({ pane: "terminal" })).rejects.toThrow("Invalid choice");
+  await expect(open({ pane: "tui" })).rejects.toThrow("Invalid choice");
+  await expect(open({ view: "models", pane: "changes" })).rejects.toThrow("only be opened in sessions");
+  await expect(open({ pane: "browser", url: "https://example.com" })).rejects.toThrow("Unexpected argument");
+  await expect(open({ pane: "files", path: "README.md" })).rejects.toThrow("Unexpected argument");
+  expect(navigate).not.toHaveBeenCalled();
+});

@@ -151,11 +151,15 @@ and the same `vscode.diff` command. Notes:
 
 ```bash
 npm install
-npm run typecheck   # tsc --noEmit (strict)
+npm run typecheck   # TypeScript 7, strict checks without emitting files
 npm run lint        # eslint
 npm test            # vitest (pure protocol + client, no VS Code runtime)
 npm run build       # esbuild bundles -> dist/extension.js + dist/webview.js
 ```
+
+`npm run typecheck` uses the `typescript-compiler` alias for TypeScript 7.
+ESLint's parser still requires TypeScript 6 as a peer, so running `tsc`
+directly may select that older compiler.
 
 `npm install` also builds `@codypendent/ui` (the local `file:../../sdk/ui`
 dependency this package uses) via that package's own `prepare` script — no

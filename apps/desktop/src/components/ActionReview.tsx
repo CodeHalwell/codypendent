@@ -57,6 +57,37 @@ function embeddedMcpAction(value: string): Extract<ApprovalAction, { type: "McpT
 
 const detailText = (value: unknown) => approvalText(value) ?? "See technical details";
 
+function browserStep(value: unknown): ReactNode {
+  const step = object(value);
+  if (step && typeof step.selector === "string") {
+    const target = <code><bdi>{step.selector}</bdi></code>;
+    switch (step.action) {
+      case "click": return <>Click {target}</>;
+      case "wait": return <>Wait for {target}</>;
+      case "text": return <>Read text from {target}</>;
+      case "dom": return <>Inspect DOM at {target}</>;
+      case "fill":
+        if (typeof step.value === "string") {
+          return <>Fill {target} with <code><bdi>{JSON.stringify(step.value)}</bdi></code></>;
+        }
+    }
+  }
+  return <>Unrecognized step <code>{JSON.stringify(value)}</code></>;
+}
+
+function browserReview(args: Record<string, unknown>): { summary: string; fields: Field[] } {
+  const { url, steps = [] } = args;
+  const fields: Field[] = [["URL", typeof url === "string" && url ? <code><bdi>{url}</bdi></code> : "Missing or invalid URL"]];
+  if (args.screenshot === true) {
+    fields.push(["Screenshot", "Save the final page image and send it to the model."]);
+  }
+  if (!Array.isArray(steps)) fields.push(["Steps", "Invalid steps. Review the technical details."]);
+  else if (steps.length) fields.push(["Steps", <ol style={{ margin: 0, paddingInlineStart: "1.5em" }}>
+    {steps.map((step, index) => <li key={index}>{browserStep(step)}</li>)}
+  </ol>]);
+  return { summary: "Open and inspect a page in a browser", fields };
+}
+
 function actionPresentation(action: ApprovalAction): { summary: string; fields: Field[] } {
   switch (action.type) {
     case "ReadFiles": return { summary: "Read project files", fields: [["Files", lines(action.paths)]] };
@@ -74,6 +105,9 @@ function actionPresentation(action: ApprovalAction): { summary: string; fields: 
     case "GitHubMutation": return { summary: approvalText(action.summary) ?? "Update GitHub", fields: [["Repository", action.repository]] };
     case "PublishDocument": return { summary: "Publish a document", fields: [["Destination", action.target], ["Action", action.git_action], ["Files", lines(action.changed_files)]] };
     case "McpToolCall": {
+      if (action.server === "browser" && action.tool === "browser.inspect") {
+        return browserReview(argumentsObject(action.args));
+      }
       if (action.server !== "desktop" && action.server !== "codypendent-desktop") return {
         summary: approvalText(action.summary) ?? "Use a connected tool",
         fields: [["Connection", detailText(action.server)], ["Tool", detailText(action.tool)]],

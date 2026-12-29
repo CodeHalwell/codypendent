@@ -2,7 +2,7 @@
 //! A single atomic Markdown record per family holds the audit trail. Only the
 //! compiled procedure can enter a prompt, regardless of local file contents.
 
-mod storage;
+pub(crate) mod storage;
 
 use codypendent_protocol::RunId;
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ pub(crate) enum SkillFamily {
     Navigation,
     Verification,
     ToolCalls,
+    HumanFeedback,
 }
 
 impl SkillFamily {
@@ -28,6 +29,7 @@ impl SkillFamily {
             Self::Navigation => "navigation.md",
             Self::Verification => "verification.md",
             Self::ToolCalls => "tool-calls.md",
+            Self::HumanFeedback => "human-feedback.md",
         }
     }
 
@@ -36,6 +38,7 @@ impl SkillFamily {
             Self::Navigation => include_str!("model_skills/navigation.md"),
             Self::Verification => include_str!("model_skills/verification.md"),
             Self::ToolCalls => include_str!("model_skills/tool-calls.md"),
+            Self::HumanFeedback => include_str!("model_skills/human-feedback.md"),
         }
         .trim()
     }
@@ -63,13 +66,24 @@ impl ModelSkillLibrary {
         }
     }
 
-    pub(crate) fn guidance(&self, family: SkillFamily) -> io::Result<Option<&'static str>> {
+    fn history(&self, family: SkillFamily) -> io::Result<History> {
         let dir = match storage::directory(&self.data_dir, &self.key, false) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(History::default()),
             other => other?,
         };
-        let history = History::load(storage::read(&dir, family.file())?)?;
-        Ok(history.current().active.then(|| family.procedure()))
+        History::load(storage::read(&dir, family.file())?)
+    }
+
+    pub(crate) fn signals(&self, family: SkillFamily) -> io::Result<BTreeMap<RunId, SkillSignal>> {
+        Ok(self.history(family)?.runs)
+    }
+
+    pub(crate) fn guidance(&self, family: SkillFamily) -> io::Result<Option<&'static str>> {
+        Ok(self
+            .history(family)?
+            .current()
+            .active
+            .then(|| family.procedure()))
     }
 
     pub(crate) fn record(

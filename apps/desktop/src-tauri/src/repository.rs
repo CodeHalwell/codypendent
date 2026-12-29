@@ -82,6 +82,8 @@ impl RepositorySelection {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Preferences {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    folders: std::collections::BTreeMap<String, Vec<String>>,
     /// The chosen checkout root, or absent when nothing has been chosen. Absent
     /// is a real state the UI renders as "no repository selected" — it is never
     /// filled in with a guess.
@@ -212,6 +214,50 @@ fn with_preferences<T>(mutate: impl FnOnce(&mut Preferences) -> (Save, T)) -> an
 /// [`with_preferences`] for a caller that always writes.
 fn update_preferences<T>(mutate: impl FnOnce(&mut Preferences) -> T) -> anyhow::Result<T> {
     with_preferences(|preferences| (Save::Yes, mutate(preferences)))
+}
+
+#[cfg(feature = "app")]
+pub(crate) fn workspace_folders(primary: &str) -> anyhow::Result<Vec<String>> {
+    with_preferences(|prefs| {
+        (
+            Save::No,
+            prefs.folders.get(primary).cloned().unwrap_or_default(),
+        )
+    })
+}
+
+#[cfg(feature = "app")]
+pub(crate) fn change_folders(
+    primary: &str,
+    path: String,
+    add: bool,
+) -> anyhow::Result<Vec<String>> {
+    with_preferences(|prefs| {
+        if !matches_saved_checkout(prefs, Path::new(primary)) {
+            return (Save::No, Err(anyhow::anyhow!("The project changed.")));
+        }
+        let entries = prefs.folders.entry(primary.to_owned()).or_default();
+        if add && (entries.contains(&path) || primary == path) {
+            return (
+                Save::No,
+                Err(anyhow::anyhow!("That folder is already open.")),
+            );
+        }
+        if add && entries.len() >= 8 {
+            return (
+                Save::No,
+                Err(anyhow::anyhow!(
+                    "This workspace already has eight additional folders."
+                )),
+            );
+        }
+        if add {
+            entries.push(path);
+        } else {
+            entries.retain(|entry| entry != &path);
+        }
+        (Save::Yes, Ok(entries.clone()))
+    })?
 }
 
 fn preferences_path(paths: &RuntimePaths) -> PathBuf {
@@ -378,6 +424,40 @@ pub fn selected_repository() -> anyhow::Result<Option<RepositorySelection>> {
     validate_repository(Path::new(&stored)).map(Some)
 }
 
+// The client is bound to the canonical checkout. A saved path can still
+// use an alias (e.g. /tmp on macOS). Resolve it afresh each time so that a
+// retargeted link cannot authorize work on the previous checkout.
+#[cfg(feature = "app")]
+fn matches_saved_checkout(preferences: &Preferences, expected: &Path) -> bool {
+    preferences.repository.as_deref().is_some_and(|stored| {
+        let path = Path::new(stored);
+        path.is_absolute()
+            && path
+                .canonicalize()
+                .is_ok_and(|selected| selected == expected)
+    })
+}
+
+#[cfg(feature = "app")]
+pub(crate) fn selected_for_catalog(expected: &str) -> anyhow::Result<PathBuf> {
+    selected_for_catalog_at(&crate::runtime_paths::resolve()?, expected)
+}
+
+#[cfg(feature = "app")]
+fn selected_for_catalog_at(paths: &RuntimePaths, expected: &str) -> anyhow::Result<PathBuf> {
+    let root = Path::new(expected);
+    if !matches_saved_checkout(&load_preferences(paths)?, root) {
+        bail!("The selected repository changed");
+    }
+    if root.canonicalize()? != root
+        || !root.join(".git").exists()
+        || !plausible_repository_root(root)
+    {
+        bail!("Choose a repository first");
+    }
+    Ok(root.to_owned())
+}
+
 /// Persist `chosen` as the repository, after validating it.
 pub fn select_repository(chosen: &Path) -> anyhow::Result<RepositorySelection> {
     let selection = validate_repository(chosen)?;
@@ -406,6 +486,8 @@ pub fn connection_repository() -> Option<String> {
 mod tests {
     use super::*;
 
+    // RuntimePaths::from_data_dir honors CODYPENDENT_CONFIG_DIR, which would
+    // let independent tests overwrite the same desktop.json when set.
     fn paths_in(dir: &Path) -> RuntimePaths {
         RuntimePaths {
             data_dir: dir.to_path_buf(),
@@ -415,6 +497,52 @@ mod tests {
             pid_path: dir.join("pid"),
             log_dir: dir.to_path_buf(),
         }
+    }
+
+    #[cfg(all(feature = "app", unix))]
+    #[test]
+    fn saved_checkout_alias_matches_only_its_current_canonical_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let alias = dir.path().join("alias");
+        for parent in [&first, &second] {
+            std::fs::create_dir_all(parent.join("Harbour Lab/.git")).unwrap();
+        }
+        symlink(&first, &alias).unwrap();
+        let saved = alias.join("Harbour Lab");
+        save_preferences(
+            &paths,
+            &Preferences {
+                repository: Some(saved.display().to_string()),
+                ..Preferences::default()
+            },
+        )
+        .unwrap();
+
+        // The connection and explorer use the canonical path, even if
+        // desktop.json stores a symlink in a parent directory.
+        let expected = validate_repository(&saved).unwrap().path;
+        let other = validate_repository(&second.join("Harbour Lab"))
+            .unwrap()
+            .path;
+        assert_eq!(
+            selected_for_catalog_at(&paths, &expected).unwrap(),
+            first.join("Harbour Lab").canonicalize().unwrap()
+        );
+        assert!(selected_for_catalog_at(&paths, &other).is_err());
+        assert!(selected_for_catalog_at(&paths, saved.to_str().unwrap()).is_err());
+
+        std::fs::remove_file(&alias).unwrap();
+        assert!(selected_for_catalog_at(&paths, &expected).is_err());
+        symlink(&second, &alias).unwrap();
+        assert!(selected_for_catalog_at(&paths, &expected).is_err());
+        assert!(selected_for_catalog_at(&paths, &other).is_ok());
+        std::fs::remove_dir(second.join("Harbour Lab/.git")).unwrap();
+        assert!(selected_for_catalog_at(&paths, &other).is_err());
     }
 
     /// Concurrent saves must not be able to shred the preferences file.
@@ -443,6 +571,7 @@ mod tests {
                         save_preferences(
                             paths,
                             &Preferences {
+                                folders: Default::default(),
                                 repository: Some(repository.clone()),
                                 run_defaults: StoredRunDefaults::default(),
                                 workspace: None,
@@ -487,12 +616,12 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let paths = RuntimePaths::from_data_dir(dir.path().to_path_buf());
-        std::fs::create_dir_all(&paths.config_dir).expect("config dir");
+        let paths = paths_in(dir.path());
         let stored = WorkspaceId::new();
         save_preferences(
             &paths,
             &Preferences {
+                folders: Default::default(),
                 repository: None,
                 run_defaults: StoredRunDefaults::default(),
                 workspace: Some(stored.to_string()),
@@ -542,8 +671,7 @@ mod tests {
     #[test]
     fn concurrent_mutations_of_different_fields_do_not_lose_each_other() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let paths = RuntimePaths::from_data_dir(dir.path().to_path_buf());
-        std::fs::create_dir_all(&paths.config_dir).expect("config dir");
+        let paths = paths_in(dir.path());
 
         // The guarded cycle, addressed at this test's paths rather than the
         // process-wide ones: same lock, same load-mutate-save shape.
@@ -663,6 +791,7 @@ mod tests {
         save_preferences(
             &paths,
             &Preferences {
+                folders: Default::default(),
                 repository: Some("/tmp/example".to_owned()),
                 run_defaults: StoredRunDefaults::default(),
                 workspace: None,

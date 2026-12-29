@@ -15,6 +15,7 @@ pub(crate) enum HostedTierPreference {
 pub(crate) struct HostedDifficulty {
     pub tier: HostedTierPreference,
     pub reason: &'static str,
+    pub task: &'static str,
 }
 
 pub(crate) fn classify_difficulty(mode: AgentMode, objective: &str) -> HostedDifficulty {
@@ -22,12 +23,22 @@ pub(crate) fn classify_difficulty(mode: AgentMode, objective: &str) -> HostedDif
     let words = objective.split_whitespace().count();
     let lower = objective.trim().to_lowercase();
     let files = file_scope(objective);
+    let class = match mode {
+        AgentMode::Build => {
+            classify(&TaskSignals::from_objective("build", "agent", 0, objective)).class
+        }
+        _ => TaskClass::General,
+    };
+    let diagnosis = matches!(
+        class,
+        TaskClass::FailingTestDiagnosis | TaskClass::CiDiagnosis
+    );
     let (tier, reason) = match mode {
         AgentMode::Plan | AgentMode::Review => (Stronger, "planning or review"),
         _ if words >= 160 => (Stronger, "detailed task specification"),
         _ if files > 1 => (Stronger, "multiple named files"),
         _ if is_cross_cutting(&lower) => (Stronger, "broad or high-impact work"),
-        AgentMode::Build if needs_diagnosis(objective) => (Stronger, "failure diagnosis"),
+        AgentMode::Build if diagnosis => (Stronger, "failure diagnosis"),
         AgentMode::Build if words <= 64 && is_bounded_edit(&lower, files) => {
             (Primary, "bounded edit")
         }
@@ -36,7 +47,28 @@ pub(crate) fn classify_difficulty(mode: AgentMode, objective: &str) -> HostedDif
         }
         _ => (Stronger, "scope needs deeper reasoning"),
     };
-    HostedDifficulty { tier, reason }
+    HostedDifficulty {
+        tier,
+        reason,
+        task: learning_task(mode, tier, class),
+    }
+}
+
+fn learning_task(mode: AgentMode, tier: HostedTierPreference, class: TaskClass) -> &'static str {
+    use HostedTierPreference::Primary;
+    match mode {
+        AgentMode::Plan => "plan",
+        AgentMode::Review => "review",
+        AgentMode::Ask | AgentMode::Explore if tier == Primary => "lookup",
+        AgentMode::Ask | AgentMode::Explore => "investigation",
+        AgentMode::Build => match class {
+            TaskClass::SmallBugFix | TaskClass::General if tier == Primary => "bounded-edit",
+            TaskClass::SmallBugFix => "complex-repair",
+            TaskClass::General => "implementation",
+            other => other.as_str(),
+        },
+        _ => "unknown",
+    }
 }
 
 fn file_scope(objective: &str) -> usize {
@@ -146,14 +178,6 @@ fn prose_without_literals(mut remaining: &str) -> String {
     }
     prose.push_str(remaining);
     prose
-}
-
-fn needs_diagnosis(objective: &str) -> bool {
-    let signals = TaskSignals::from_objective("build", "agent", 0, objective);
-    matches!(
-        classify(&signals).class,
-        TaskClass::FailingTestDiagnosis | TaskClass::CiDiagnosis
-    )
 }
 
 fn is_bounded_edit(objective: &str, files: usize) -> bool {

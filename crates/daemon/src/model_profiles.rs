@@ -21,6 +21,22 @@ use codypendent_protocol::ids::ModelId;
 use codypendent_routing::{ModelCapabilities, ModelProfile, TaskClass};
 use sqlx::{Row, SqlitePool};
 
+/// Two pseudo-observations from the same task class on other models.
+/// With no peer observations the prior is uniform. This keeps a single
+/// successful task from overriding the rest of the routing evidence.
+pub fn posterior(successes: i64, total: i64, peer_successes: i64, peers: i64) -> f64 {
+    let prior = (peer_successes as f64 + 1.0) / (peers as f64 + 2.0);
+    (successes as f64 + 2.0 * prior) / (total as f64 + 2.0)
+}
+async fn peer_counts<'a>(
+    executor: impl sqlx::SqliteExecutor<'a>,
+    model: &ModelId,
+    class: &str,
+) -> Result<(i64, i64), sqlx::Error> {
+    sqlx::query_as("SELECT COALESCE(SUM(success),0),COUNT(*) FROM model_task_outcomes WHERE verified=1 AND task_class=? AND model_id<>?")
+        .bind(class).bind(&model.0).fetch_one(executor).await
+}
+
 /// An error from the model-profile store.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -84,7 +100,7 @@ impl ModelProfileStore {
         let mut profile = profile.clone();
         let learned: Vec<(String, i64, i64)> = sqlx::query_as(
             "SELECT task_class, COALESCE(SUM(success), 0), COUNT(*) \
-             FROM model_task_outcomes WHERE model_id = ? AND endpoint = ? \
+             FROM model_task_outcomes WHERE verified=1 AND model_id = ? AND endpoint = ? \
              GROUP BY task_class",
         )
         .bind(profile.id.0.as_str())
@@ -93,10 +109,11 @@ impl ModelProfileStore {
         .await?;
         for (task_class, successes, total) in learned {
             if total > 0 {
+                let (won, n) = peer_counts(pool, &profile.id, &task_class).await?;
                 profile
                     .performance
                     .task_class_success
-                    .insert(task_class, successes as f64 / total as f64);
+                    .insert(task_class, posterior(successes, total, won, n));
             }
         }
         let profile = &profile;
@@ -281,8 +298,8 @@ impl ModelProfileStore {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             "INSERT INTO model_task_outcomes \
-             (model_id, endpoint, task_class, success, run_id, recorded_at) \
-             VALUES (?, ?, ?, ?, ?, ?) \
+             (model_id, endpoint, task_class, success, run_id, recorded_at, verified) \
+             VALUES (?, ?, ?, ?, ?, ?, 1) \
              ON CONFLICT(model_id, endpoint, task_class, run_id) DO NOTHING",
         )
         .bind(model.0.as_str())
@@ -296,7 +313,7 @@ impl ModelProfileStore {
 
         let (successes, total): (i64, i64) = sqlx::query_as(
             "SELECT COALESCE(SUM(success), 0), COUNT(*) FROM model_task_outcomes \
-             WHERE model_id = ? AND endpoint = ? AND task_class = ?",
+             WHERE verified=1 AND model_id = ? AND endpoint = ? AND task_class = ?",
         )
         .bind(model.0.as_str())
         .bind(endpoint)
@@ -306,7 +323,8 @@ impl ModelProfileStore {
         // total >= 1 always holds here: the INSERT above either added this
         // run's row or a prior call already had, so at least one observation
         // exists for this key by the time this SELECT runs.
-        let rate = successes as f64 / total.max(1) as f64;
+        let (won, n) = peer_counts(&mut *tx, model, task_class.as_str()).await?;
+        let rate = posterior(successes, total, won, n);
         profile
             .performance
             .task_class_success
@@ -416,6 +434,13 @@ mod tests {
                 coding_eval_score: 0.61,
             }),
         }
+    }
+
+    #[test]
+    fn quality_prior_is_task_local_and_never_certain() {
+        let cold = posterior(1, 1, 0, 0);
+        assert!(0.5 < cold && cold < 1.0);
+        assert!(posterior(1, 1, 0, 8) < cold && posterior(1, 1, 8, 8) > cold);
     }
 
     #[tokio::test]
@@ -622,8 +647,8 @@ mod tests {
             .performance
             .predicted_success(TaskClass::SafeRefactor);
         assert!(
-            (learned - (2.0 / 3.0)).abs() < 1e-9,
-            "precondition: 2/3 learned"
+            (learned - (3.0 / 5.0)).abs() < 1e-9,
+            "precondition: posterior mean 3/5"
         );
 
         // Exactly what `models bench` does on a second run: a freshly measured
@@ -640,7 +665,7 @@ mod tests {
             .performance
             .predicted_success(TaskClass::SafeRefactor);
         assert!(
-            (after - (2.0 / 3.0)).abs() < 1e-9,
+            (after - (3.0 / 5.0)).abs() < 1e-9,
             "a re-benchmark must re-fold the durable outcome rows, got {after}"
         );
     }
@@ -681,8 +706,8 @@ mod tests {
         let after = store.get(&pool, &model, endpoint).await.unwrap().unwrap();
         let rate = after.performance.predicted_success(TaskClass::SafeRefactor);
         assert!(
-            (rate - (2.0 / 3.0)).abs() < 1e-9,
-            "expected 2/3 from three real observations, got {rate}"
+            (rate - (3.0 / 5.0)).abs() < 1e-9,
+            "expected posterior mean 3/5 from two successes and a failure, got {rate}"
         );
         // A DIFFERENT task class this model has never run still falls back —
         // recording one class's history must not contaminate another's.
@@ -773,8 +798,8 @@ mod tests {
         let after = store.get(&pool, &model, endpoint).await.unwrap().unwrap();
         assert_eq!(
             after.performance.predicted_success(TaskClass::CiDiagnosis),
-            1.0,
-            "one successful observation, not two, so the rate is 1.0 not diluted"
+            2.0 / 3.0,
+            "one success leaves uncertainty, and replay does not count twice"
         );
     }
 }

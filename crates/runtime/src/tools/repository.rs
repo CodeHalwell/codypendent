@@ -167,11 +167,21 @@ impl RepositoryTest {
         let outcome =
             Self::run_command(command, worktree, path_scope, command_scope, sink, run_id).await?;
         let display = command.join(" ");
+        // A command that merely exited zero (including a test filter matching
+        // no cases) supplies no passing evidence for this checkout.
+        let runner = command.split_first().and_then(|(program, args)| {
+            let basename = Path::new(program).file_name()?.to_str()?;
+            crate::hosted_verification::TestRunner::from_command(Some(basename), args)
+        });
+        let success = runner.is_some_and(|runner| runner.passed(&outcome));
         let summary = if outcome.timed_out {
             format!("`{display}` timed out")
         } else {
             match outcome.exit_code {
-                Some(0) => format!("`{display}` exited successfully (exit 0)"),
+                Some(0) if success => format!("`{display}` reported passing tests (exit 0)"),
+                Some(0) => {
+                    format!("`{display}` exited 0 without a recognized passing test summary")
+                }
                 Some(code) => format!("`{display}` failed (exit {code})"),
                 None => format!("`{display}` was killed"),
             }
@@ -179,7 +189,7 @@ impl RepositoryTest {
         Ok(RepositoryTestOutcome {
             command: display,
             exit_code: outcome.exit_code,
-            success: outcome.success(),
+            success,
             timed_out: outcome.timed_out,
             output_ref: outcome.primary_output().cloned(),
             summary,

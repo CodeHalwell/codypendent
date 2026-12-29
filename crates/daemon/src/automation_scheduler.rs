@@ -917,10 +917,10 @@ impl AutomationScheduler {
 
         // Re-read under the write lock. `enabled = 1` and the exact
         // `next_fire_at` are part of the predicate, never a pre-read.
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {BINDING_COLUMNS} FROM automation_bindings \
              WHERE id = ? AND enabled = 1 AND next_fire_at = ?"
-        ))
+        )))
         .bind(binding_id)
         .bind(expected_next)
         .fetch_optional(&mut *tx)
@@ -1330,12 +1330,12 @@ impl AutomationScheduler {
     /// Whether this binding already has a non-terminal run. Joined through
     /// `automation_receipts` because `workflow_runs` has no binding column.
     async fn has_live_run(&self, binding_id: &str) -> Result<bool, CodypendentError> {
-        let live: i64 = sqlx::query_scalar(&format!(
+        let live: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM automation_receipts r \
              JOIN workflow_runs w ON w.id = r.workflow_run_id \
              WHERE r.binding_id = ? AND r.workflow_run_id IS NOT NULL \
                AND w.state IN {NON_TERMINAL_RUN_STATES}"
-        ))
+        )))
         .bind(binding_id)
         .fetch_one(&self.pool)
         .await
@@ -1415,9 +1415,9 @@ impl AutomationScheduler {
 
             // The binding must still exist and still be enabled. A receipt whose
             // binding was disabled or deleted is ABANDONED, never fired.
-            let row = sqlx::query(&format!(
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {BINDING_COLUMNS} FROM automation_bindings WHERE id = ? AND enabled = 1"
-            ))
+            )))
             .bind(&binding_id)
             .fetch_optional(&self.pool)
             .await
@@ -1468,10 +1468,10 @@ impl AutomationScheduler {
         event: &TriggerEvent,
         now: DateTime<Utc>,
     ) -> usize {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {BINDING_COLUMNS} FROM automation_bindings \
              WHERE endpoint_id = ? AND enabled = 1"
-        ))
+        )))
         .bind(endpoint_id)
         .fetch_all(&self.pool)
         .await;

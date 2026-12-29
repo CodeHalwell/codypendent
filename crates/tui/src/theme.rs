@@ -146,11 +146,11 @@ impl Theme {
     pub const fn dark() -> Self {
         Self {
             surface: SurfaceTokens {
-                background: Color::Rgb(0x0b, 0x0d, 0x12),
-                panel: Color::Rgb(0x11, 0x14, 0x1b),
-                border: Color::Rgb(0x2a, 0x2f, 0x3a),
-                overlay: Color::Rgb(0x17, 0x1b, 0x25),
-                user: Color::Rgb(0x18, 0x16, 0x24),
+                background: Color::Rgb(0x11, 0x12, 0x16),
+                panel: Color::Rgb(0x1b, 0x1e, 0x26),
+                border: Color::Rgb(0x34, 0x39, 0x45),
+                overlay: Color::Rgb(0x17, 0x1a, 0x21),
+                user: Color::Rgb(0x1b, 0x22, 0x2d),
             },
             text: TextTokens {
                 primary: Color::Rgb(0xe8, 0xec, 0xf4),
@@ -160,10 +160,10 @@ impl Theme {
             },
             status: StatusTokens {
                 info: Color::Rgb(0x60, 0xa5, 0xfa),
-                success: Color::Rgb(0x34, 0xd3, 0x99),
+                success: Color::Rgb(0x5d, 0xdc, 0xae),
                 warning: Color::Rgb(0xfb, 0xbf, 0x24),
                 error: Color::Rgb(0xfb, 0x71, 0x85),
-                running: Color::Rgb(0x67, 0xe8, 0xf9),
+                running: Color::Rgb(0x6c, 0xdc, 0xe6),
                 idle: Color::Rgb(0x94, 0x9b, 0xaa),
             },
             syntax: SyntaxTokens {
@@ -187,16 +187,16 @@ impl Theme {
             },
             agent: AgentTokens {
                 model_text: Color::Rgb(0xdc, 0xe2, 0xec),
-                tool: Color::Rgb(0x67, 0xe8, 0xf9),
+                tool: Color::Rgb(0x6c, 0xdc, 0xe6),
                 thinking: Color::Rgb(0x94, 0x9b, 0xaa),
             },
             focus: FocusTokens {
-                active: Color::Rgb(0xa7, 0x8b, 0xfa),
-                inactive: Color::Rgb(0x2a, 0x2f, 0x3a),
+                active: Color::Rgb(0xff, 0x93, 0x5e),
+                inactive: Color::Rgb(0x34, 0x39, 0x45),
             },
             selection: SelectionTokens {
                 foreground: Color::Rgb(0xf8, 0xfa, 0xfc),
-                background: Color::Rgb(0x30, 0x29, 0x4a),
+                background: Color::Rgb(0x26, 0x3a, 0x50),
             },
         }
     }
@@ -207,7 +207,7 @@ impl Theme {
     pub const fn light() -> Self {
         Self {
             surface: SurfaceTokens {
-                background: Color::Rgb(0xfa, 0xfb, 0xfc),
+                background: Color::Rgb(0xfa, 0xfa, 0xf9),
                 panel: Color::Rgb(0xff, 0xff, 0xff),
                 border: Color::Rgb(0xd0, 0xd7, 0xde),
                 overlay: Color::Rgb(0xf0, 0xf2, 0xf5),
@@ -222,9 +222,9 @@ impl Theme {
             status: StatusTokens {
                 info: Color::Rgb(0x0a, 0x5a, 0xd0),
                 success: Color::Rgb(0x1a, 0x7f, 0x4b),
-                warning: Color::Rgb(0x9a, 0x6b, 0x00),
+                warning: Color::Rgb(0x90, 0x60, 0x00),
                 error: Color::Rgb(0xc0, 0x2a, 0x2a),
-                running: Color::Rgb(0x0a, 0x6a, 0xa8),
+                running: Color::Rgb(0x00, 0x6f, 0x7b),
                 idle: Color::Rgb(0x6b, 0x73, 0x82),
             },
             syntax: SyntaxTokens {
@@ -248,16 +248,16 @@ impl Theme {
             },
             agent: AgentTokens {
                 model_text: Color::Rgb(0x1f, 0x23, 0x28),
-                tool: Color::Rgb(0x0a, 0x6a, 0xa8),
+                tool: Color::Rgb(0x00, 0x6f, 0x7b),
                 thinking: Color::Rgb(0x6b, 0x73, 0x82),
             },
             focus: FocusTokens {
-                active: Color::Rgb(0x0a, 0x5a, 0xd0),
+                active: Color::Rgb(0xae, 0x42, 0x11),
                 inactive: Color::Rgb(0xd0, 0xd7, 0xde),
             },
             selection: SelectionTokens {
                 foreground: Color::Rgb(0x0d, 0x11, 0x17),
-                background: Color::Rgb(0xdd, 0xe9, 0xfb),
+                background: Color::Rgb(0xd9, 0xe9, 0xef),
             },
         }
     }

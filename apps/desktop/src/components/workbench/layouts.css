@@ -1,0 +1,26 @@
+:is(body,.wb-root)[data-accent=midnight],.wb-swatches [data-accent=midnight] { --cody-accent:light-dark(#b33a12,#ff8251); --tile:#111723; }
+:is(body,.wb-root)[data-accent=ember],.wb-swatches [data-accent=ember] { --cody-accent:light-dark(#c63109,#ff6742); --tile:#241713; }
+:is(body,.wb-root)[data-accent=petrol],.wb-swatches [data-accent=petrol] { --cody-accent:light-dark(#00645c,#ffbe39); --tile:#0d2425; }
+:is(body,.wb-root)[data-accent=cobalt],.wb-swatches [data-accent=cobalt] { --cody-accent:light-dark(#224fd4,#92aeff); --tile:#12192f; }
+:is(body,.wb-root)[data-accent=lilac],.wb-swatches [data-accent=lilac] { --cody-accent:light-dark(#6532ae,#c8aeff); --tile:#20182e; }
+:is(body,.wb-root)[data-accent=mint],.wb-swatches [data-accent=mint] { --cody-accent:light-dark(#007566,#75e6ca); --tile:#102420; }
+:is(body,.wb-root)[data-accent=rose],.wb-swatches [data-accent=rose] { --cody-accent:light-dark(#a0184a,#ffafc8); --tile:#2b1523; }
+:is(body,.wb-root)[data-accent=graphite],.wb-swatches [data-accent=graphite] { --cody-accent:light-dark(#4a515d,#f0eee6); --tile:#212429; }
+:is(body,.wb-root)[data-cat=true] {
+  --cody-panel:light-dark(color-mix(in srgb,var(--cody-accent) 5%,white),var(--tile));
+  --cody-canvas:light-dark(white,color-mix(in srgb,var(--tile) 82%,black));
+  --cody-panel-raised:light-dark(white,color-mix(in srgb,var(--tile) 95%,white));
+  --ide-editor:var(--cody-canvas);
+  --cody-panel-hover:color-mix(in srgb,var(--cody-accent) 10%,var(--cody-panel));
+  --cody-border:color-mix(in srgb,var(--cody-text) 14%,var(--cody-panel));
+  --cody-accent-strong:light-dark(var(--cody-accent),color-mix(in srgb,var(--cody-accent) 53%,black));
+}
+.wb-swatches.cat-themes { display:grid;grid-template-columns:repeat(auto-fit,minmax(70px,1fr)); }
+.wb-swatches.cat-themes img { width:31px; height:31px; }
+.wb-rail button[draggable=true],.ide-agent-head[draggable=true] { cursor:grab; }
+.ide-stage { position:relative; }
+.dock-options { position:absolute; inset:0; z-index:30; display:grid; grid-template-columns:1fr 30%; grid-template-rows:1fr 33%; gap:6px; padding:10px; background:#12172755; }
+.dock-options>div { display:grid; place-items:center; background:color-mix(in srgb,var(--cody-panel) 90%,transparent); color:var(--cody-accent); font-size:14px; font-weight:600; border:2px dashed var(--cody-accent); border-radius:9px; }
+.dock-options>div:first-child { grid-area:1/2/2/3; }
+.dock-options>div:last-child { grid-area:2/1/3/3; }
+.dock-options>div:hover { background:var(--cody-panel-hover); }

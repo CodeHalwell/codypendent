@@ -1,0 +1,25 @@
+.wb-extensions .mod-editor, .mod-builder, .mod-builder fieldset, .mod-preview {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0;
+}
+.wb-extensions .mod-editor { margin-block: 12px; padding: 10px; background: var(--cody-panel); border: 1px solid var(--cody-border); border-radius: 9px; }
+.mod-builder fieldset { border: 1px solid var(--cody-border); border-radius: 7px; padding: 10px; margin: 0; }
+.mod-builder legend { color: var(--cody-text-secondary); font-size: 12px; font-weight: 600; padding: 0 6px; }
+.mod-editor .mod-command-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.mod-editor .mod-command-bar select { flex: 1; }
+.mod-editor .mod-command-bar button[aria-pressed=true] { color: var(--cody-link); border-color: var(--cody-accent); }
+.mod-editor button:disabled { opacity: .5; cursor: default; }
+.mod-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr)); gap: 8px; }
+.mod-editor label:has(input[type=text], textarea, select) {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; font-size: 12px; overflow-wrap: anywhere;
+}
+.mod-editor input[type=text], .mod-editor textarea, .mod-editor select {
+  min-width: 0; width: 100%; box-sizing: border-box; font: inherit; padding: 7px; resize: vertical;
+  color: var(--cody-text); background: var(--cody-canvas); border-radius: 6px; border: 1px solid var(--cody-border);
+}
+.mod-editor input[type=color] { flex: 1; min-width: 36px; cursor: pointer; }
+.mod-editor small { font-size: 11px; color: var(--cody-text-muted); }
+.mod-preview { overflow-wrap: anywhere; background: var(--cody-canvas); padding: 10px; border-radius: 6px; font-size: 12px; }
+.mod-preview pre { font: 12px/1.5 var(--cody-mono); max-height: 120px; overflow-y: auto; white-space: pre-wrap; }
+.mod-preview .mod-pair span { padding: 8px 10px; border-radius: 6px; font-weight: 600; }
+.mod-editor .wb-transfer { padding: 0; }
+.mod-editor > .mod-editor-footer { position: sticky; bottom: 0; background: var(--cody-panel); padding-block: 6px; }

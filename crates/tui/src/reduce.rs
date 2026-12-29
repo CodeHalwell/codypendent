@@ -192,6 +192,21 @@ pub fn reduce(state: &mut AppState, action: Action) {
             | Overlay::DocPublishBranch { .. }
             | Overlay::DocPublishTitle { .. }
     );
+    // Alt-P is also previous hunk. Only the reducer knows whether the draft
+    // still contains a reference (its marker can be deleted independently).
+    let action = match action {
+        Action::NavigatePatch {
+            forward: false,
+            files: false,
+        } if state
+            .pasted_blocks
+            .iter()
+            .any(|block| state.composer.contains(&block.marker)) =>
+        {
+            Action::ExpandReferences
+        }
+        other => other,
+    };
     match action {
         Action::SelectApprovalMode(mode) => set_approval_mode(state, mode),
         Action::ApprovalModeLoading => state.approval_mode_pending = true,
@@ -784,7 +799,8 @@ pub fn reduce(state: &mut AppState, action: Action) {
         }
         Action::FocusPane(pane) => state.focus = pane,
         Action::ActivateRow(n) => activate_row(state, n),
-        Action::ActivateFold { run, entry } => activate_fold(state, run, entry),
+        Action::ActivateFold { run, entry } => activate_fold(state, run, entry, false),
+        Action::ActivateActivity { run, entry } => activate_fold(state, run, entry, true),
         Action::SelectRun(n) => {
             let mut idx = n;
             clamp(&mut idx, state.runs.len());
@@ -870,7 +886,105 @@ pub fn reduce(state: &mut AppState, action: Action) {
             }
         }
         Action::CopyFocusedCard => copy_focused_card(state),
-        Action::RetryFailedRun => retry_failed_run(state),
+        Action::QuoteFocusedCard | Action::SwapSavedPrompt | Action::ExpandReferences => {
+            if !matches!(state.overlay, Overlay::None) || state.queue_editing.is_some() {
+                return;
+            }
+            let focus = (state.transcript_browse, state.transcript_focus_run);
+            match action {
+                Action::QuoteFocusedCard => {
+                    let reference = if focus.0 {
+                        focused_card_copy_text(state).and_then(|text| {
+                            let run = state.fold_focus()?;
+                            Some((run.run_id, run.transcript_selected + 1, text))
+                        })
+                    } else {
+                        state.selected_run().and_then(|run| {
+                            run.transcript
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .find_map(|(index, row)| match row {
+                                    TranscriptEntry::Model { text, .. }
+                                        if !text.trim().is_empty() =>
+                                    {
+                                        Some((run.run_id, index + 1, text.clone()))
+                                    }
+                                    _ => None,
+                                })
+                        })
+                    };
+                    let Some((run_id, row, text)) = reference else {
+                        state.notice = Some((
+                            "Browse a tool or diff with Alt-↑/↓, or quote the last reply".into(),
+                            state.tick + 25,
+                        ));
+                        return;
+                    };
+                    if text.len() > 256 * 1024 || state.pasted_blocks.len() >= 32 {
+                        state.notice = Some((
+                            "Reference limit reached. Select a shorter excerpt.".into(),
+                            state.tick + 25,
+                        ));
+                        return;
+                    }
+                    let marker =
+                        format!("[Reference #{} · row {row}]", state.pasted_blocks.len() + 1);
+                    let text = format!(
+                        "\nQuoted evidence (historical): {}\n",
+                        serde_json::json!({"run":run_id,"row":row,"text":text})
+                    );
+                    state.pasted_blocks.push(crate::state::PasteBlock {
+                        marker: marker.clone(),
+                        text,
+                    });
+                    edit_prompt(state, &Edit::Insert(marker));
+                    state.notice = Some((
+                        "Attached · Alt-P to inspect · Alt-S to stash".into(),
+                        state.tick + 35,
+                    ));
+                }
+                Action::SwapSavedPrompt => {
+                    let previous = state.saved_prompt.take();
+                    let occupied = !state.composer.is_empty();
+                    if occupied {
+                        state.saved_prompt = Some((
+                            std::mem::take(&mut state.composer),
+                            state.composer_cursor,
+                            std::mem::take(&mut state.pasted_blocks),
+                        ));
+                    }
+                    let restored = previous.is_some();
+                    let (text, cursor, blocks) = previous.unwrap_or_default();
+                    state.composer = text;
+                    state.composer_cursor = cursor;
+                    state.pasted_blocks = blocks;
+                    state.notice = Some((
+                        (if restored {
+                            "Draft restored"
+                        } else if occupied {
+                            "Stashed · Alt-S to restore"
+                        } else {
+                            "No stashed draft"
+                        })
+                        .into(),
+                        state.tick + 30,
+                    ));
+                }
+                _ => {
+                    state.composer = expand_references(&state.composer, &state.pasted_blocks);
+                    state.pasted_blocks.clear();
+                    state.composer_cursor = state.composer.len();
+                }
+            }
+            detach_history_on_edit(state);
+            if matches!(action, Action::QuoteFocusedCard) {
+                // Keep the selected card available for copy or another review action.
+                (state.transcript_browse, state.transcript_focus_run) = focus;
+            }
+        }
+        Action::RetryFailedRun => retry_failed_run(state, false),
+        Action::RetryFailedWithSelection => retry_failed_run(state, true),
         Action::ReauthenticateFailedModel => reauthenticate_failed_model(state),
         Action::ChooseFailureModel => open_failure_model_picker(state),
         Action::DisableFailureModel => disable_failed_model(state),
@@ -1039,6 +1153,18 @@ pub fn reduce(state: &mut AppState, action: Action) {
             } else if let Some(hs) = &mut state.history_search {
                 hs.query.push_str(&text);
                 hs.selected = 0;
+            } else if matches!(state.overlay, Overlay::None)
+                && state.queue_editing.is_none()
+                && state.composer.is_empty()
+                && text.starts_with('/')
+                && !text.trim_end().contains(['\r', '\n'])
+                && crate::palette::layout_argument(&text).is_some()
+            {
+                // A pasted /layout command still waits for Enter, like a typed one.
+                state.overlay = Overlay::Palette {
+                    query: text[1..].trim_end().to_owned(),
+                    selected: 0,
+                };
             } else {
                 if matches!(state.overlay, Overlay::None) && state.queue_editing.is_none() {
                     if text.lines().count() >= 5 || text.len() >= 1024 {
@@ -1318,6 +1444,16 @@ pub fn reduce(state: &mut AppState, action: Action) {
                     state.notice = Some(("all diagnostics dismissed".to_owned(), state.tick + 25));
                 }
             }
+        }
+        Action::OpenModelPicker => {
+            open_composer_picker(state, crate::palette::PaletteCommand::Model)
+        }
+        Action::OpenModePicker => open_composer_picker(state, crate::palette::PaletteCommand::Mode),
+        Action::OpenRunLayoutPicker => {
+            open_composer_picker(state, crate::palette::PaletteCommand::RunLayout)
+        }
+        Action::OpenSessionPicker => {
+            open_composer_picker(state, crate::palette::PaletteCommand::Sessions)
         }
         Action::OpenPalette => {
             // Toggling the palette shut has the same return address as `Esc`.
@@ -2282,22 +2418,30 @@ fn apply_event(state: &mut AppState, event: SessionEvent) {
             action,
         } => {
             if let Some(run) = state.run_mut(run_id) {
-                AppState::push_entry(
-                    run,
-                    TranscriptEntry::Tool(Box::new(ToolCard {
-                        tool: String::new(),
-                        status: ToolStatus::Proposed,
-                        action: Some(action),
-                        args_digest: None,
-                        label: None,
-                        outcome: None,
-                        artifact: None,
-                        approval_id: Some(approval_id),
-                        output_preview: None,
-                        expanded: false,
-                    })),
-                    at,
-                );
+                let tool = approval_tool_identity(&action).unwrap_or_default();
+                if let Some(card) = last_card(run, |card| {
+                    !tool.is_empty() && card.tool == tool && card.status == ToolStatus::Running
+                }) {
+                    card.approval_id = Some(approval_id);
+                    card.action = Some(action);
+                } else {
+                    AppState::push_entry(
+                        run,
+                        TranscriptEntry::Tool(Box::new(ToolCard {
+                            tool,
+                            status: ToolStatus::Proposed,
+                            action: Some(action),
+                            args_digest: None,
+                            label: None,
+                            outcome: None,
+                            artifact: None,
+                            approval_id: Some(approval_id),
+                            output_preview: None,
+                            expanded: false,
+                        })),
+                        at,
+                    );
+                }
             }
             // Backfill the run link onto a matching pending approval.
             if let Some(pending) = state
@@ -2425,6 +2569,7 @@ fn apply_event(state: &mut AppState, event: SessionEvent) {
                 if let Some(card) = last_card(run, |card| card.tool == tool) {
                     if let Some(label) = label {
                         let live = card.status == ToolStatus::Running;
+                        let label = crate::state::activity::updated_label(card, label);
                         card.label = Some(label.clone());
                         if live {
                             run.activity = RunActivity::RunningTool(label);
@@ -2696,7 +2841,7 @@ fn apply_event(state: &mut AppState, event: SessionEvent) {
                 AppState::push_entry(run, TranscriptEntry::Steering { applied: false }, at);
             }
         }
-        EventBody::SteeringApplied { run_id } => {
+        EventBody::SteeringApplied { run_id, .. } => {
             if let Some(run) = state.run_mut(run_id) {
                 let marked = run.transcript.iter_mut().rev().find_map(|e| match e {
                     TranscriptEntry::Steering { applied } if !*applied => Some(applied),
@@ -2915,6 +3060,15 @@ fn last_card(run: &mut RunView, pred: impl Fn(&ToolCard) -> bool) -> Option<&mut
     })
 }
 
+fn approval_tool_identity(action: &ProposedAction) -> Option<String> {
+    let ProposedAction::AcpToolCall { details, .. } = action else {
+        return None;
+    };
+    let value = serde_json::from_str::<Value>(details).ok()?;
+    let id = value.get("toolCallId")?.as_str()?;
+    (!id.is_empty() && !id.chars().any(char::is_control)).then(|| format!("acp:{id}"))
+}
+
 fn finish_tool_card(
     card: &mut ToolCard,
     tool: Option<&str>,
@@ -3080,7 +3234,11 @@ fn tool_matches_action(tool: &str, action: &ProposedAction) -> bool {
         ProposedAction::GitHubMutation { .. } => tool.starts_with("github."),
         ProposedAction::McpToolCall {
             server, tool: name, ..
-        } => tool == format!("mcp.{server}.{name}"),
+        } => {
+            tool == format!("mcp.{server}.{name}")
+                || (server == "browser" && name == "browser.inspect" && tool == name)
+                || (server == "desktop" && name.starts_with("desktop.") && tool == name)
+        }
         ProposedAction::PublishDocument { .. } => tool == "document.publish",
         ProposedAction::CouncilCreate { .. } => tool == "council.create",
         ProposedAction::CouncilRun { .. } => tool == "council.run",
@@ -3573,6 +3731,13 @@ fn nav(state: &mut AppState, delta: i32) {
             step(selected, indices.len(), delta);
             return;
         }
+        Overlay::RunLayoutPicker {
+            ref query,
+            ref mut selected,
+        } => {
+            step(selected, crate::RunLayout::matching(query).len(), delta);
+            return;
+        }
         // The theme picker: the same shape again. Moving the cursor is all the
         // preview needs — the renderer reads the focused row every frame.
         Overlay::ThemePicker {
@@ -3766,6 +3931,9 @@ fn nav_to_edge(state: &mut AppState, last: bool) {
         }
         Overlay::ThemePicker { query, selected } => {
             *selected = edge(filter_themes(&state.themes, query).len());
+        }
+        Overlay::RunLayoutPicker { query, selected } => {
+            *selected = edge(crate::RunLayout::matching(query).len());
         }
         Overlay::ApiKeys { query, selected } => {
             *selected = edge(filter_key_rows(&state.models, &state.voice_key_rows, query).len());
@@ -4017,36 +4185,37 @@ fn request_edge_page(state: &mut AppState, page: usize) {
 /// an earlier turn visible-but-inert. The mouse's click targets are exactly
 /// this set (`fold_hit_entry` shares `TranscriptEntry::is_foldable`), so
 /// keyboard and mouse reach the same cards (RULE 3).
-fn session_folds(state: &AppState) -> Vec<(usize, usize)> {
+fn session_folds(state: &AppState) -> Vec<(usize, usize, bool)> {
     state
         .runs
         .iter()
         .enumerate()
         .flat_map(|(run_idx, run)| {
-            run.transcript
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| entry.is_foldable())
-                .map(move |(idx, _)| (run_idx, idx))
+            let current = (state.transcript_browse && state.fold_focus_run() == run_idx)
+                .then_some(run.transcript_selected);
+            crate::state::activity::items(run, state.run_layout, current)
+                .filter(|item| item.count != 0 || run.transcript[item.index].is_foldable())
+                .map(move |item| (run_idx, item.index, item.count != 0))
         })
         .collect()
 }
 
 /// Point the fold cursor at one `(run, entry)` address.
-fn set_fold_cursor(state: &mut AppState, (run_idx, entry): (usize, usize)) {
+fn set_fold_cursor(state: &mut AppState, (run_idx, entry, group): (usize, usize, bool)) {
     state.transcript_focus_run = run_idx;
     if let Some(run) = state.runs.get_mut(run_idx) {
         run.transcript_selected = entry;
+        run.groups.on_header = group;
     }
 }
 
 /// The cursor's current address, or `None` when the session has no run.
-fn fold_cursor(state: &AppState) -> Option<(usize, usize)> {
+fn fold_cursor(state: &AppState) -> Option<(usize, usize, bool)> {
     let run_idx = state.fold_focus_run();
     state
         .runs
         .get(run_idx)
-        .map(|run| (run_idx, run.transcript_selected))
+        .map(|run| (run_idx, run.transcript_selected, run.groups.on_header))
 }
 
 /// `Alt-↑`/`Alt-↓`: walk the session's *foldable* entries — tool cards, patch
@@ -4141,6 +4310,13 @@ fn expand_selected(state: &mut AppState) {
     }
     let idx = state.fold_focus_run();
     if let Some(run) = state.runs.get_mut(idx) {
+        if run.groups.on_header && state.run_layout != crate::RunLayout::Console {
+            let start = run.transcript_selected;
+            if !run.groups.open.remove(&start) {
+                run.groups.open.insert(start);
+            }
+            return;
+        }
         if let Some(entry) = run.transcript.get_mut(run.transcript_selected) {
             match entry {
                 TranscriptEntry::Tool(card) => card.expanded = !card.expanded,
@@ -4149,7 +4325,8 @@ fn expand_selected(state: &mut AppState) {
                         patch.expanded = !patch.expanded;
                     }
                 }
-                TranscriptEntry::Note { expanded, .. } => *expanded = !*expanded,
+                TranscriptEntry::Note { expanded, .. }
+                | TranscriptEntry::Reasoning { expanded, .. } => *expanded = !*expanded,
                 TranscriptEntry::Backstage { expanded, .. } => *expanded = !*expanded,
                 TranscriptEntry::Completed { expanded, .. } => *expanded = !*expanded,
                 _ => {}
@@ -4194,19 +4371,41 @@ fn focused_card_copy_text(state: &AppState) -> Option<String> {
         TranscriptEntry::Note { text, .. } => Some(text.clone()),
         TranscriptEntry::Backstage { raw, .. } => Some(raw.join("\n")),
         TranscriptEntry::Completed {
-            disposition: RunDisposition::Failed { reason, .. },
+            disposition: RunDisposition::Failed { reason, error },
             ..
-        } => crate::state::acp_failure_summary(run.model.as_ref(), reason).map_or_else(
-            || Some(crate::state::sanitize_failure_text(reason)),
-            |failure| {
-                Some(format!(
-                    "ACP failure\nprovider: {}\nmodel: {}\nphase: {}\ncause: {}",
-                    failure.provider, failure.model, failure.phase, failure.cause
-                ))
-            },
-        ),
+        } => {
+            if let Some(message) = crate::state::verification_failure(reason, error.as_ref()) {
+                return Some(message);
+            }
+            crate::state::acp_failure_summary(run.model.as_ref(), reason).map_or_else(
+                || Some(crate::state::sanitize_failure_text(reason)),
+                |failure| {
+                    Some(format!(
+                        "ACP failure\nprovider: {}\nmodel: {}\nphase: {}\ncause: {}",
+                        failure.provider, failure.model, failure.phase, failure.cause
+                    ))
+                },
+            )
+        }
         _ => None,
     }
+}
+
+// Expand only tokens present in the original draft. Quoted text may itself
+// contain a marker, and must not pull in another reference.
+fn expand_references(mut draft: &str, blocks: &[crate::state::PasteBlock]) -> String {
+    let mut out = String::new();
+    while let Some((index, block)) = blocks
+        .iter()
+        .filter_map(|block| draft.find(&block.marker).map(|i| (i, block)))
+        .min_by_key(|(i, _)| *i)
+    {
+        out.push_str(&draft[..index]);
+        out.push_str(&block.text);
+        draft = &draft[index + block.marker.len()..];
+    }
+    out.push_str(draft);
+    out
 }
 
 fn copy_focused_card(state: &mut AppState) {
@@ -4306,8 +4505,8 @@ fn no_failed_run_notice(state: &mut AppState) {
     ));
 }
 
-fn retry_failed_run(state: &mut AppState) {
-    let Some((objective, mode, model, _)) = failed_run_context(state) else {
+fn retry_failed_run(state: &mut AppState, with_selection: bool) {
+    let Some((objective, _, _, index)) = failed_run_context(state) else {
         no_failed_run_notice(state);
         return;
     };
@@ -4318,11 +4517,10 @@ fn retry_failed_run(state: &mut AppState) {
         ));
         return;
     }
-    state.pending_model = model.clone().or_else(|| state.pending_model.clone());
-    state.outbox.push(Intent::StartRun {
+    state.outbox.push(Intent::RetryRun {
+        run_id: state.runs[index].run_id,
         objective: objective.clone(),
-        mode,
-        model,
+        selection: with_selection.then(|| state.pending_model.clone()),
     });
     state.pending_run_start = Some(PendingRunStart {
         draft: objective,
@@ -4330,7 +4528,11 @@ fn retry_failed_run(state: &mut AppState) {
         started_tick: state.tick,
     });
     state.notice = Some((
-        "retrying failed run with the same model".to_owned(),
+        if with_selection {
+            "retrying with selected model".to_owned()
+        } else {
+            "retrying with original strategy".to_owned()
+        },
         state.tick + 40,
     ));
     end_browse(state);
@@ -5901,7 +6103,7 @@ fn edit_prompt(state: &mut AppState, edit: &Edit) {
         // Same shape as the provider picker (PR C2): editing the mode
         // picker's query changes the filtered set, so the selection returns
         // to the top.
-        Overlay::ModePicker { query, selected } => {
+        Overlay::ModePicker { query, selected } | Overlay::RunLayoutPicker { query, selected } => {
             append(query, edit);
             *selected = 0;
         }
@@ -6227,7 +6429,7 @@ fn transcript_search_select(state: &mut AppState) {
         return;
     };
     state.selected_run = run_idx;
-    set_fold_cursor(state, (run_idx, entry_idx));
+    set_fold_cursor(state, (run_idx, entry_idx, false));
     state.transcript_browse = true;
     // Leave follow mode: the jump target is usually NOT the bottom.
     if let Some(run) = state.runs.get_mut(run_idx) {
@@ -6799,6 +7001,9 @@ fn set_overlay_selected(state: &mut AppState, n: usize) {
         Overlay::ThemePicker {
             ref mut selected, ..
         }
+        | Overlay::RunLayoutPicker {
+            ref mut selected, ..
+        }
         | Overlay::ApiKeys {
             ref mut selected, ..
         } => {
@@ -6887,6 +7092,7 @@ fn activate_row(state: &mut AppState, n: usize) {
         | Overlay::ProviderPicker { .. }
         | Overlay::ModePicker { .. }
         | Overlay::ThemePicker { .. }
+        | Overlay::RunLayoutPicker { .. }
         | Overlay::ApiKeys { .. }
         | Overlay::DocPublishTarget { .. }
         | Overlay::AddModelPick { .. }
@@ -6902,7 +7108,7 @@ fn activate_row(state: &mut AppState, n: usize) {
         }
         Overlay::None => {
             let run_idx = state.selected_run;
-            activate_fold(state, run_idx, n);
+            activate_fold(state, run_idx, n, false);
         }
         _ => {}
     }
@@ -6911,7 +7117,7 @@ fn activate_row(state: &mut AppState, n: usize) {
 /// Toggle the transcript fold at `(run, entry)` — the mouse's path to a tool
 /// card, patch diff, or long note anywhere in the stacked conversation, not
 /// only in the run the composer happens to be pointed at.
-fn activate_fold(state: &mut AppState, run_idx: usize, entry: usize) {
+fn activate_fold(state: &mut AppState, run_idx: usize, entry: usize, group: bool) {
     if !matches!(state.overlay, Overlay::None) {
         return;
     }
@@ -6926,7 +7132,7 @@ fn activate_fold(state: &mut AppState, run_idx: usize, entry: usize) {
     {
         return;
     }
-    set_fold_cursor(state, (run_idx, entry));
+    set_fold_cursor(state, (run_idx, entry, group));
     // A clicked fold becomes the browsed one, so the keyboard can carry on
     // from where the mouse left off (and the row the click landed on is
     // visibly selected).
@@ -7101,6 +7307,7 @@ fn submit_prompt(state: &mut AppState) {
             if !text.is_empty() {
                 state.outbox.push(Intent::QueuePrompt {
                     text,
+                    model: state.pending_model.clone(),
                     mode: state.default_mode,
                     delivery: codypendent_protocol::PromptDelivery::Steer,
                 });
@@ -7401,7 +7608,18 @@ fn submit_prompt(state: &mut AppState) {
             // The chosen command owns the flow from here, so `Esc` belongs to
             // whatever it opened rather than to the setup gate behind it.
             state.palette_from_onboard = false;
-            if let Some(selector) = parse_council_result_query(&query) {
+            if let Some(arg) = crate::palette::layout_argument(&query).filter(|arg| !arg.is_empty())
+            {
+                if let Some(layout) = crate::RunLayout::parse(arg) {
+                    set_run_layout(state, layout);
+                } else {
+                    // A partial name narrows the picker; Enter still confirms the row.
+                    state.overlay = Overlay::RunLayoutPicker {
+                        query: arg.to_owned(),
+                        selected: 0,
+                    };
+                }
+            } else if let Some(selector) = parse_council_result_query(&query) {
                 state.overlay = Overlay::CouncilResults;
                 state.outbox.push(Intent::LoadCouncilResults { selector });
             } else if let Some(entry) = crate::palette::filtered(&query).get(selected) {
@@ -7807,6 +8025,13 @@ fn submit_prompt(state: &mut AppState) {
                 ));
             }
         }
+        Overlay::RunLayoutPicker { query, selected } => {
+            if let Some(&layout) = crate::RunLayout::matching(&query).get(selected) {
+                set_run_layout(state, layout);
+            } else {
+                state.overlay = Overlay::RunLayoutPicker { query, selected };
+            }
+        }
         // Enter keeps the previewed theme: the renderer already draws in it
         // (`AppState::effective_theme`), so this only makes the choice sticky
         // and asks the harness to remember it for the next launch. Same
@@ -7886,10 +8111,7 @@ fn submit_prompt(state: &mut AppState) {
                 return;
             }
 
-            let mut text = state.composer.trim().to_owned();
-            for block in &state.pasted_blocks {
-                text = text.replace(&block.marker, &block.text);
-            }
+            let text = expand_references(state.composer.trim(), &state.pasted_blocks);
 
             // An empty Enter with no runnable model opens setup — whether or
             // not a run exists. It used to require "no run at all", so after
@@ -7982,6 +8204,7 @@ fn submit_prompt(state: &mut AppState) {
                 if state.selected_run_is_active() {
                     state.outbox.push(Intent::QueuePrompt {
                         text,
+                        model: state.pending_model.clone(),
                         mode: state.default_mode,
                         delivery: codypendent_protocol::PromptDelivery::Queue,
                     });
@@ -8857,6 +9080,30 @@ fn replace_provider_catalog(state: &mut AppState, providers: Vec<crate::state::P
     }
 }
 
+fn open_composer_picker(state: &mut AppState, command: crate::palette::PaletteCommand) {
+    if state.input_mode() == crate::state::InputMode::Composer
+        && state.mention_popup.is_none()
+        && state.history_search.is_none()
+        && state.transcript_search.is_none()
+        && state.queue_editing.is_none()
+    {
+        run_palette_command(state, command);
+    }
+}
+
+fn set_run_layout(state: &mut AppState, layout: crate::RunLayout) {
+    if layout == crate::RunLayout::Console {
+        // The console shows tools directly. The same transcript index now
+        // targets the first tool of a group instead of its summary.
+        for run in &mut state.runs {
+            run.groups.on_header = false;
+        }
+    }
+    state.run_layout = layout;
+    state.notice = Some((format!("Run layout · {}", layout.name()), state.tick + 25));
+    state.outbox.push(Intent::SetRunLayout(layout));
+}
+
 fn run_palette_command(state: &mut AppState, command: crate::palette::PaletteCommand) {
     use crate::palette::PaletteCommand;
     match command {
@@ -8943,6 +9190,12 @@ fn run_palette_command(state: &mut AppState, command: crate::palette::PaletteCom
                     .iter()
                     .position(|card| card.mode == state.default_mode)
                     .unwrap_or(0),
+            };
+        }
+        PaletteCommand::RunLayout => {
+            state.overlay = Overlay::RunLayoutPicker {
+                query: String::new(),
+                selected: state.run_layout.index(),
             };
         }
         // Open on the theme in force, so the first thing the cursor previews is
@@ -10916,6 +11169,19 @@ mod tests {
     }
 
     #[test]
+    fn browser_approval_merges_with_its_own_tool_card() {
+        let action = ProposedAction::McpToolCall {
+            server: "browser".into(),
+            tool: "browser.inspect".into(),
+            summary: "Inspect fixture".into(),
+            args: "{}".into(),
+        };
+        assert!(tool_matches_action("browser.inspect", &action));
+        assert!(!tool_matches_action("desktop.navigate", &action));
+        assert!(!tool_matches_action("mcp.other.browser.inspect", &action));
+    }
+
+    #[test]
     fn tool_lifecycle_folds_into_one_card() {
         let mut s = AppState::new();
         let run_id = RunId::new();
@@ -11161,6 +11427,66 @@ mod tests {
         assert_eq!(tools[0].tool, "read", "keeps the start (kind) title");
         assert_eq!(tools[0].status, ToolStatus::Completed);
         assert_eq!(tools[0].outcome, Some(ToolOutcome::Succeeded));
+    }
+
+    #[test]
+    fn acp_approval_and_completion_share_one_card_in_either_order() {
+        for started_first in [true, false] {
+            let mut state = AppState::new();
+            let run_id = RunId::new();
+            let approval_id = ApprovalId::new();
+            let started = EventBody::ToolStarted {
+                run_id,
+                tool: "acp:read1".into(),
+                label: Some("Read File".into()),
+                args_digest: String::new(),
+            };
+            let proposed = EventBody::ToolProposed {
+                run_id,
+                approval_id,
+                action: ProposedAction::AcpToolCall {
+                    agent: "codex-acp".into(),
+                    title: "Read File".into(),
+                    details: r#"{"toolCallId":"read1"}"#.into(),
+                },
+            };
+            reduce(
+                &mut state,
+                system_ev(EventBody::RunStarted {
+                    run_id,
+                    objective: "read file".into(),
+                    mode: AgentMode::Build,
+                }),
+            );
+            for body in if started_first {
+                [started, proposed]
+            } else {
+                [proposed, started]
+            } {
+                reduce(&mut state, system_ev(body));
+            }
+            reduce(
+                &mut state,
+                system_ev(EventBody::ToolCompleted {
+                    run_id,
+                    tool: "acp:read1".into(),
+                    outcome: ToolOutcome::Succeeded,
+                    artifact: None,
+                }),
+            );
+            let mut cards = state.runs[0]
+                .transcript
+                .iter()
+                .filter_map(|entry| match entry {
+                    TranscriptEntry::Tool(card) => Some(card),
+                    _ => None,
+                });
+            let card = cards.next().unwrap();
+            assert_eq!(card.approval_id, Some(approval_id));
+            assert_eq!(card.label.as_deref(), Some("Read File"));
+            assert_eq!(card.outcome, Some(ToolOutcome::Succeeded));
+            assert!(cards.next().is_none());
+        }
     }
 
     #[test]
@@ -11537,16 +11863,29 @@ mod tests {
             );
             let _ = state.drain_outbox();
 
+            let selected = ModelId("other-model".to_owned());
+            state.pending_model = Some(selected.clone());
             reduce(&mut state, Action::RetryFailedRun);
 
             assert_eq!(
                 state.drain_outbox(),
-                vec![Intent::StartRun {
+                vec![Intent::RetryRun {
+                    run_id,
                     objective: "retry this change".to_owned(),
-                    mode: AgentMode::Build,
-                    model: Some(configured),
+                    selection: None,
                 }],
                 "response identity {reported:?} must not replace the retry route"
+            );
+            assert_eq!(state.pending_model, Some(selected.clone()));
+            state.pending_run_start = None;
+            reduce(&mut state, Action::RetryFailedWithSelection);
+            assert_eq!(
+                state.drain_outbox(),
+                vec![Intent::RetryRun {
+                    run_id,
+                    objective: "retry this change".to_owned(),
+                    selection: Some(Some(selected)),
+                }],
             );
         }
     }
@@ -11912,6 +12251,7 @@ mod tests {
         assert_eq!(
             s.drain_outbox(),
             vec![Intent::QueuePrompt {
+                model: None,
                 text: "change course".to_owned(),
                 mode: AgentMode::Build,
                 delivery: codypendent_protocol::PromptDelivery::Steer,
@@ -11947,6 +12287,7 @@ mod tests {
         assert_eq!(
             s.drain_outbox(),
             vec![Intent::QueuePrompt {
+                model: None,
                 text: "keep this follow-up draft".to_owned(),
                 mode: AgentMode::Build,
                 delivery: codypendent_protocol::PromptDelivery::Queue,
@@ -13842,6 +14183,7 @@ mod tests {
         assert_eq!(
             s.drain_outbox(),
             vec![Intent::QueuePrompt {
+                model: None,
                 text: "second".to_owned(),
                 mode: AgentMode::Build,
                 delivery: codypendent_protocol::PromptDelivery::Queue,
@@ -14124,7 +14466,7 @@ mod tests {
         assert!(
             matches!(
                 intents.as_slice(),
-                [Intent::QueuePrompt { text, mode: AgentMode::Build, delivery: codypendent_protocol::PromptDelivery::Queue }] if text == "also add tests"
+                [Intent::QueuePrompt { text, model: None, mode: AgentMode::Build, delivery: codypendent_protocol::PromptDelivery::Queue }] if text == "also add tests"
             ),
             "expected a QueuePrompt intent, got {intents:?}"
         );
@@ -14323,11 +14665,36 @@ mod tests {
         assert_eq!(s.layout, LayoutMode::Chat);
         // The palette command reaches the same toggle.
         reduce(&mut s, Action::OpenPalette);
-        for c in "layout".chars() {
+        for c in "toggle layout".chars() {
             reduce(&mut s, Action::InputChar(c));
         }
         reduce(&mut s, Action::InputSubmit);
         assert_eq!(s.layout, LayoutMode::Workspace);
+    }
+
+    #[test]
+    fn console_run_layout_retargets_group_headers_without_forgetting_open_groups() {
+        let mut state = AppState::new();
+        for _ in 0..2 {
+            reduce(
+                &mut state,
+                system_ev(EventBody::RunStarted {
+                    run_id: RunId::new(),
+                    objective: "inspect".to_owned(),
+                    mode: AgentMode::Build,
+                }),
+            );
+        }
+        for run in &mut state.runs {
+            run.groups.on_header = true;
+            run.groups.open.insert(0);
+        }
+        set_run_layout(&mut state, crate::RunLayout::Console);
+        assert_eq!(state.runs.len(), 2);
+        for run in &state.runs {
+            assert!(!run.groups.on_header);
+            assert!(run.groups.open.contains(&0));
+        }
     }
 
     #[test]
@@ -18476,6 +18843,11 @@ mod tests {
         assert_eq!((s.fold_focus_run(), s.runs[0].transcript_selected), (0, 1));
         assert_eq!(s.selected_run, 1, "clicking a card does not switch runs");
 
+        reduce(&mut s, Action::QuoteFocusedCard);
+        assert_eq!(s.pasted_blocks.len(), 1);
+        assert!(s.pasted_blocks[0]
+            .text
+            .contains(&s.runs[0].run_id.to_string()));
         // Alt-Y copies the card the mouse just focused, not the selected run's.
         reduce(&mut s, Action::CopyFocusedCard);
         let copied = s
@@ -19743,6 +20115,48 @@ mod tests {
     /// `Esc` stashes the draft it clears, and `Ctrl-Z` swaps it back — so a
     /// slip of the finger no longer destroys a long draft.
     #[test]
+    fn quote_uses_latest_reply_without_exposing_thoughts() {
+        let mut s = run_with_two_folds();
+        s.runs[0].transcript.push(TranscriptEntry::Model {
+            text: "use cargo test".into(),
+            rendered: None,
+            model: None,
+        });
+        s.runs[0].transcript.push(TranscriptEntry::Reasoning {
+            text: "internal".into(),
+            expanded: false,
+            model: None,
+        });
+        reduce(&mut s, Action::QuoteFocusedCard);
+        assert!(s.composer.contains("Reference #1"));
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let inspect = crate::input::map_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT)),
+            s.input_mode(),
+            100,
+            &[],
+        );
+        reduce(&mut s, inspect);
+        assert!(s.composer.contains("use cargo test"));
+        assert!(!s.composer.contains("internal"));
+    }
+
+    #[test]
+    fn stash_keeps_paste_bodies_separate_and_restores_draft() {
+        let mut s = typed("inspect ");
+        let paste = "test\n".repeat(50);
+        reduce(&mut s, Action::InputPaste(paste.clone()));
+        reduce(&mut s, Action::SwapSavedPrompt);
+        assert!(s.composer.is_empty() && s.pasted_blocks.is_empty());
+        reduce(&mut s, Action::InputPaste("other".into()));
+        reduce(&mut s, Action::SwapSavedPrompt);
+        reduce(&mut s, Action::ExpandReferences);
+        assert_eq!(s.composer, format!("inspect {paste}"));
+        reduce(&mut s, Action::SwapSavedPrompt);
+        assert_eq!(s.composer, "other");
+    }
+
+    #[test]
     fn esc_clears_the_draft_recoverably_and_ctrl_z_swaps_it_back() {
         let mut s = typed("a long, careful draft");
         reduce(&mut s, Action::InputCancel);
@@ -20985,6 +21399,8 @@ mod tests {
 
         reduce(&mut state, Action::InputChar('h'));
         reduce(&mut state, Action::InputChar('i'));
+        let pin = codypendent_protocol::ModelId("local".into());
+        state.pending_model = Some(pin.clone());
         reduce(&mut state, Action::InputSubmit);
 
         assert_eq!(state.composer, "");
@@ -20992,6 +21408,7 @@ mod tests {
         assert_eq!(
             state.outbox[0],
             Intent::QueuePrompt {
+                model: Some(pin),
                 text: "hi".into(),
                 mode: AgentMode::Build,
                 delivery: PromptDelivery::Queue,

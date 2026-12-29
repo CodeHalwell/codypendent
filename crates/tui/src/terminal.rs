@@ -185,6 +185,12 @@ impl<W: Write> HyperlinkBackend<W> {
 }
 
 impl<W: Write> Backend for HyperlinkBackend<W> {
+    type Error = io::Error;
+
+    fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> io::Result<()> {
+        self.inner.clear_region(clear_type)
+    }
+
     fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
     where
         I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,

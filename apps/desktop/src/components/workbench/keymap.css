@@ -1,0 +1,11 @@
+.wb-keymap { display: flex; flex-direction: column; height: 100%; min-height: 0; padding: 12px; gap: 10px; font-size: 13px; }
+.wb-keymap header, .binding-row { display:flex; align-items:center; gap: 8px; }
+.wb-keymap header { font-weight: 600; }
+.wb-keymap input, .binding-row button { background: var(--cody-inset); color: var(--cody-text); border: 1px solid var(--cody-border); border-radius: 6px; padding: 6px 8px; font: inherit; }
+.binding-row button { cursor: pointer; font-size: 12px; display: flex; }
+.binding-row button:disabled { opacity: .35; }
+.binding-row button:is(:hover, [aria-pressed=true]) { color: var(--cody-accent); border-color: var(--cody-accent); }
+.binding-row { border-bottom: 1px solid var(--cody-border); padding-block: 8px; }
+.binding-row > div { flex: 1; }
+.wb-keymap small, .wb-keymap p { color: var(--cody-text-muted); display: block; font-size: 12px; line-height: 1.45; margin: 0; }
+.wb-keymap [role=alert] { color: var(--cody-danger-text); }

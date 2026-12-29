@@ -94,6 +94,26 @@ describe("session library and recent chats", () => {
     expect(sink.mock.calls[0][0]?.("a")).toBe("Revised");
   });
 
+  it("reorders recents across the list boundary and backfills after deletion", async () => {
+    const { transport, connect } = fixture();
+    const rows = Array.from({ length: 51 }, (_, index) => ({ ...original, session_id: String(index + 1) }));
+    transport.listSessions = async () => rows.slice(0, 50);
+    const { result } = renderHook(() => useDaemon(connect));
+    await waitFor(() => expect(result.current.state.sessions).toHaveLength(50));
+    for (const id of ["49", "51"]) {
+      const session = { ...renamed, session_id: id, updated_at: "2026-12-10T00:00:00Z" };
+      rows.splice(rows.findIndex(row => row.session_id === id), 1);
+      rows.unshift(session);
+      transport.mutateSession.mockResolvedValueOnce({ outcome: "applied", session });
+      await act(async () => { await result.current.mutateSession(id, { type: "Rename", title: session.title }); });
+      expect(result.current.state.sessions[0].id).toBe(id);
+    }
+    rows.shift();
+    transport.mutateSession.mockResolvedValueOnce({ outcome: "deleted", session_id: "51", tombstoned: true });
+    await act(async () => { await result.current.mutateSession("51", remove); });
+    expect(result.current.state.sessions.map(row => row.id)).toEqual(rows.map(row => row.session_id));
+  });
+
   it("merges accepted changes into a late list while preserving unrelated rows and the active session", async () => {
     const { transport, connect } = fixture();
     const read = deferred<SessionRow[]>();

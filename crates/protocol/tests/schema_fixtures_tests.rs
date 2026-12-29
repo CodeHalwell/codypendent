@@ -18,11 +18,7 @@ mod schema_tests {
     fn assert_schema_root<T: schemars::JsonSchema>(expected_title: &str) {
         let schema = schema_for!(T);
         assert_eq!(
-            schema
-                .schema
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.title.as_deref()),
+            schema.get("title").and_then(serde_json::Value::as_str),
             Some(expected_title),
         );
         assert!(serde_json::to_value(schema)

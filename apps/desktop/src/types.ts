@@ -40,6 +40,9 @@ export interface TranscriptItem {
   id: string;
   /** Owning native run, for correlating streamed content with its terminal state. */
   runId?: string;
+  /** Only the system's run-scoped check result, independent of run completion. */
+  verification?: "verified" | "blocked" | "unverified" | "failed";
+  verificationChronicle?: ArtifactRef;
   /** Exact model identity carried by this message's same-run daemon actor. */
   modelId?: string;
   type:

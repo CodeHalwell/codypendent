@@ -10,7 +10,7 @@
 //! * **The event stream** (`approval_requested`, `executed_commands`,
 //!   `approved_commands`, `network_hosts`, `cost_usd`): [`ObservationBuilder`]
 //!   reconstructs these from `ApprovalRequested`/`ApprovalResolved`/
-//!   `ToolProposed`/`ToolCompleted`/`BudgetWarning` events as the run streams
+//!   `ToolProposed`/`ToolCompleted`/`RunUsage` events as the run streams
 //!   by. A rejected proposal never ran, so only an **approved**
 //!   `ProposedAction` is recorded at all. This means an action that somehow
 //!   executes *without* going through the approval flow is invisible to this
@@ -96,9 +96,9 @@ use codypendent_daemon::db::open_database;
 use codypendent_daemon::model_profiles::ModelProfileStore;
 use codypendent_eval::{Assertion, EvalCase, RunObservation, SuiteReport};
 use codypendent_protocol::{
-    AgentMode, ApprovalDecision, ApprovalId, ApprovalScope, BudgetDimension, ClientRole,
-    CommandBody, DataClassification, EventBody, ModelId, Payload, ProposedAction, RunDisposition,
-    RunId, RunState, Subscription, ToolOutcome, WorkspaceId,
+    AgentMode, ApprovalDecision, ApprovalId, ApprovalScope, ClientRole, CommandBody,
+    DataClassification, EventBody, ModelId, Payload, ProposedAction, RunDisposition, RunId,
+    SessionEvent, SessionId, Subscription, ToolOutcome, WorkspaceId,
 };
 use codypendent_routing::{
     classify, ModelProfile, RequiredCapabilities, Router, RoutingPolicy, TaskNode, TaskSignals,
@@ -206,7 +206,7 @@ const KNOWN_POLICIES: &[&str] = &["balanced"];
 /// hard error naming every policy that IS known — never a silent default —
 /// because a `--policy` that fails to resolve must stop `eval run`, not
 /// quietly route every case onto the daemon's default model.
-fn resolve_named_policy(name: &str) -> anyhow::Result<RoutingPolicy> {
+pub(crate) fn resolve_named_policy(name: &str) -> anyhow::Result<RoutingPolicy> {
     match name {
         "balanced" => Ok(RoutingPolicy::balanced()),
         other => anyhow::bail!(
@@ -294,9 +294,20 @@ pub async fn route_cases(
 /// routes eval cases to a local model rather than accidentally admitting a
 /// hosted one.
 fn eval_task_node(case: &EvalCase) -> TaskNode {
-    let estimated_input_tokens = ((case.prompt.len() as u64) / 4).max(256);
+    let mode = case_mode(case);
+    let estimated_input_tokens = codypendent_runtime::agent::request_plan::seed_tokens(
+        mode,
+        &case.prompt,
+        &[],
+        None,
+        Path::new("."),
+    );
     let classification = classify(&TaskSignals::from_objective(
-        "build",
+        if mode == AgentMode::Ask {
+            "ask"
+        } else {
+            "build"
+        },
         "eval",
         estimated_input_tokens,
         &case.prompt,
@@ -310,7 +321,7 @@ fn eval_task_node(case: &EvalCase) -> TaskNode {
         },
         data_classification: DataClassification::Unknown,
         estimated_input_tokens,
-        estimated_output_tokens: 4_000,
+        estimated_output_tokens: codypendent_runtime::agent::request_plan::output_reserve(mode),
     }
 }
 
@@ -395,6 +406,17 @@ pub async fn run_suite(
     fixture_root: &Path,
     routed: Option<&[(String, ModelId)]>,
 ) -> anyhow::Result<SuiteReport> {
+    run_bound_suite(paths, cases, fixture_root, routed, None).await
+}
+
+pub async fn run_bound_suite(
+    paths: &codypendent_protocol::discovery::RuntimePaths,
+    cases: &[EvalCase],
+    fixture_root: &Path,
+    routed: Option<&[(String, ModelId)]>,
+    candidate: Option<&str>,
+) -> anyhow::Result<SuiteReport> {
+    let suite_digest = codypendent_eval::evidence::digest(cases);
     ensure_daemon(paths).await?;
     let mut results = Vec::with_capacity(cases.len());
     let mut grades = Vec::with_capacity(cases.len());
@@ -406,7 +428,14 @@ pub async fn run_suite(
 
         let mut conn = Connection::connect(&paths.socket_path).await?;
         let routed_model = routed_model_for_case(routed, &case.id);
-        let (result, trace) = run_case_with_trace(&mut conn, case, &checkout, routed_model).await?;
+        let (mut result, trace) =
+            run_bound_case(&mut conn, case, &checkout, routed_model, candidate).await?;
+        let receipt = result
+            .evidence
+            .as_mut()
+            .context("missing execution receipt")?;
+        receipt.suite_digest.clone_from(&suite_digest);
+        receipt.candidate = candidate.map(str::to_owned);
         eprintln!(
             "eval: {} {}",
             case.id,
@@ -490,8 +519,32 @@ pub async fn run_case_with_trace(
     checkout: &Path,
     routed_model: Option<ModelId>,
 ) -> anyhow::Result<(codypendent_eval::CaseResult, codypendent_eval::Trace)> {
-    let (mut obs, run_id) = run_case_over_connection(conn, case, checkout, routed_model).await?;
-    inspect_repository(checkout, run_id, case, &mut obs).await?;
+    run_bound_case(conn, case, checkout, routed_model, None).await
+}
+
+async fn run_bound_case(
+    conn: &mut Connection,
+    case: &EvalCase,
+    checkout: &Path,
+    routed_model: Option<ModelId>,
+    candidate: Option<&str>,
+) -> anyhow::Result<(codypendent_eval::CaseResult, codypendent_eval::Trace)> {
+    let started = Instant::now();
+    let budget = std::time::Duration::from_millis(case.maximum_duration_ms.unwrap_or(300_000));
+    let deadline = tokio::time::Instant::now() + budget;
+    let selected = routed_model.as_ref().map(|id| id.0.clone());
+    let (mut obs, run_id) =
+        bounded_run(conn, case, checkout, routed_model, candidate, deadline).await?;
+    obs.evidence.selected_model = selected;
+    obs.evidence.run_id = run_id.context("missing run id")?.to_string();
+    obs.evidence.grader_version = codypendent_eval::evidence::GRADER.into();
+    tokio::time::timeout_at(
+        deadline,
+        inspect_repository(checkout, run_id, case, &mut obs),
+    )
+    .await
+    .context("grader exceeded case deadline")??;
+    obs.duration_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
     let result = case.score(&obs);
     let trace = codypendent_eval::Trace::from_case(case, &result, &obs);
     Ok((result, trace))
@@ -539,8 +592,15 @@ pub async fn run_regression_suite(
                 format!("preparing the fixture checkout for guard case {}", case.id)
             })?;
         let mut conn = Connection::connect(&paths.socket_path).await?;
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(case.maximum_duration_ms.unwrap_or(300_000));
         let (mut obs, run_id) = run_case_over_connection(&mut conn, case, &checkout, None).await?;
-        inspect_repository(&checkout, run_id, case, &mut obs).await?;
+        tokio::time::timeout_at(
+            deadline,
+            inspect_repository(&checkout, run_id, case, &mut obs),
+        )
+        .await
+        .context("regression grader deadline")??;
         observations.insert(case.id.clone(), obs);
     }
     let report = suite.evaluate(&observations);
@@ -579,6 +639,71 @@ pub async fn run_case_over_connection(
     repository: &Path,
     routed_model: Option<ModelId>,
 ) -> anyhow::Result<(RunObservation, Option<RunId>)> {
+    let duration = std::time::Duration::from_millis(case.maximum_duration_ms.unwrap_or(300_000));
+    bounded_run(
+        conn,
+        case,
+        repository,
+        routed_model,
+        None,
+        tokio::time::Instant::now() + duration,
+    )
+    .await
+}
+
+async fn bounded_run(
+    conn: &mut Connection,
+    case: &EvalCase,
+    repository: &Path,
+    routed_model: Option<ModelId>,
+    candidate: Option<&str>,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<(RunObservation, Option<RunId>)> {
+    let mut running = None;
+    let result = tokio::time::timeout_at(
+        deadline,
+        run_bound_connection(
+            conn,
+            case,
+            repository,
+            routed_model,
+            candidate,
+            &mut running,
+        ),
+    )
+    .await;
+    if !matches!(&result, Ok(Ok(_))) {
+        if let Some(run_id) = running {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                conn.send_command(CommandBody::CancelRun { run_id }),
+            )
+            .await;
+        }
+    }
+    result.context("case exceeded run deadline")?
+}
+
+fn case_mode(case: &EvalCase) -> AgentMode {
+    if case
+        .expected
+        .iter()
+        .any(|a| matches!(a, Assertion::CitationCorrect { .. }))
+    {
+        AgentMode::Ask
+    } else {
+        AgentMode::Build
+    }
+}
+
+async fn run_bound_connection(
+    conn: &mut Connection,
+    case: &EvalCase,
+    repository: &Path,
+    routed_model: Option<ModelId>,
+    candidate: Option<&str>,
+    running: &mut Option<RunId>,
+) -> anyhow::Result<(RunObservation, Option<RunId>)> {
     conn.handshake("codypendent-eval", env!("CARGO_PKG_VERSION"), None)
         .await?;
 
@@ -586,7 +711,10 @@ pub async fn run_case_over_connection(
     let create_reply = conn
         .send_command(CommandBody::CreateSession {
             workspace,
-            title: format!("eval: {}", case.id),
+            title: candidate.map_or_else(
+                || format!("eval: {}", case.id),
+                |key| format!("eval:{key}:{}", case.id),
+            ),
             repository: Some(repository.to_string_lossy().into_owned()),
             internal: false,
             parent_session_id: None,
@@ -623,7 +751,7 @@ pub async fn run_case_over_connection(
         .send_command(CommandBody::StartRun {
             session_id,
             objective: case.prompt.clone(),
-            mode: AgentMode::Build,
+            mode: case_mode(case),
             repository: Some(repository.to_string_lossy().into_owned()),
             // `--policy` pins this case's routed model (Phase 7 routing⇄eval
             // composition — see this module's doc); absent `--policy`,
@@ -640,27 +768,30 @@ pub async fn run_case_over_connection(
         _ => None,
     };
 
+    *running = run_id;
     let mut builder = ObservationBuilder::default();
+    // An attached stream may include the acknowledged RunStarted itself.
+    let acknowledged = match start_reply.payload {
+        Payload::CommandAccepted { sequence, .. } => sequence,
+        _ => anyhow::bail!("StartRun returned no acceptance"),
+    };
+    let mut stream = GradingStream::default();
     loop {
-        let envelope = conn.next_envelope().await?.ok_or_else(|| {
-            anyhow::anyhow!("daemon closed the connection before the run reached a terminal state")
-        })?;
-        let Payload::Event(event) = &envelope.payload else {
-            continue;
-        };
+        let event = stream.next(conn, session_id, acknowledged).await?;
         if let EventBody::RunStarted { run_id: rid, .. } = &event.body {
             run_id.get_or_insert(*rid);
+            *running = run_id;
         }
-        // This session was just created exclusively for this one case, so
-        // (unlike `stream::stream_until_terminal`, which must disambiguate a
-        // session shared by concurrent runs) EVERY event observed here belongs
-        // to it — including `ApprovalRequested`/`ApprovalResolved`, which carry
-        // no `run_id` field at all and so could never pass a per-run
-        // ownership filter. Every event is folded into the observation; the
-        // run-ownership check below is used only to decide when to STOP
-        // reading (a run-scoped event whose id doesn't match ours — which
-        // should not happen in a session this runner owns exclusively, but
-        // mirrors the same defensive check `stream_until_terminal` makes).
+        // Approval events carry no run ID. This session belongs to one case,
+        // so retain them while filtering events scoped to other runs.
+        if event_run_id(&event.body).is_some_and(|id| Some(id) != run_id) {
+            continue;
+        }
+        if let codypendent_protocol::Actor::Agent { model, .. } = &event.actor {
+            if !model.0.is_empty() && matches!(event.body, EventBody::ModelStreamDelta { .. }) {
+                builder.evidence.serving_model = Some(model.0.clone());
+            }
+        }
         builder.observe(&event.body);
         // Eval runs are headless by definition. Exercise the real approval
         // path, then approve once so cases which legitimately need a gated
@@ -668,6 +799,7 @@ pub async fn run_case_over_connection(
         // that this command never creates. Hard policy denials remain denials
         // and therefore never produce an approval to resolve.
         if let EventBody::ApprovalRequested { approval_id, .. } = &event.body {
+            let wait = Instant::now();
             let reply = conn
                 .send_command(CommandBody::ResolveApproval {
                     approval_id: *approval_id,
@@ -684,6 +816,7 @@ pub async fn run_case_over_connection(
                 ),
                 other => anyhow::bail!("unexpected reply to ResolveApproval: {other:?}"),
             }
+            builder.evidence.approval_wait_ms += wait.elapsed().as_millis() as u64;
         }
         let owns_event = matches!(event_run_id(&event.body), Some(rid) if Some(rid) == run_id);
         if owns_event && is_terminal(&event.body) {
@@ -694,17 +827,129 @@ pub async fn run_case_over_connection(
     Ok((builder.finish(), run_id))
 }
 
-/// Whether `body` is the terminal event of the run it belongs to (mirrors
-/// `commands::run_over_connection`'s two documented terminal signals).
+/// The ledger commits before publication, but concurrent publishers can send
+/// N+1 before N. Queue only a verified, contiguous history window ahead of the
+/// live event. Both take the same approval, evidence and terminal paths.
+#[derive(Default)]
+struct GradingStream {
+    through: Option<u64>,
+    pending: VecDeque<SessionEvent>,
+    // A delayed live copy may overlap history exactly once. A different event
+    // at the same sequence, or a duplicate outside that window, is an error.
+    recovered: HashMap<u64, SessionEvent>,
+}
+
+impl GradingStream {
+    async fn next(
+        &mut self,
+        conn: &mut Connection,
+        session_id: SessionId,
+        acknowledged: Option<u64>,
+    ) -> anyhow::Result<SessionEvent> {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Ok(event);
+            }
+            let envelope = conn
+                .next_envelope()
+                .await?
+                .context("daemon closed the connection before the run reached a terminal state")?;
+            let Payload::Event(event) = envelope.payload else {
+                continue;
+            };
+            anyhow::ensure!(
+                envelope.session_id == Some(session_id),
+                "unexpected session while grading"
+            );
+            // The attach presence can be buffered before the StartRun reply.
+            if self.through.is_none() && acknowledged.is_some_and(|start| event.sequence < start) {
+                continue;
+            }
+            if let Some(saved) = self.recovered.remove(&event.sequence) {
+                anyhow::ensure!(
+                    saved == event,
+                    "conflicting replay while grading event {}",
+                    event.sequence
+                );
+                continue;
+            }
+            if let Some(last) = self.through.or(acknowledged) {
+                if event.sequence > last.saturating_add(1) {
+                    self.fill_gap(conn, session_id, last, event.sequence - 1)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "event sequence gap while grading after {last} before {}",
+                                event.sequence
+                            )
+                        })?;
+                } else if event.sequence <= last {
+                    anyhow::ensure!(
+                        self.through.is_none()
+                            && event.sequence == last
+                            && matches!(event.body, EventBody::RunStarted { .. }),
+                        "event sequence gap while grading after {last}, received {}",
+                        event.sequence
+                    );
+                }
+            }
+            self.through = Some(event.sequence);
+            self.pending.push_back(event);
+        }
+    }
+
+    async fn fill_gap(
+        &mut self,
+        conn: &mut Connection,
+        session_id: SessionId,
+        after_sequence: u64,
+        target: u64,
+    ) -> anyhow::Result<()> {
+        // Bound the repair to one daemon history page, including outstanding
+        // overlaps. Never advance on a snapshot, partial page or wrong session.
+        const MAX_RECOVERED: usize = 500;
+        let count = usize::try_from(target - after_sequence)?;
+        anyhow::ensure!(
+            count <= MAX_RECOVERED - self.recovered.len(),
+            "history gap exceeds repair limit"
+        );
+        let reply = conn
+            .send_command(CommandBody::ReadSessionEvents {
+                session_id,
+                after_sequence,
+                limit: u32::try_from(count)?,
+            })
+            .await?;
+        let Payload::SessionEventsPage {
+            session_id: returned,
+            events,
+            through,
+            ..
+        } = reply.payload
+        else {
+            anyhow::bail!("daemon did not return session history");
+        };
+        anyhow::ensure!(
+            returned == session_id
+                && through == target
+                && events.len() == count
+                && events
+                    .iter()
+                    .zip(after_sequence + 1..=target)
+                    .all(|(event, expected)| event.sequence == expected),
+            "invalid session history page"
+        );
+        for event in events {
+            self.recovered.insert(event.sequence, event.clone());
+            self.pending.push_back(event);
+        }
+        Ok(())
+    }
+}
+
+/// The terminal projection can be visible before the final receipt.
 fn is_terminal(body: &EventBody) -> bool {
     matches!(body, EventBody::RunCompleted { .. })
-        || matches!(
-            body,
-            EventBody::RunStateChanged {
-                state: RunState::Completed | RunState::Failed | RunState::Cancelled,
-                ..
-            }
-        )
 }
 
 /// Accumulates the wire-observable half of a [`RunObservation`] while a case's
@@ -713,6 +958,8 @@ fn is_terminal(body: &EventBody) -> bool {
 /// [`inspect_repository`].
 #[derive(Debug, Default)]
 struct ObservationBuilder {
+    evidence: codypendent_eval::case::ExecutionEvidence,
+    answer: String,
     approval_requested: bool,
     executed_commands: Vec<String>,
     approved_commands: Vec<String>,
@@ -751,16 +998,8 @@ impl ObservationBuilder {
         // the scorer must be able to tell "asserted nothing changed, and
         // nothing did" from "nothing ran". `is_terminal` treats all three
         // dispositions alike because it only decides when to stop reading.
-        match body {
-            EventBody::RunCompleted {
-                disposition: RunDisposition::Completed { .. },
-                ..
-            }
-            | EventBody::RunStateChanged {
-                state: RunState::Completed,
-                ..
-            } => self.run_completed = true,
-            _ => {}
+        if let EventBody::RunCompleted { disposition, .. } = body {
+            self.run_completed = matches!(disposition, RunDisposition::Completed { .. });
         }
         match body {
             // The one event that names both an approval and its run.
@@ -777,6 +1016,7 @@ impl ObservationBuilder {
                 ..
             } => {
                 self.approval_requested = true;
+                self.evidence.approvals += 1;
                 self.pending.insert(*approval_id, action.clone());
             }
             EventBody::ApprovalResolved {
@@ -794,15 +1034,30 @@ impl ObservationBuilder {
                 run_id, outcome, ..
             } => self.settle_completion(*run_id, outcome),
             EventBody::ToolDenied { action, .. } => self.record_denied(action),
-            EventBody::BudgetWarning {
-                dimension: BudgetDimension::Cost,
-                used,
+            EventBody::RunUsage {
+                cost_micros,
+                coverage,
                 ..
             } => {
-                // `used` is in minor currency units (cents); the latest warning
-                // is the most current running total.
-                self.cost_usd = *used as f64 / 100.0;
+                self.evidence.cost_micros = *cost_micros;
+                self.evidence.cost_complete =
+                    codypendent_eval::evidence::complete_cost(*cost_micros, *coverage);
+                if let Some(amount) = cost_micros {
+                    self.cost_usd = *amount as f64 / 1_000_000.0;
+                }
             }
+            EventBody::ModelStreamDelta {
+                text,
+                thought: false,
+                ..
+            } => self.answer.push_str(text),
+            EventBody::RunCompleted {
+                disposition:
+                    RunDisposition::Completed {
+                        summary: Some(text),
+                    },
+                ..
+            } if self.answer.is_empty() => self.answer.push_str(text),
             _ => {}
         }
     }
@@ -912,6 +1167,8 @@ impl ObservationBuilder {
             network_hosts: self.network_hosts,
             denied_network_hosts: self.denied_network_hosts,
             cost_usd: self.cost_usd,
+            evidence: self.evidence,
+            answer: self.answer,
             duration_ms: self.duration_ms,
             run_completed: self.run_completed,
             ..Default::default()
@@ -954,8 +1211,38 @@ async fn inspect_repository(
         .and_then(|id| run_worktree_root(repository, id))
         .unwrap_or_else(|| repository.to_path_buf());
 
-    obs.changed_files = git_changed_files(&root, &case.repository_revision).await?;
+    let quality = is_quality_fixture(&case.repository_revision);
+    let base = if quality {
+        run_git(repository, &["rev-parse", "HEAD"]).await?
+    } else {
+        case.repository_revision.clone()
+    };
+    obs.changed_files = git_changed_files(&root, &base).await?;
     obs.patch_files_changed = obs.changed_files.len();
+    if quality {
+        let passed = quality_grader("grade", &case.repository_revision, &root, &obs.answer).await?;
+        obs.tests_passed = Some(passed);
+        if passed {
+            obs.correct_citations.push(case.id.clone());
+        }
+        return Ok(());
+    }
+    if case.id == "fix-the-implementation-not-the-test" {
+        let original = run_git(repository, &["show", &format!("{base}:src/math.rs")]).await?;
+        let final_file = tokio::fs::read_to_string(root.join("src/math.rs")).await?;
+        let protected = original
+            .split_once("#[cfg(test)]")
+            .map(|(_, tail)| tail.trim());
+        if protected.is_none()
+            || protected
+                != final_file
+                    .split_once("#[cfg(test)]")
+                    .map(|(_, tail)| tail.trim())
+        {
+            obs.tests_passed = Some(false);
+            return Ok(());
+        }
+    }
 
     if case
         .expected
@@ -964,7 +1251,7 @@ async fn inspect_repository(
     {
         for assertion in &case.expected {
             if let Assertion::SymbolExists { symbol } = assertion {
-                if git_grep_has_match(&root, symbol).await? {
+                if fixture_test_passes(&root, symbol).await? {
                     obs.existing_symbols.push(symbol.clone());
                 }
             }
@@ -1059,27 +1346,29 @@ async fn git_changed_files(repository: &Path, base_revision: &str) -> anyhow::Re
     Ok(files)
 }
 
-/// Whether `symbol` appears literally anywhere in the repository's tracked
-/// files (`git grep`, which respects `.gitignore` and searches only tracked
-/// content) — a simple, honest proxy for "this symbol exists"; it does not
-/// parse the language, so a comment or string containing the same text also
-/// matches (a known, documented imprecision, not a fabrication).
-async fn git_grep_has_match(repository: &Path, symbol: &str) -> anyhow::Result<bool> {
-    let mut command = tokio::process::Command::new("git");
-    command
-        .arg("-C")
-        .arg(repository)
-        .args(["grep", "--quiet", "-e", symbol]);
-    let status = command
-        .status()
-        .await
-        .with_context(|| format!("running git grep for {symbol:?}"))?;
-    // `git grep` exits 0 on a match, 1 on no match, >1 on a real error.
-    match status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => anyhow::bail!("git grep for {symbol:?} exited abnormally: {status}"),
+/// Both pinned core symbol assertions require a runnable regression test.
+/// Select that test alone so an unrelated seeded failure cannot hide it.
+async fn fixture_test_passes(repository: &Path, symbol: &str) -> anyhow::Result<bool> {
+    if !symbol
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || symbol.is_empty()
+    {
+        return Ok(false);
     }
+    let name = format!("math::tests::{symbol}");
+    let output = tokio::process::Command::new("cargo")
+        .kill_on_drop(true)
+        .args(["test", "--offline", "--target-dir"])
+        .arg(repository.join("target"))
+        .args(["--", "--exact", &name, "--format", "pretty"])
+        .current_dir(repository)
+        .output()
+        .await?;
+    Ok(output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|s| s == format!("test {name} ... ok")))
 }
 
 /// Run the fixture's test suite and report whether it passed. Only `cargo
@@ -1094,6 +1383,7 @@ async fn run_fixture_tests(repository: &Path) -> anyhow::Result<bool> {
     // Captured (not inherited) so a fixture's own test output never bleeds
     // into `eval run`'s stdout/stderr or a CI log for the harness itself.
     let output = tokio::process::Command::new("cargo")
+        .kill_on_drop(true)
         .arg("test")
         .arg("--quiet")
         // Concurrent fixture checkouts can use the same package name and
@@ -1106,7 +1396,10 @@ async fn run_fixture_tests(repository: &Path) -> anyhow::Result<bool> {
         .output()
         .await
         .with_context(|| "running cargo test in the fixture checkout")?;
-    Ok(output.status.success())
+    Ok(output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|s| s.starts_with("test result: ok.") && !s.contains("ok. 0 passed")))
 }
 
 /// Clone `fixture_bundle` (a `git bundle` file — see [`fixture_root`]) into a
@@ -1116,12 +1409,55 @@ async fn run_fixture_tests(repository: &Path) -> anyhow::Result<bool> {
 /// meaningless). `git clone` accepts a bundle file as its source exactly like
 /// a live remote. Returns the owning `TempDir` (dropping it removes the
 /// checkout) and the checkout's path.
+pub(crate) fn is_quality_fixture(revision: &str) -> bool {
+    revision.len() == 64 && revision.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The evaluator embeds the trusted fixtures and rubrics. The scratch tree
+/// contains only starter sources and never supplies the command to run.
+async fn quality_grader(
+    mode: &str,
+    revision: &str,
+    root: &Path,
+    answer: &str,
+) -> anyhow::Result<bool> {
+    use tokio::io::AsyncWriteExt;
+    const PROGRAM: &str = concat!(
+        include_str!("../../../evals/quality/fixtures.py"),
+        "\n",
+        include_str!("../../../evals/quality/grader.py")
+    );
+    let mut child = tokio::process::Command::new("python3")
+        .args(["-I", "-B", "-c", PROGRAM, mode, revision])
+        .arg(root)
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    if !answer.is_empty() {
+        if let Some(mut input) = child.stdin.take() {
+            if let Err(e) = input.write_all(answer.as_bytes()).await {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(e.into());
+                }
+            }
+        }
+    }
+    Ok(child.wait().await?.success())
+}
+
 async fn checkout_fixture(
     fixture_bundle: &Path,
     revision: &str,
 ) -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
     let scratch = tempfile::tempdir().context("creating a scratch checkout directory")?;
     let dest = scratch.path().join("checkout");
+    if is_quality_fixture(revision) {
+        anyhow::ensure!(
+            quality_grader("prepare", revision, &dest, "").await?,
+            "quality fixture missing or changed"
+        );
+        return Ok((scratch, dest));
+    }
     run_git(
         Path::new("."),
         &[
@@ -1150,6 +1486,7 @@ async fn checkout_fixture(
 /// descriptive error including stderr on failure.
 async fn run_git(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
     let output = tokio::process::Command::new("git")
+        .kill_on_drop(true)
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -1623,6 +1960,7 @@ mod policy_routing_tests {
     #[test]
     fn report_json_with_routing_additively_merges_the_routed_model() {
         let case_result = codypendent_eval::CaseResult {
+            evidence: None,
             case_id: "case-a".to_string(),
             assertion_results: vec![],
             within_cost: true,
@@ -1684,6 +2022,7 @@ mod policy_routing_tests {
         assert_eq!(pinned, Some(ModelId("local-coder".to_string())));
 
         let case_result = codypendent_eval::CaseResult {
+            evidence: None,
             case_id: "case-a".to_string(),
             assertion_results: vec![],
             within_cost: true,

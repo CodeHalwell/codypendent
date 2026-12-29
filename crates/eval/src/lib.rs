@@ -33,6 +33,7 @@
 pub mod case;
 pub mod cluster;
 pub mod db;
+pub mod evidence;
 pub mod experiment;
 pub mod grade;
 pub mod observation;

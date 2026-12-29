@@ -10,18 +10,29 @@ use super::ToolError;
 #[cfg(unix)]
 mod inventory;
 
+/// Query an authorised checkout using the same inventory and limits as graph.project.
+pub async fn read_project_graph(
+    worktree: &Path,
+    scope: &PathScope,
+    args: Value,
+) -> Result<String, ToolError> {
+    let query = ProjectGraph::parse(&args, worktree).map_err(anyhow::Error::msg)?;
+    ProjectGraph::execute(query, worktree, scope).await
+}
+
 pub(crate) struct ProjectGraph;
 
 impl ProjectGraph {
     pub(crate) const NAME: &'static str = "graph.project";
-    pub(crate) const DESCRIPTION: &'static str = "Map the current worktree. Start with {} for the layout or {\"view\":\"files\"} for a file list. Add filters after seeing real paths. Use files to locate tests, manifests and entry points, then relationships with one exact file for source evidence. Follow next_offset for more results. Coverage describes limits and excluded files.";
+    pub(crate) const DESCRIPTION: &'static str = "Map the current worktree. To locate behaviour by intent, pass view=discover and query, then inspect ranked symbols, callers and possible tests. Start with {} for the layout or {\"view\":\"files\"} for a file list. Add filters after seeing real paths. Use files to locate tests, manifests and entry points, then relationships with one exact file for source evidence. Follow next_offset for more results. Coverage describes limits and excluded files.";
 
     pub(crate) fn schema() -> Value {
         json!({"type":"object","additionalProperties":false,"properties":{
-            "view":{"type":"string","enum":["overview","files","relationships"],"description":"Defaults to overview."},
+            "view":{"type":"string","enum":["overview","files","relationships","discover","symbols","references","dependencies","diagnostics","search"],"description":"Default overview. For revision-pinned code intelligence use symbols (query by name), references (query by qualified_name from symbols for call sites), dependencies (optional query by file for outgoing calls to other files), diagnostics (first syntax error per file), or search (query by intent). These five views support path and limit, without role or offset."},
+            "at":{"type":"string","description":"Optional revision or scan.snapshot returned by discover or a code intelligence view. Reuse the same path scope. Fails if the indexed content changed."},
             "path":{"type":"string","description":"Omit for the whole checkout. For a file, copy its checkout-relative path from the objective or a tool result. Use view=relationships for import targets and source lines."},
             "role":{"type":"string","description":"Optional path-role filter; omit for all roles.","enum":["manifest","source","test","entrypoint","documentation","configuration","build","ci","migration","asset","other"]},
-            "query":{"type":"string","description":"Optional case-insensitive literal substring. In overview/files it matches paths; in relationships it matches edge fields. Omit for all entries."},
+            "query":{"type":"string","description":"For discover use a phrase, symbol, path#symbol, or caller -> callee for the shortest resolved call chain up to 8 hops. For symbols, references, dependencies and search see view. Otherwise an optional case-insensitive literal substring. In overview/files it matches paths; in relationships it matches edge fields. Omit for all entries."},
             "scan_after":{"type":"string","description":"For files only: after paging a partial scan, pass scan.next_scan_after with offset 0 to continue."},
             "offset":{"type":"integer","minimum":0,"description":"Use next_offset to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum entries, default 20."}
@@ -60,6 +71,60 @@ impl ProjectGraph {
         {
             request.path = Some(Self::checkout_relative(raw, checkout)?);
         }
+        Self::normalise_paths(&mut request)?;
+        if request.at.is_some() && !request.view.uses_index() {
+            return Err("graph.project at requires discover or a code intelligence view".into());
+        }
+        if request
+            .at
+            .as_ref()
+            .is_some_and(|s| s.is_empty() || s.len() > 128)
+        {
+            return Err("graph.project at requires a revision from the previous result".into());
+        }
+        if request.view.uses_index() && request.view != ProjectGraphView::Discover {
+            if request.role.is_some() || request.offset != 0 {
+                return Err("Use path and limit to narrow code intelligence queries".into());
+            }
+            let text = request.query.as_deref().unwrap_or("");
+            if matches!(
+                request.view,
+                ProjectGraphView::References | ProjectGraphView::Search
+            ) && text.trim().is_empty()
+            {
+                return Err("graph.project references and search require a query".into());
+            }
+            if request.view == ProjectGraphView::Diagnostics && request.query.is_some() {
+                return Err("Use path to filter diagnostics".into());
+            }
+            if text.len() > 1024 {
+                return Err("Code intelligence queries are limited to 1024 bytes".into());
+            }
+        }
+        if request.view == ProjectGraphView::Discover {
+            let text = request.query.as_deref().unwrap_or("").trim();
+            if text.is_empty() || text.len() > 512 {
+                return Err("graph.project discover needs a query of 1–512 bytes".into());
+            }
+        }
+        if request.scan_after.is_some() && request.view != ProjectGraphView::Files {
+            return Err("graph.project scan_after is only available for the files view".into());
+        }
+        if matches!(request.view, ProjectGraphView::Relationships)
+            && request.path.as_deref().is_none_or(|p| p == ".")
+        {
+            return Err(
+                "graph.project relationships requires the exact repository-relative path of a file"
+                    .into(),
+            );
+        }
+        if !(1..=100).contains(&request.limit) {
+            return Err("graph.project limit must be between 1 and 100".into());
+        }
+        Ok(request)
+    }
+
+    fn normalise_paths(request: &mut ProjectGraphQuery) -> Result<(), String> {
         for item in [&mut request.path, &mut request.scan_after]
             .into_iter()
             .flatten()
@@ -83,21 +148,7 @@ impl ProjectGraph {
                 cleaned.to_string_lossy().into_owned()
             };
         }
-        if request.scan_after.is_some() && request.view != ProjectGraphView::Files {
-            return Err("graph.project scan_after is only available for the files view".into());
-        }
-        if matches!(request.view, ProjectGraphView::Relationships)
-            && request.path.as_deref().is_none_or(|p| p == ".")
-        {
-            return Err(
-                "graph.project relationships requires the exact repository-relative path of a file"
-                    .into(),
-            );
-        }
-        if !(1..=100).contains(&request.limit) {
-            return Err("graph.project limit must be between 1 and 100".into());
-        }
-        Ok(request)
+        Ok(())
     }
 
     pub(crate) fn action(

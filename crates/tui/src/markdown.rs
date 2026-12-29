@@ -53,6 +53,7 @@ pub enum SpanRole {
     TableHeader,
     TableCell,
     TableRule,
+    CodeLabel,
     CodePlain,
     CodeToken(SyntaxRole),
 }
@@ -125,9 +126,9 @@ pub fn parse(text: &str, width: usize) -> Vec<RichLine> {
 /// Width of a thematic break's rule (cosmetic; the Paragraph does not stretch it).
 const RULE_WIDTH: usize = 24;
 
-/// The columns every rendered line spends on its left rail (`"▌ "` / `"  "`),
-/// which a table's own columns do not get to use.
-const GUTTER_WIDTH: usize = 2;
+/// Keep the same two columns of whitespace in streaming and formatted replies.
+pub(crate) const REPLY_INDENT: &str = "  ";
+const GUTTER_WIDTH: usize = REPLY_INDENT.len();
 
 /// The table budget used when the caller has no measured pane yet.
 const DEFAULT_TABLE_WIDTH: usize = 100;
@@ -150,7 +151,7 @@ struct Builder {
     lines: Vec<RichLine>,
     cur: Vec<RichSpan>,
     cur_links: Vec<LinkAnnotation>,
-    produced_line: bool, // false until the first line is pushed (gutter "▌ " vs "  ")
+    produced_line: bool,
     pending_blank: bool, // a block ended; the next line separates itself from it
     heading: Option<u8>,
     strong: usize,
@@ -204,7 +205,7 @@ impl Builder {
     }
 
     /// Push accumulated inline spans as one logical line, prefixed with the left
-    /// rail and (inside a quote) the "▏ " bar. Empty lines are dropped.
+    /// indent and (inside a quote) the "▏ " bar. Empty lines are dropped.
     fn flush(&mut self) {
         if self.cur.is_empty() {
             return;
@@ -225,18 +226,17 @@ impl Builder {
         if std::mem::take(&mut self.pending_blank) && self.produced_line {
             self.lines.push(RichLine {
                 spans: vec![RichSpan {
-                    text: "  ".to_string(),
+                    text: REPLY_INDENT.to_string(),
                     role: SpanRole::Gutter,
                 }],
                 links: Vec::new(),
             });
         }
-        let gutter = if self.produced_line { "  " } else { "▌ " };
         self.produced_line = true;
-        let mut gutter_len = gutter.len();
+        let mut gutter_len = REPLY_INDENT.len();
         let mut spans = Vec::with_capacity(body.len() + 2);
         spans.push(RichSpan {
-            text: gutter.to_string(),
+            text: REPLY_INDENT.to_string(),
             role: SpanRole::Gutter,
         });
         if self.blockquote > 0 {
@@ -474,7 +474,31 @@ impl Builder {
 
     /// Fenced code → per-language highlighted lines, re-wrapped with the gutter.
     fn emit_code(&mut self, lang: &str, code: &str) {
-        for rl in highlight(lang, code) {
+        if !code.is_empty() {
+            let label = match lang.to_ascii_lowercase().as_str() {
+                "bash" | "sh" | "shell" | "zsh" | "fish" => "Shell",
+                "py" | "python" => "Python",
+                "js" | "javascript" => "JavaScript",
+                "ts" | "typescript" => "TypeScript",
+                "rs" | "rust" => "Rust",
+                "json" => "JSON",
+                _ => "Code",
+            };
+            self.push_line(
+                vec![RichSpan {
+                    text: label.into(),
+                    role: SpanRole::CodeLabel,
+                }],
+                Vec::new(),
+            );
+        }
+        for mut rl in highlight(lang, code) {
+            if rl.spans.is_empty() {
+                rl.spans.push(RichSpan {
+                    text: String::new(),
+                    role: SpanRole::CodePlain,
+                });
+            }
             self.push_line(rl.spans, rl.links);
         }
     }
@@ -813,7 +837,7 @@ mod tests {
         let line = RichLine {
             spans: vec![
                 RichSpan {
-                    text: "▌ ".into(),
+                    text: "  ".into(),
                     role: SpanRole::Gutter,
                 },
                 RichSpan {
@@ -833,7 +857,6 @@ mod tests {
         assert_eq!(line, line.clone());
     }
 
-    // Every line starts with the left rail: "▌ " on the message's first line, "  " after.
     fn body_roles(line: &RichLine) -> Vec<SpanRole> {
         line.spans.iter().skip(1).map(|s| s.role).collect() // skip the Gutter span
     }
@@ -843,7 +866,7 @@ mod tests {
         let lines = parse("## Title", TEST_WIDTH);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].spans[0].role, SpanRole::Gutter);
-        assert_eq!(lines[0].spans[0].text, "▌ ");
+        assert_eq!(lines[0].spans[0].text, "  ");
         assert!(body_roles(&lines[0])
             .iter()
             .all(|r| *r == SpanRole::Heading(2)));
@@ -899,6 +922,26 @@ mod tests {
             .spans
             .iter()
             .any(|s| s.text.contains("https://zed.dev")));
+    }
+
+    #[test]
+    fn shell_label_is_separate_from_the_command_and_its_indentation() {
+        let lines = parse(
+            "```bash\nuv run adapt tui result.json \\\n  --checkpoint trials.jsonl\n```",
+            TEST_WIDTH,
+        );
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].spans[1].role, SpanRole::CodeLabel);
+        assert_eq!(lines[0].spans[1].text, "Shell");
+        let body = |line: &RichLine| {
+            line.spans
+                .iter()
+                .skip(1)
+                .map(|s| s.text.as_str())
+                .collect::<String>()
+        };
+        assert_eq!(body(&lines[1]), "uv run adapt tui result.json \\");
+        assert_eq!(body(&lines[2]), "  --checkpoint trials.jsonl");
     }
 
     #[test]

@@ -641,6 +641,7 @@ async fn a_stranger_cannot_publish_another_principals_document() {
                 client_id,
                 Payload::Command(command(
                     CommandBody::PublishDocument {
+                        repository: None,
                         document_id,
                         target: codypendent_protocol::document::PublishTarget::RepositoryFile {
                             path: "docs/attacker-chose-this.md".to_string(),

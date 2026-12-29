@@ -92,7 +92,10 @@ use crate::routing::{
 use crate::scan;
 #[path = "executor_graph.rs"]
 mod graph_readiness;
-use crate::session_history::{context_turn, continuation_prior, CONTEXT_PSEUDO_TOOL};
+mod native_reads;
+mod quantity_check;
+mod subscription_checks;
+use crate::session_history::{context_turn, load_prior, CONTEXT_PSEUDO_TOOL};
 use crate::workflow_exec::{build_workflow_host, AgentLoopNodeExecutor, WorkflowRunCancellations};
 use crate::workflows::{AssemblyWorkflowQuery, WorkflowConductorHost, WorkflowRunReader};
 
@@ -151,13 +154,6 @@ impl codypendent_daemon::auto_review::AutoReviewer for RoutedAutoReviewer {
 /// see [`crate::session_history::session_transcript`].
 const VERBATIM_RUNS: usize = 3;
 const MAX_ACP_PATCH_BYTES: usize = 64 * 1024 * 1024;
-
-/// The one-line marker a continuation's trace opens with, in place of the full
-/// `=== CONTEXT` repo-map manifest a first run emits: on a follow-up the shared
-/// context already rides in the seeded transcript, so re-mapping the repository
-/// every message would only re-pay tokens for nothing (continuous-session plan,
-/// Task 4).
-const CONTINUATION_CONTEXT_NOTE: &str = "context carried from the conversation";
 
 /// A daemon restart loses the in-memory transcript position inside the current
 /// run. Once any tool reached `ToolStarted`, re-driving from the objective could
@@ -439,6 +435,14 @@ pub struct RuntimeExecutor {
 }
 
 impl RuntimeExecutor {
+    async fn evaluation_session(&self, session: SessionId) -> bool {
+        sqlx::query_scalar::<_, bool>("SELECT evaluation FROM sessions WHERE id=?")
+            .bind(session.to_string())
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(true)
+    }
+
     /// Build an executor over the daemon's pool + paths, minting the shared
     /// fan-out + approval broker the server binds to via [`Self::collaborators`].
     /// `startup_repository` identifies the daemon's fallback checkout.
@@ -966,18 +970,25 @@ impl RuntimeExecutor {
     /// an operator meant to narrow, or silently drop the widening they wrote
     /// a global `pytest` line to get, reproducing the exact honesty gap this
     /// wiring closes.
-    fn load_run_policy(&self, repository: &Path) -> Result<PolicyEngine, String> {
+    fn base_run_policy(&self, repository: &Path) -> Result<PolicyEngine, String> {
         let repo_policy = repository.join(".codypendent").join("policy.toml");
         let global_policy = self.paths.global_policy_path();
-        let mut policy = PolicyEngine::load(Some(&repo_policy), Some(&global_policy))
-            .map_err(|e| format!("policy configuration error: {e}"))?;
+        PolicyEngine::load(Some(&repo_policy), Some(&global_policy))
+            .map_err(|e| format!("policy configuration error: {e}"))
+    }
+
+    fn load_run_policy(&self, repository: &Path) -> Result<PolicyEngine, String> {
+        Ok(self.with_run_endpoints(self.base_run_policy(repository)?))
+    }
+
+    fn with_run_endpoints(&self, mut policy: PolicyEngine) -> PolicyEngine {
         if self.github.is_some() {
             policy = policy.admitting_network([GITHUB_API_ENDPOINT.to_string()]);
         }
         if self.search.is_some() {
             policy = policy.admitting_network([TAVILY_API_ENDPOINT.to_string()]);
         }
-        Ok(policy)
+        policy
     }
 
     /// The pool-erased journal shares the run's managed processes.
@@ -1075,16 +1086,66 @@ impl RuntimeExecutor {
         token: CancellationToken,
     ) -> Result<(), RunFailure> {
         let (registry, policy) = self.load_registry()?;
+        if let Some(vote) = crate::model_feedback::feedback_vote(&launch.objective) {
+            let reply = crate::model_feedback::record_vote(
+                &self.pool,
+                &self.paths.data_dir,
+                &registry,
+                launch.session_id,
+                launch.run_id,
+                vote,
+            )
+            .await
+            .map_err(|error| format!("Could not save model feedback: {error}"))?;
+            self.emit_note(launch.session_id, launch.run_id, reply.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            return self
+                .finish_acp_run(
+                    launch,
+                    &ModelId("feedback".into()),
+                    &Actor::System,
+                    None,
+                    AcpRunCompletion {
+                        state: RunState::Completed,
+                        disposition: RunDisposition::Completed {
+                            summary: Some(reply.clone()),
+                        },
+                        summary: Some(reply),
+                        changed_files: Vec::new(),
+                    },
+                )
+                .await
+                .map_err(RunFailure::from);
+        }
         let registry = registry.with_hosted_session(launch.session_id);
         let hosted_auto = is_hosted_auto(launch);
         let hosted_critique = is_hosted_critique(launch);
         let hosted_only = hosted_auto || hosted_critique;
         let mut stronger = None;
+        let mut acp_fallback = None;
         let mut critic = None;
         // The routed model AND the measured price the router chose it with
         // (outcome 20): the price is the only MEASURED rate in the product, it
         // reaches this frame and nowhere else, and it used to be dropped here —
         // which is why `runs.cost_micros` was NULL for every agent run.
+        let route_input = || {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let instructions = codypendent_runtime::instructions::discover_instructions(
+                &launch.repository,
+                home.as_deref(),
+            );
+            codypendent_runtime::agent::request_plan::seed_tokens(
+                launch.mode,
+                &launch.objective,
+                &reconstructed_prior,
+                instructions.as_deref(),
+                &launch.repository,
+            )
+            .saturating_add(codypendent_runtime::agent::estimate_context_tokens(
+                &convert_launch_prior(&launch.prior),
+            ) as u64)
+        };
         let (model_id, price_per_1k_usd, routed_selection) = match &launch.model {
             Some(_) if hosted_critique => {
                 if launch.mode != AgentMode::Build {
@@ -1127,15 +1188,23 @@ impl RuntimeExecutor {
                     .routing
                     .hosted_auto(&launch.objective)
                     .map_err(|error| error.to_string())?
-                    .choose(
+                    .select(
+                        &self.paths.data_dir,
                         &registry,
                         classify_difficulty(launch.mode, &launch.objective),
+                        Some(launch.run_id),
+                        &codypendent_runtime::subscription_health::scope(
+                            &launch.repository,
+                            &launch.objective,
+                            classify_difficulty(launch.mode, &launch.objective).task,
+                        ),
                     )
                     .await?;
                 self.emit_note(launch.session_id, launch.run_id, choice.note)
                     .await
                     .map_err(|error| format!("could not record hosted model selection: {error}"))?;
                 stronger = choice.retry.filter(|_| launch.mode == AgentMode::Build);
+                acp_fallback = choice.acp_fallback;
                 (choice.model, None, None)
             }
             // A model PINNED by the operator via the `/model` picker (STEP MP2):
@@ -1160,7 +1229,7 @@ impl RuntimeExecutor {
                         launch.mode,
                         "agent",
                         &launch.objective,
-                        estimate_input_tokens(&launch.objective),
+                        route_input(),
                         run_classification,
                         pinned,
                     )
@@ -1178,7 +1247,22 @@ impl RuntimeExecutor {
                 })?;
                 // A pin bypasses routing, so no measured price exists for it.
                 // Unmeasured price ⇒ unmeasured cost, never a fabricated zero.
-                (pinned.clone(), None, None)
+                let price = if let Some(cfg) = registry.get(pinned) {
+                    codypendent_daemon::model_profiles::ModelProfileStore::new()
+                        .get(&self.pool, pinned, &cfg.base_url)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|p| {
+                            crate::routing::measured_price(
+                                p.location,
+                                p.performance.cost_per_1k_tokens_usd,
+                            )
+                        })
+                } else {
+                    None
+                };
+                (pinned.clone(), price, None)
             }
             // No pin: the Phase-7 routing seam (STEP 7.2/7.3), DEFAULT OFF. When
             // routing is enabled the router picks the model from the measured
@@ -1196,7 +1280,7 @@ impl RuntimeExecutor {
                         launch.mode,
                         "agent",
                         &launch.objective,
-                        estimate_input_tokens(&launch.objective),
+                        route_input(),
                         run_classification,
                     )
                     .await
@@ -1241,12 +1325,14 @@ impl RuntimeExecutor {
         info!(run_id = %launch.run_id, model = %model_id, "resolved model; executing run");
         let approvals = self.approval_broker(launch, &registry, &token).await?;
 
-        if let Some(agent_id) = registry.acp_agent_id(&model_id) {
+        if let Some(route) = AcpRoute::resolve(&registry, &model_id) {
             return self
                 .execute_acp(
                     launch,
-                    &model_id,
-                    agent_id,
+                    route,
+                    acp_fallback
+                        .as_ref()
+                        .and_then(|id| AcpRoute::resolve(&registry, id)),
                     reconstructed_prior,
                     token,
                     approvals,
@@ -1256,21 +1342,20 @@ impl RuntimeExecutor {
         }
 
         let config = registry.get(&model_id);
-        let model_feedback = config.map(|cfg| {
+        let evaluation = self.evaluation_session(launch.session_id).await;
+        let model_feedback = config.filter(|_| !evaluation).map(|cfg| {
             crate::model_feedback::LibraryFeedback::for_model(&self.paths.data_dir, cfg)
         });
+        let extras =
+            load_model_extras(&self.paths.data_dir.join("models.toml")).unwrap_or_else(|error| {
+                warn!(%error, "could not load harness profile");
+                ModelExtras::default()
+            });
         let profile = if hosted_only {
             HarnessProfile::HOSTED_AUTO
         } else {
             config
-                .map(|cfg| {
-                    let extras = load_model_extras(&self.paths.data_dir.join("models.toml"))
-                        .unwrap_or_else(|error| {
-                            warn!(%error, "could not load harness profile");
-                            ModelExtras::default()
-                        });
-                    extras.harness_profile(cfg)
-                })
+                .map(|cfg| extras.harness_profile(cfg))
                 .unwrap_or_default()
         };
         let driver = FrameworkModelDriver::from_registry(&registry, model_id)
@@ -1305,6 +1390,10 @@ impl RuntimeExecutor {
         };
 
         let policy = self.load_run_policy(&launch.repository)?;
+        let baseline_scope = policy.file_read_scope(&codypendent_daemon::policy::EvalContext::new(
+            &launch.repository,
+            &launch.repository,
+        ));
 
         let mut runtime = FrameworkAgentRuntime::new(
             registry,
@@ -1362,9 +1451,21 @@ impl RuntimeExecutor {
             // Outcome 11: the writeback that fills `performance.task_class_success`.
             // Unconditional like the reads above — the store no-ops for a model
             // with no benched profile, so an unbenched deployment is unaffected.
-            .with_routing_outcomes(Arc::new(crate::routing_outcomes::PoolRoutingOutcomes::new(
-                self.pool.clone(),
-            )));
+            .with_routing_outcomes(Arc::new(
+                crate::routing_outcomes::PoolRoutingOutcomes::new(self.pool.clone()).for_launch(
+                    launch.model.clone(),
+                    routed_selection
+                        .as_ref()
+                        .map(|r| r.decision.policy_key.clone())
+                        .unwrap_or_else(|| {
+                            if launch.model.is_some() {
+                                "requested".into()
+                            } else {
+                                "default".into()
+                            }
+                        }),
+                ),
+            ));
         // The `docs.*` tools (rubric #4): always wired — this daemon always has
         // the knowledge fabric. What an agent may actually do to a document is
         // bounded by the document's collaboration mode inside the channel, not
@@ -1422,26 +1523,28 @@ impl RuntimeExecutor {
 
         // Continuations bind their saved checkout even in a read-only mode.
         let manager = WorktreeManager::new();
-        let binding = bind_run_worktree(
+        let mut binding = bind_worktree_with_baseline(
             &self.pool,
             &self.artifacts(),
             &manager,
             launch.run_id,
             run_writes_to_worktree(launch.mode),
             &launch.repository,
+            Some((&self.paths.data_dir, &baseline_scope)),
         )
         .await?;
+        let baseline_note = binding.baseline_note.take();
 
         // The agent operates ENTIRELY within its bound tree: the policy read/search
         // root (`$REPOSITORY`) and the write root (`$WORKTREE`) are BOTH that tree,
         // so a write and its read-back hit the same directory (read-your-writes).
         // For an isolated run that tree is the worktree (a full checkout at HEAD,
         // outside the repository, so `$REPOSITORY` = the repo would NOT cover it);
-        // for a read-only run it is the repository root. Repository IDENTITY (the
+        // a first read-only run keeps the repository root. Repository IDENTITY (the
         // code graph, curated memories, and the GitHub target) stays the run's
         // repository `R`, resolved separately — in `spawn_run`'s scan and in the
         // GitHub resolution below — never conflated with this policy read root.
-        let is_writing_run = binding.lease.is_some();
+        let is_writing_run = run_writes_to_worktree(launch.mode);
         let operating_tree = binding.worktree.clone();
         let guard = WorktreeReleaseGuard::arm(
             self.pool.clone(),
@@ -1451,6 +1554,18 @@ impl RuntimeExecutor {
             binding,
         );
 
+        if let Some(text) = baseline_note {
+            self.emit_note(launch.session_id, launch.run_id, text)
+                .await
+                .map_err(|error| format!("could not record workspace baseline: {error}"))?;
+        }
+        codypendent_daemon::editor_launch::validate_tree(
+            &self.pool,
+            launch.run_id,
+            &operating_tree,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         if is_writing_run {
             codypendent_daemon::checkpoints::record_checkpoint(
                 &self.pool,
@@ -1480,7 +1595,29 @@ impl RuntimeExecutor {
             operating_tree.clone(),
         )
         .with_instructions(instructions.clone());
+        if is_writing_run {
+            ctx.review_base = Some(
+                codypendent_daemon::worktrees::launch_review_tree(
+                    &self.pool,
+                    launch.run_id,
+                    &operating_tree,
+                )
+                .await
+                .map_err(|error| format!("could not resolve launch review tree: {error}"))?,
+            );
+        }
+        crate::continuation_workspace::test_sources::prepare(
+            &self.pool,
+            &self.artifacts(),
+            &runtime,
+            &mut ctx,
+        )
+        .await;
         ctx.harness_profile = profile;
+        attach_execution_profile(&self.pool, &driver, &mut ctx, &extras).await;
+        if let Some(stronger) = stronger_driver.as_ref() {
+            attach_execution_profile(&self.pool, stronger, &mut ctx, &extras).await;
+        }
         ctx.model_feedback = model_feedback;
         let stronger_driver =
             stronger_driver.map(|driver| driver.with_instructions(instructions.clone()));
@@ -1598,6 +1735,20 @@ impl RuntimeExecutor {
         result
     }
 
+    /// Restrict run-scoped checks to the indexed launch boundary. Old or
+    /// partial ledgers with no RunStarted event still get the full check.
+    async fn events_since_launch(
+        &self,
+        session: SessionId,
+        run: RunId,
+    ) -> anyhow::Result<Vec<codypendent_protocol::SessionEvent>> {
+        let after = ledger::run_started_sequence(&self.pool, session, run)
+            .await?
+            .unwrap_or(1)
+            .saturating_sub(1);
+        ledger::load_events_between(&self.pool, session, after, u64::MAX).await
+    }
+
     async fn check_hosted_reservation(
         &self,
         launch: &RunLaunch,
@@ -1605,7 +1756,8 @@ impl RuntimeExecutor {
         route: &str,
         interrupted: &str,
     ) -> Result<(), RunFailure> {
-        let events = ledger::load_events(&self.pool, launch.session_id)
+        let events = self
+            .events_since_launch(launch.session_id, launch.run_id)
             .await
             .map_err(|error| format!("could not check {route} history: {error}"))?;
         if events.iter().any(|event| matches!(
@@ -1697,12 +1849,14 @@ impl RuntimeExecutor {
     async fn execute_acp(
         &self,
         launch: &RunLaunch,
-        model_id: &ModelId,
-        registry_agent_id: &str,
+        route: AcpRoute<'_>,
+        fallback: Option<AcpRoute<'_>>,
         reconstructed_prior: Vec<TurnItem>,
         token: CancellationToken,
         approvals: ApprovalBroker,
     ) -> Result<(), String> {
+        let model_id = route.id;
+        let registry_agent_id = route.coordinate;
         let run_actor = Actor::Agent {
             agent_id: AgentId::new(),
             run_id: launch.run_id,
@@ -1722,17 +1876,24 @@ impl RuntimeExecutor {
             }
         };
 
+        let policy = self.base_run_policy(&launch.repository)?;
+        let baseline_scope = policy.file_read_scope(&codypendent_daemon::policy::EvalContext::new(
+            &launch.repository,
+            &launch.repository,
+        ));
         let manager = WorktreeManager::new();
-        let binding = bind_run_worktree(
+        let mut binding = bind_worktree_with_baseline(
             &self.pool,
             &self.artifacts(),
             &manager,
             launch.run_id,
             run_writes_to_worktree(launch.mode),
             &launch.repository,
+            Some((&self.paths.data_dir, &baseline_scope)),
         )
         .await?;
-        let is_writing_run = binding.lease.is_some();
+        let baseline_note = binding.baseline_note.take();
+        let is_writing_run = run_writes_to_worktree(launch.mode);
         let operating_tree = binding.worktree.clone();
         let guard = WorktreeReleaseGuard::arm(
             self.pool.clone(),
@@ -1742,6 +1903,18 @@ impl RuntimeExecutor {
             binding,
         );
 
+        if let Some(text) = baseline_note {
+            self.emit_note(launch.session_id, launch.run_id, text)
+                .await
+                .map_err(|error| format!("could not record workspace baseline: {error}"))?;
+        }
+        codypendent_daemon::editor_launch::validate_tree(
+            &self.pool,
+            launch.run_id,
+            &operating_tree,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         if is_writing_run {
             codypendent_daemon::checkpoints::record_checkpoint(
                 &self.pool,
@@ -1780,11 +1953,15 @@ impl RuntimeExecutor {
 
         let desktop = codypendent_runtime::desktop_tools::DesktopTools::resolve()?;
         let mut mcp_servers = forwardable_mcp_servers(&self.paths.global_mcp_path());
-        let desktop_mcp = {
+        let expected_policy = policy.policy_version().to_string();
+        let unique_desktop = !mcp_servers
+            .iter()
+            .any(|server| server.name.eq_ignore_ascii_case("codypendent-desktop"));
+        let (desktop_mcp, verification) = {
             let runtime = crate::artifact_access::attach(
                 FrameworkAgentRuntime::new(
                     ModelRegistry::new(Vec::new()),
-                    self.load_run_policy(&launch.repository)?,
+                    self.with_run_endpoints(policy),
                     approvals.clone(),
                     self.subscriptions.clone(),
                     self.journal(&approvals),
@@ -1826,7 +2003,7 @@ impl RuntimeExecutor {
                 self.pool.clone(),
                 self.subscriptions.clone(),
             )));
-            let context = RunContext::new(
+            let mut context = RunContext::new(
                 launch.session_id,
                 launch.run_id,
                 launch.objective.clone(),
@@ -1835,6 +2012,16 @@ impl RuntimeExecutor {
                 &operating_tree,
             )
             .with_repository_identity(launch.repository.to_string_lossy().into_owned());
+            crate::continuation_workspace::test_sources::prepare(
+                &self.pool,
+                &self.artifacts(),
+                &runtime,
+                &mut context,
+            )
+            .await;
+            let runtime = Arc::new(runtime);
+            let context = Arc::new(context);
+            let verification = subscription_checks::Requested::prepare(&runtime, &context).await;
             let server = codypendent_runtime::desktop_mcp::DesktopMcpServer::start(
                 runtime,
                 desktop.clone(),
@@ -1866,7 +2053,7 @@ impl RuntimeExecutor {
                     server.socket().to_string_lossy().into_owned(),
                 ],
             });
-            Some(server)
+            (Some(server), verification)
         };
         // The external agent inherits the same operator-declared MCP servers a
         // native run is offered, so delegating a run does not silently shrink
@@ -1876,6 +2063,11 @@ impl RuntimeExecutor {
         let process_scope = AcpProcessScope::default();
         let guard = guard.with_acp_process_scope(process_scope.clone());
         let mut session_options = AcpSessionOptions::for_agent(&launch_spec);
+        // Only the subscriptions tier of Hosted Auto can route to ACP. A
+        // manually pinned agent may deliberately use an API credential.
+        if is_hosted_auto(launch) {
+            session_options = session_options.subscription_only();
+        }
         session_options.mcp_servers = mcp_servers;
         session_options.process_scope = process_scope.clone();
         let connection = tokio::select! {
@@ -1909,10 +2101,39 @@ impl RuntimeExecutor {
         let mut client = connection.client;
         let recovered_model = connection.selected_model;
         launch_spec = connection.spec;
+        // The signed-in catalog is available only after the handshake. Resolve
+        // any same-tier fallback before prompting and attribute all feedback to
+        // the model which actually runs, including defaults on bare profiles.
+        let (model_id, registry_agent_id) = if let Some(other) = fallback.filter(|other| {
+            route.needs_fallback(other, |id| client.advertised_model_id(id).is_some())
+        }) {
+            self.emit_note(
+                launch.session_id,
+                launch.run_id,
+                format!(
+                    "Hosted Auto selected `{}` because this session does not offer `{model_id}`.",
+                    other.id
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            (other.id, other.coordinate)
+        } else {
+            (model_id, registry_agent_id)
+        };
         let effective_coordinate = recovered_model
-            .as_ref()
+            .as_deref()
+            .or_else(|| client.default_model(registry_agent_id))
             .map(|model| format!("{}#{model}", launch_spec.registry_id));
         let registry_agent_id = effective_coordinate.as_deref().unwrap_or(registry_agent_id);
+        let replacement_id = effective_coordinate
+            .as_ref()
+            .map(|id| ModelId(format!("acp/{id}")));
+        let model_id = replacement_id.as_ref().unwrap_or(model_id);
+        let mut run_actor = run_actor;
+        if let Actor::Agent { model, .. } = &mut run_actor {
+            model.clone_from(model_id);
+        }
         // A profile pinned to one of the agent's own models (`…#model`) selects
         // it for this session BEFORE the turn starts. A failure here is fatal:
         // silently running the agent's default model would attribute the run to
@@ -1941,11 +2162,81 @@ impl RuntimeExecutor {
 
         let mut prior = convert_launch_prior(&launch.prior);
         prior.extend(reconstructed_prior);
-        let mut objective = render_acp_prompt(&prior, &launch.objective);
+        let evaluation = self.evaluation_session(launch.session_id).await;
+        let learning = crate::model_feedback::SubscriptionLearning::new(
+            &self.paths.data_dir,
+            registry_agent_id,
+            classify_difficulty(launch.mode, &launch.objective).task,
+        );
+        let context_budget = {
+            use codypendent_runtime::subscription_health as health;
+            let data = self.paths.data_dir.clone();
+            let agent =
+                codypendent_integrations::acp_registry::agent_id_from_coordinate(registry_agent_id);
+            let model = agent_model_from_coordinate(registry_agent_id).unwrap_or_default();
+            let scope = health::scope(
+                &launch.repository,
+                &launch.objective,
+                classify_difficulty(launch.mode, &launch.objective).task,
+            );
+            let key = format!("{scope}:{agent}:{model}");
+            tokio::task::spawn_blocking(move || {
+                let previous = health::read(&data, &key).ok()?;
+                let age = chrono::Utc::now()
+                    .timestamp()
+                    .saturating_sub(previous.sampled_at);
+                if !(0..86400).contains(&age) {
+                    return None;
+                }
+                // A byte budget is a conservative estimate. Leave room for the
+                // adapter's instructions, tools and the next model response.
+                let (_, tokens) = previous.context?;
+                Some((tokens.saturating_mul(2).clamp(16384, 1024 * 1024)) as usize)
+            })
+            .await
+            .ok()
+            .flatten()
+        };
+        let mut objective = match context_budget {
+            Some(cap) => render_acp_prompt_with_budget(&prior, &launch.objective, cap),
+            None => render_acp_prompt(&prior, &launch.objective),
+        };
         if let Some(server) = &desktop_mcp {
             objective.push_str("\n\nCodypendent application instructions:\n");
             objective.push_str(server.instructions());
             objective.push_str(ACP_TOOL_EXECUTION_GUIDANCE);
+            let guidance = if evaluation {
+                String::new()
+            } else {
+                learning.guidance(launch.mode)
+            };
+            if !guidance.is_empty() {
+                objective.push('\n');
+                objective.push_str(&guidance);
+            }
+        }
+        if let Some(check) = &verification {
+            objective.push_str(&check.guidance());
+        }
+        // Ask runs can have no desktop tool server. Keep their answer checks
+        // independent of tool availability and never retry a submitted task.
+        let quantity = quantity_check::prepare(
+            launch.mode,
+            registry_agent_id,
+            &launch.objective,
+            &mut objective,
+        );
+        let started = std::time::Instant::now();
+        use codypendent_runtime::agent::RoutingOutcomeSink as _;
+        let attempts = crate::routing_outcomes::PoolRoutingOutcomes::new(self.pool.clone())
+            .for_launch(launch.model.clone(), "acp".to_owned());
+        let task_class =
+            codypendent_runtime::agent::classify_objective(launch.mode, &launch.objective).class;
+        if let Err(error) = attempts
+            .dispatch(launch.run_id, model_id, None, task_class, None)
+            .await
+        {
+            warn!(%error,"could not persist ACP dispatch");
         }
         let mut sink = AcpRunSink {
             pool: self.pool.clone(),
@@ -1957,7 +2248,17 @@ impl RuntimeExecutor {
             registry_agent_id: registry_agent_id.to_string(),
             cancellation: token.clone(),
             assistant_text: String::new(),
-            tools: Vec::new(),
+            verification,
+            native_reads: desktop_mcp
+                .as_ref()
+                .filter(|_| unique_desktop)
+                .map(|server| native_reads::NativeReads {
+                    tools: server.reads().clone(),
+                    policy: expected_policy,
+                }),
+            usage_dir: Some(self.paths.data_dir.clone()),
+            usage: Default::default(),
+            rejections: Default::default(),
             failure: None,
         };
 
@@ -2009,15 +2310,153 @@ impl RuntimeExecutor {
             return Err(failure);
         }
 
-        // A cancelled external agent may already have produced useful edits.
-        // Snapshot them before worktree teardown just like a completed turn.
+        // Snapshot partial edits even when the agent was interrupted.
         let changed_files = self
             .emit_acp_changeset(launch, &operating_tree, &sink.actor)
             .await?;
-        let empty_end_turn =
-            matches!(stop, AcpStopReason::EndTurn) && sink.assistant_text.trim().is_empty();
+        let stop = sink
+            .rejections
+            .stop_reason(stop, registry_agent_id, &sink.assistant_text);
+        drop(desktop_mcp);
+        let mut completion =
+            Self::acp_completion(stop, registry_agent_id, &sink.assistant_text, changed_files);
+        if let Some(check) = quantity {
+            check.verify(&mut completion, &sink.assistant_text);
+        }
+        if is_hosted_auto(launch)
+            && matches!(
+                &completion.disposition,
+                RunDisposition::Failed { error: Some(error), .. }
+                    if error.code == crate::subscription_auto::quota::CODE
+            )
+        {
+            let data = self.paths.data_dir.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                crate::subscription_auto::quota::record(&data, chrono::Utc::now().timestamp())
+            })
+            .await;
+            if !matches!(saved, Ok(Ok(()))) {
+                warn!(?saved, "could not save Copilot quota notice");
+            }
+        }
+        let (evidence, verification_status, verification) =
+            self.subscription_evidence(&sink, &completion).await;
+        let serving = match &sink.actor {
+            Actor::Agent { model, .. } if !model.0.is_empty() => Some(model),
+            _ => None,
+        };
+        if let Err(error) = attempts
+            .response(
+                launch.run_id,
+                serving,
+                None,
+                if completion.state == RunState::Failed {
+                    "failed"
+                } else {
+                    "response"
+                },
+            )
+            .await
+        {
+            warn!(%error,"could not persist ACP response");
+        }
+        if let Err(error) = attempts
+            .verification(launch.run_id, verification_status)
+            .await
+        {
+            warn!(%error,"could not persist ACP verification");
+        }
+        if launch.mode == AgentMode::Build && completion.state == RunState::Completed {
+            self.emit_note(
+                launch.session_id,
+                launch.run_id,
+                verification_status.note().into(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            if verification_status == codypendent_runtime::agent::VerificationStatus::Failed {
+                let reason = verification_status.note().to_owned();
+                completion.state = RunState::Failed;
+                completion.disposition = RunDisposition::Failed {
+                    error: Some(acp_failure("run.verification-failed", &reason, false, None)),
+                    reason,
+                };
+            }
+        }
+        if completion.state == RunState::Completed && token.is_cancelled() {
+            completion = Self::acp_completion(
+                AcpStopReason::Cancelled,
+                registry_agent_id,
+                &sink.assistant_text,
+                completion.changed_files,
+            );
+        }
+        let state = completion.state;
+        if matches!(state, RunState::Completed | RunState::Failed) {
+            use codypendent_runtime::subscription_health as health;
+            let data = self.paths.data_dir.clone();
+            let agent =
+                codypendent_integrations::acp_registry::agent_id_from_coordinate(registry_agent_id);
+            let model = agent_model_from_coordinate(registry_agent_id).unwrap_or_default();
+            let scope = health::scope(
+                &launch.repository,
+                &launch.objective,
+                classify_difficulty(launch.mode, &launch.objective).task,
+            );
+            let key = format!("{scope}:{agent}:{model}");
+            let mut sample = sink.usage;
+            sample.sampled_at = chrono::Utc::now().timestamp();
+            let quota = matches!(&completion.disposition,RunDisposition::Failed{error:Some(e),..} if e.code==crate::subscription_auto::quota::CODE);
+            if !quota {
+                sample.attempts = 1;
+                sample.completed = u32::from(state == RunState::Completed);
+                sample.seconds = started.elapsed().as_secs();
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = health::record(&data, health::family(&agent), sample.clone())
+                    .and_then(|_| health::record(&data, &key, sample))
+                {
+                    warn!(%e,"Cannot save subscription measurements");
+                }
+            })
+            .await;
+        }
+        self.finish_acp_run_with_checks(
+            launch,
+            model_id,
+            &run_actor,
+            Some(&launch_spec),
+            completion,
+            verification,
+        )
+        .await?;
+        guard.release().await;
+        if evaluation {
+            return Ok(());
+        }
+        if let Err(error) = learning.observe(evidence, launch.run_id, state).await {
+            warn!(%error, "could not record subscription tool evidence");
+        }
+        Ok(())
+    }
+
+    fn acp_completion(
+        stop: AcpStopReason,
+        registry_agent_id: &str,
+        assistant_text: &str,
+        changed_files: Vec<String>,
+    ) -> AcpRunCompletion {
+        let mut summary = last_nonempty_line(assistant_text);
         let (state, disposition) = match stop {
-            AcpStopReason::EndTurn if empty_end_turn => (
+            AcpStopReason::EndTurn if codypendent_integrations::acp_client::copilot_quota_notice(registry_agent_id, assistant_text) => {
+                let reason = "GitHub Copilot reported its monthly quota is exhausted. Choose another subscription or retry when quota is available.".to_owned();
+                summary = Some(reason.clone());
+                (RunState::Failed, RunDisposition::Failed {
+                    error: Some(acp_failure(crate::subscription_auto::quota::CODE, &reason, false, None)),
+                    reason,
+                })
+            }
+            AcpStopReason::EndTurn if summary.is_none() => (
                 RunState::Failed,
                 RunDisposition::Failed {
                     reason: format!(
@@ -2034,9 +2473,20 @@ impl RuntimeExecutor {
             AcpStopReason::EndTurn => (
                 RunState::Completed,
                 RunDisposition::Completed {
-                    summary: last_nonempty_line(&sink.assistant_text),
+                    summary: summary.clone(),
                 },
             ),
+            AcpStopReason::Incomplete(cause) => {
+                let reason = cause.to_string();
+                summary = Some(reason.clone());
+                (
+                    RunState::Failed,
+                    RunDisposition::Failed {
+                        error: Some(acp_failure("acp.incomplete-turn", &reason, true, None)),
+                        reason,
+                    },
+                )
+            }
             AcpStopReason::Cancelled => (
                 RunState::Cancelled,
                 RunDisposition::Cancelled {
@@ -2056,21 +2506,12 @@ impl RuntimeExecutor {
                 },
             ),
         };
-        self.finish_acp_run(
-            launch,
-            model_id,
-            &run_actor,
-            Some(&launch_spec),
-            AcpRunCompletion {
-                state,
-                disposition,
-                summary: last_nonempty_line(&sink.assistant_text),
-                changed_files,
-            },
-        )
-        .await?;
-        guard.release().await;
-        Ok(())
+        AcpRunCompletion {
+            state,
+            disposition,
+            summary,
+            changed_files,
+        }
     }
 
     async fn transition_acp(
@@ -2101,6 +2542,26 @@ impl RuntimeExecutor {
         agent: Option<&codypendent_integrations::acp_registry::AcpLaunchSpec>,
         completion: AcpRunCompletion,
     ) -> Result<(), String> {
+        self.finish_acp_run_with_checks(
+            launch,
+            model_id,
+            run_actor,
+            agent,
+            completion,
+            serde_json::Value::Null,
+        )
+        .await
+    }
+
+    async fn finish_acp_run_with_checks(
+        &self,
+        launch: &RunLaunch,
+        model_id: &ModelId,
+        run_actor: &Actor,
+        agent: Option<&codypendent_integrations::acp_registry::AcpLaunchSpec>,
+        completion: AcpRunCompletion,
+        verification: serde_json::Value,
+    ) -> Result<(), String> {
         crate::continuation_workspace::capture_terminal(
             &self.pool,
             launch.session_id,
@@ -2112,13 +2573,17 @@ impl RuntimeExecutor {
         let chronicle = serde_json::json!({
             "objective": launch.objective,
             "runtime": {
-                "protocol": "acp",
+                "protocol": if matches!(run_actor, Actor::System) { "feedback" } else { "acp" },
                 "agent": agent.map(|agent| &agent.registry_id),
                 "agentName": agent.map(|agent| &agent.name),
                 "agentVersion": agent.map(|agent| &agent.version),
                 "profile": model_id,
             },
             "summary": completion.summary,
+            "verification_status": verification["status"],
+            "required_checks": verification["required_checks"],
+            "verification_tree": verification["tree"],
+            "verification": verification["receipts"],
             "investigations": [],
             "actions": [],
             "changes": completion.changed_files,
@@ -2167,41 +2632,49 @@ impl RuntimeExecutor {
         if !run_writes_to_worktree(launch.mode) {
             return Ok(Vec::new());
         }
-        // ACP agents write through their own tool loop, outside Codypendent's
-        // typed file sink. Stage the isolated worktree (never the user's shared
-        // checkout) so Git's binary diff includes new, deleted, and empty files
-        // as well as tracked modifications.
-        let staged = tokio::process::Command::new("git")
-            .arg("-C")
-            .arg(worktree)
-            .args(["add", "--all", "--"])
-            .output()
+        // Compare the launch checkpoint with one immutable snapshot. The
+        // worktree may already contain changes from a previous turn, and
+        // the agent can stage or commit its own changes during this run.
+        let base =
+            codypendent_daemon::worktrees::launch_review_tree(&self.pool, launch.run_id, worktree)
+                .await
+                .map_err(|error| format!("could not resolve ACP launch tree: {error}"))?;
+        let end = codypendent_daemon::worktrees::working_review_tree(worktree)
             .await
-            .map_err(|error| format!("could not stage ACP worktree snapshot: {error}"))?;
-        if !staged.status.success() {
-            return Err(format!(
-                "could not stage ACP worktree snapshot: {}",
-                String::from_utf8_lossy(&staged.stderr).trim()
-            ));
-        }
-        let diff = bounded_acp_git_diff(worktree).await?;
+            .map_err(|error| format!("could not snapshot ACP worktree: {error}"))?;
+        let diff = bounded_acp_git_diff(worktree, &base, &end).await?;
         if diff.is_empty() {
             return Ok(Vec::new());
         }
         let names = tokio::process::Command::new("git")
             .arg("-C")
             .arg(worktree)
-            .args(["diff", "--name-only", "HEAD"])
+            .args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-only",
+                "-z",
+                &base,
+                &end,
+                "--",
+            ])
             .output()
             .await
             .map_err(|error| error.to_string())?;
+        if !names.status.success() {
+            return Err(format!(
+                "could not list ACP changes: {}",
+                String::from_utf8_lossy(&names.stderr).trim()
+            ));
+        }
         let files = String::from_utf8_lossy(&names.stdout)
-            .lines()
+            .split('\0')
             .filter(|line| !line.is_empty())
             .take(10_000)
             .map(ToOwned::to_owned)
             .collect::<Vec<_>>();
-        let (additions, deletions) = diff_counts(worktree).await;
+        let (additions, deletions) = diff_counts(worktree, &base, &end).await;
         let artifact = self
             .artifacts()
             .put(
@@ -2336,9 +2809,8 @@ impl RuntimeExecutor {
     /// load failure degrades to an empty prior (start cold) rather than failing
     /// the run — the prior is an aid, never a gate on running.
     async fn reconstruct_prior(&self, session_id: SessionId, run_id: RunId) -> Vec<TurnItem> {
-        match ledger::load_events(&self.pool, session_id).await {
-            Ok(events) => {
-                let turns = continuation_prior(events, run_id, VERBATIM_RUNS);
+        match load_prior(&self.pool, session_id, run_id, VERBATIM_RUNS).await {
+            Ok(turns) => {
                 // Task 3: hydrate every prior `ToolResult` that carries an
                 // artifact ref (Task 2) with a bounded excerpt of its actual
                 // stored content, so the seed transcript SHOWS the prior file
@@ -2374,7 +2846,7 @@ impl RuntimeExecutor {
     /// are skipped (logged, not silently dropped).
     async fn hydrate_tool_artifacts(&self, mut turns: Vec<TurnItem>) -> Vec<TurnItem> {
         let mut hydrated_bytes = 0usize;
-        for turn in &mut turns {
+        for turn in turns.iter_mut().rev() {
             let TurnItem::ToolResult {
                 tool,
                 output,
@@ -2392,7 +2864,11 @@ impl RuntimeExecutor {
                 continue;
             }
             match self
-                .read_artifact_excerpt(artifact, CONTINUATION_TOOL_EXCERPT_BYTES)
+                .read_artifact_excerpt(
+                    artifact,
+                    CONTINUATION_TOOL_EXCERPT_BYTES
+                        .min(CONTINUATION_HYDRATION_AGGREGATE_BYTES - hydrated_bytes),
+                )
                 .await
             {
                 Ok(excerpt) => {
@@ -2441,52 +2917,9 @@ impl RuntimeExecutor {
         Ok(excerpt)
     }
 
-    /// Open a run's trace. The FIRST run of a session (empty reconstructed
-    /// `prior`) gets the full knowledge-fabric context manifest via
-    /// [`emit_context`](Self::emit_context) — returned so the caller seeds it
-    /// into the model transcript too; a CONTINUATION (non-empty prior) gets a
-    /// one-line [`CONTINUATION_CONTEXT_NOTE`] marker instead and returns `None`
-    /// — its shared context already rides in the seeded transcript (the stored
-    /// manifest note projected by `continuation_prior`), so re-assembling the
-    /// full `=== CONTEXT` repo-map every follow-up would only re-pay tokens for
-    /// nothing (continuous-session plan, Task 4).
-    async fn emit_run_opening(
-        &self,
-        session_id: SessionId,
-        run_id: RunId,
-        repository: RepositoryId,
-        objective: &str,
-        prior: &[TurnItem],
-    ) -> Option<String> {
-        if prior.is_empty() {
-            return self
-                .emit_context(session_id, run_id, repository, objective)
-                .await;
-        }
-        if let Err(error) = self
-            .emit_note(session_id, run_id, CONTINUATION_CONTEXT_NOTE.to_string())
-            .await
-        {
-            warn!(%session_id, %run_id, %error, "could not emit the continuation context marker");
-        }
-        None
-    }
-
-    /// Build a run's model-visible seed transcript AND open its trace — the one
-    /// place both first runs and continuations decide what the model sees ahead
-    /// of the objective (2026-08-11 review item 1):
-    ///
-    /// - a FIRST run reconstructs an empty prior, emits the full manifest note,
-    ///   and seeds that SAME manifest as a bounded [`context_turn`] — so the
-    ///   repo map, disclosed skill cards, and curated memories reach the model,
-    ///   not just the human trace;
-    /// - a CONTINUATION reconstructs the prior runs (whose head
-    ///   `continuation_prior` already seeds from the stored manifest note) and
-    ///   emits only the carried-context marker.
-    ///
-    /// The seed feeds BOTH execution paths: the native loop via
-    /// `RunContext::with_prior` (the runtime appends the objective after it) and
-    /// the ACP path via `render_acp_prompt`.
+    /// Refresh the repository evidence for every objective. The assembler
+    /// reuses stamped indexes, while cards, memories and learnings are selected
+    /// for the new request. Never replay withdrawn evidence on refresh failure.
     async fn build_run_seed(
         &self,
         session_id: SessionId,
@@ -2494,13 +2927,27 @@ impl RuntimeExecutor {
         repository: RepositoryId,
         objective: &str,
     ) -> Vec<TurnItem> {
-        let mut prior = self.reconstruct_prior(session_id, run_id).await;
+        let prior = self.reconstruct_prior(session_id, run_id).await;
+        self.refresh_seed(session_id, run_id, repository, objective, prior)
+            .await
+    }
+
+    async fn refresh_seed(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        repository: RepositoryId,
+        objective: &str,
+        mut prior: Vec<TurnItem>,
+    ) -> Vec<TurnItem> {
+        if matches!(prior.first(), Some(TurnItem::ToolResult{tool,..}) if tool==CONTEXT_PSEUDO_TOOL)
+        {
+            prior.remove(0);
+        }
         if let Some(manifest) = self
-            .emit_run_opening(session_id, run_id, repository, objective, &prior)
+            .emit_context(session_id, run_id, repository, objective)
             .await
         {
-            // First run: the manifest turn leads, the runtime pushes the
-            // objective after the seed — evidence first, then direction.
             prior.insert(0, context_turn(&manifest));
         }
         prior
@@ -2546,7 +2993,7 @@ impl RuntimeExecutor {
         run_id: RunId,
         repository: RepositoryId,
     ) {
-        let events = match ledger::load_events(&self.pool, session_id).await {
+        let events = match self.events_since_launch(session_id, run_id).await {
             Ok(events) => events,
             Err(error) => {
                 warn!(%session_id, %run_id, %error, "could not load events for learning capture");
@@ -2935,7 +3382,7 @@ impl RuntimeExecutor {
         // persisted immediately before execution, so after a crash it is
         // impossible to prove whether the effect happened but its completion
         // append did not. Re-running the objective could execute it twice.
-        let events = match ledger::load_events(&self.pool, session_id).await {
+        let events = match self.events_since_launch(session_id, run_id).await {
             Ok(events) => events,
             Err(error) => {
                 warn!(
@@ -2994,6 +3441,22 @@ impl RuntimeExecutor {
             }
             return;
         }
+        // The continuation snapshot stops at RunStarted. A committed
+        // correction from this paused run belongs after its original task.
+        let mut objective = objective;
+        for event in &events {
+            if let EventBody::SteeringApplied {
+                run_id: target,
+                text: Some(text),
+                ..
+            } = &event.body
+            {
+                if *target == run_id {
+                    objective.push_str("\n\nUser correction:\n");
+                    objective.push_str(text);
+                }
+            }
+        }
         info!(run = %run_id, %session_id, "re-driving a paused run after daemon restart");
         let _ = self.spawn_run_with_ownership(
             RunLaunch {
@@ -3013,12 +3476,77 @@ impl RuntimeExecutor {
     }
 }
 
+struct AcpRoute<'a> {
+    id: &'a ModelId,
+    coordinate: &'a str,
+}
+
+impl<'a> AcpRoute<'a> {
+    fn resolve(registry: &'a ModelRegistry, id: &'a ModelId) -> Option<Self> {
+        Some(Self {
+            id,
+            coordinate: registry.acp_agent_id(id)?,
+        })
+    }
+
+    fn needs_fallback(&self, other: &AcpRoute<'_>, advertised: impl Fn(&str) -> bool) -> bool {
+        let (Some((agent, selected)), Some((alternate, fallback))) = (
+            self.coordinate.split_once('#'),
+            other.coordinate.split_once('#'),
+        ) else {
+            return false;
+        };
+        // Never switch adapters or relabel a different pinned adapter version.
+        agent == alternate && !advertised(selected) && advertised(fallback)
+    }
+}
+
 /// Durable bridge from an ACP prompt to the session ledger and approval broker.
 struct AcpRunCompletion {
     state: RunState,
     disposition: RunDisposition,
     summary: Option<String>,
     changed_files: Vec<String>,
+}
+
+#[derive(Default)]
+struct AcpRejections {
+    declined: bool,
+    pending: HashSet<String>,
+    confirmed: bool,
+}
+
+impl AcpRejections {
+    fn reject(&mut self, call: &serde_json::Value) {
+        self.declined = true;
+        if let Some(id) = call["toolCallId"]
+            .as_str()
+            .filter(|id| (1..=512).contains(&id.len()))
+        {
+            if self.pending.len() < 256 {
+                self.pending.insert(format!("acp:{id}"));
+            }
+        }
+    }
+
+    fn completed(&mut self, tool: &str, outcome: &codypendent_protocol::ToolOutcome) {
+        if self.pending.remove(tool)
+            && matches!(outcome, codypendent_protocol::ToolOutcome::Failed { .. })
+        {
+            self.confirmed = true;
+        }
+    }
+
+    fn stop_reason(&self, stop: AcpStopReason, agent: &str, text: &str) -> AcpStopReason {
+        if stop == AcpStopReason::EndTurn
+            && self.confirmed
+            && text.trim() == "Info: Operation cancelled by user"
+            && codypendent_integrations::acp_registry::agent_id_from_coordinate(agent) == "copilot"
+        {
+            return AcpStopReason::Cancelled;
+        }
+        stop
+    }
 }
 
 struct AcpRunSink {
@@ -3031,7 +3559,11 @@ struct AcpRunSink {
     registry_agent_id: String,
     cancellation: CancellationToken,
     assistant_text: String,
-    tools: Vec<String>,
+    verification: Option<subscription_checks::Requested>,
+    native_reads: Option<native_reads::NativeReads>,
+    usage_dir: Option<std::path::PathBuf>,
+    usage: codypendent_runtime::subscription_health::Health,
+    rejections: AcpRejections,
     failure: Option<String>,
 }
 
@@ -3067,6 +3599,33 @@ impl AcpRunSink {
 
 #[async_trait]
 impl AcpEventSink for AcpRunSink {
+    async fn on_usage(&mut self, used: u64, size: u64, window: Option<(u8, i64)>) {
+        let now = chrono::Utc::now().timestamp();
+        self.usage.context = (size > 0 && used <= size).then_some((used, size));
+        if let Some((remaining_percent, reset_at)) = window {
+            self.usage.window = Some(codypendent_runtime::subscription_health::Window {
+                remaining_percent,
+                reset_at,
+                observed_at: now,
+            });
+        }
+        if let Some(dir) = self.usage_dir.clone().filter(|_| {
+            now.saturating_sub(self.usage.sampled_at) >= 30 || window.is_some_and(|(p, _)| p == 0)
+        }) {
+            self.usage.sampled_at = now;
+            let sample = self.usage.clone();
+            let agent = codypendent_integrations::acp_registry::agent_id_from_coordinate(
+                &self.registry_agent_id,
+            );
+            let _ = tokio::task::spawn_blocking(move || {
+                use codypendent_runtime::subscription_health as health;
+                if let Err(e) = health::record(&dir, health::family(&agent), sample) {
+                    warn!(%e,"Cannot update subscription measurements");
+                }
+            })
+            .await;
+        }
+    }
     async fn on_model(&mut self, reported: Option<&str>) {
         if let Actor::Agent { model, .. } = &mut self.actor {
             let agent = codypendent_integrations::acp_registry::agent_id_from_coordinate(
@@ -3079,7 +3638,31 @@ impl AcpEventSink for AcpRunSink {
         }
     }
 
+    async fn on_command(&mut self, tool: &str, command: &str) {
+        if let Some(check) = &mut self.verification {
+            check.start(tool, command).await;
+        }
+    }
+
+    fn codex_verification_root(&self) -> Option<&std::path::Path> {
+        if codypendent_integrations::acp_registry::agent_id_from_coordinate(&self.registry_agent_id)
+            != "codex-acp"
+        {
+            return None;
+        }
+        self.verification.as_ref().map(|check| check.worktree())
+    }
+
+    async fn on_command_output(&mut self, tool: &str, output: &str) {
+        if let Some(check) = &mut self.verification {
+            check.output(tool, output);
+        }
+    }
+
     async fn on_event(&mut self, event: EventBody) {
+        if let Some(check) = &mut self.verification {
+            check.event(&event).await;
+        }
         match &event {
             EventBody::ModelStreamDelta {
                 text,
@@ -3091,8 +3674,8 @@ impl AcpEventSink for AcpRunSink {
                     self.assistant_text.push_str(&bounded_text(text, remaining));
                 }
             }
-            EventBody::ToolStarted { tool, .. } if self.tools.len() < 10_000 => {
-                self.tools.push(tool.clone());
+            EventBody::ToolCompleted { tool, outcome, .. } => {
+                self.rejections.completed(tool, outcome);
             }
             _ => {}
         }
@@ -3107,6 +3690,12 @@ impl AcpEventSink for AcpRunSink {
         options: Vec<PermissionOption>,
     ) -> Option<String> {
         if self.failure.is_some() || self.cancellation.is_cancelled() {
+            return reject_option(&options);
+        }
+        if let Some(choice) = self.native_read_once(&tool_call, &options).await {
+            return Some(choice);
+        }
+        if self.cancellation.is_cancelled() {
             return reject_option(&options);
         }
         let title = tool_call
@@ -3186,7 +3775,10 @@ impl AcpEventSink for AcpRunSink {
         }
         match decision {
             ApprovalDecision::Approve => allow_option(&options),
-            ApprovalDecision::Reject | ApprovalDecision::Unknown => reject_option(&options),
+            ApprovalDecision::Reject => {
+                self.rejections.reject(&canonical);
+                reject_option(&options)
+            }
             _ => reject_option(&options),
         }
     }
@@ -3257,7 +3849,10 @@ fn last_nonempty_line(text: &str) -> Option<String> {
 const ACP_TOOL_EXECUTION_GUIDANCE: &str = "\n\nIf your host exposes search/execute Code Mode: discover the tool in the current host session, even if this conversation contains an older call path. Use the exact discovered path. Supply executable top-level code to execute, for example `return await <discovered call path>(arguments);`. Do not supply an uninvoked `async () => { ... }` function: its body never runs and its value can appear as null. Await every tool call and surface its resolved result using the host's documented return/output contract. A null wrapper value alone does not establish that a daemon tool ran or returned no output.";
 
 fn render_acp_prompt(prior: &[TurnItem], objective: &str) -> String {
-    const CAP: usize = 1024 * 1024;
+    render_acp_prompt_with_budget(prior, objective, 1024 * 1024)
+}
+
+fn render_acp_prompt_with_budget(prior: &[TurnItem], objective: &str, cap: usize) -> String {
     let mut transcript = String::new();
     // The seeded context-manifest turn (2026-08-11 review item 1) always leads
     // the prior when present; render it as its own labeled block — it is
@@ -3291,25 +3886,98 @@ fn render_acp_prompt(prior: &[TurnItem], objective: &str) -> String {
     }
     transcript.push_str("\nCurrent request:\n");
     transcript.push_str(objective);
-    if transcript.len() <= CAP {
+    if transcript.len() <= cap {
         return transcript;
     }
-    let suffix_start = transcript.len().saturating_sub(CAP);
-    let mut start = suffix_start;
-    while !transcript.is_char_boundary(start) {
-        start += 1;
+    // Keep the new request intact, even when the user alone exceeds the history budget.
+    let mut anchor = String::from(
+        "Handoff · historical evidence only. Recheck outstanding work and approvals.\n",
+    );
+    if let Some(TurnItem::ToolResult { tool, output, .. }) = prior.first() {
+        if tool == CONTEXT_PSEUDO_TOOL {
+            anchor.push_str("Repository context:\n");
+            anchor.push_str(&bounded_text(output, 8192));
+        }
     }
-    format!("[earlier context truncated]\n{}", &transcript[start..])
+    if let Some(goal) = conversation.iter().find_map(|t| match t {
+        TurnItem::Objective(s) => Some(s),
+        TurnItem::Assistant(s) if s.contains("Original request excerpt") => Some(s),
+        _ => None,
+    }) {
+        anchor.push_str("\nOriginal goals and constraints:\n");
+        anchor.push_str(&bounded_text(goal, 4096));
+    }
+    let mut facts = Vec::new();
+    for turn in conversation.iter().rev() {
+        let line = match turn {
+            TurnItem::Steering(t) if !t.is_empty() => format!("Steering: {}", bounded_text(t, 768)),
+            TurnItem::ToolResult { tool, output, .. } => {
+                format!("{}: {}", bounded_text(tool, 120), bounded_text(output, 512))
+            }
+            TurnItem::ToolCall { tool, args } => format!(
+                "{}: {}",
+                bounded_text(tool, 120),
+                bounded_text(&args.to_string(), 512)
+            ),
+            TurnItem::Assistant(t) => t
+                .lines()
+                .filter(|s| {
+                    [
+                        "fail",
+                        "decision",
+                        "remaining",
+                        "pending",
+                        "test",
+                        "approval",
+                        "changed",
+                        "next",
+                    ]
+                    .iter()
+                    .any(|k| s.to_ascii_lowercase().contains(k))
+                })
+                .take(3)
+                .map(|s| bounded_text(s, 256))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => continue,
+        };
+        if !line.is_empty() {
+            facts.push(line);
+        }
+        if facts.len() >= 16 {
+            break;
+        }
+    }
+    facts.reverse();
+    anchor.push_str("\nRecent execution notes:\n");
+    anchor.push_str(&facts.join("\n"));
+    anchor.push_str("\n[earlier context truncated]\n");
+    let request = format!("\nCurrent request:\n{objective}");
+    let remaining = cap.saturating_sub(request.len());
+    if remaining < anchor.len() {
+        anchor = bounded_text(&anchor, remaining / 2);
+    }
+    let history = &transcript[..transcript.len() - request.len()];
+    let start = history.ceil_char_boundary(history.len().saturating_sub(remaining - anchor.len()));
+    format!("{anchor}{}{request}", &history[start..])
 }
 
-async fn bounded_acp_git_diff(worktree: &Path) -> Result<Vec<u8>, String> {
+async fn bounded_acp_git_diff(worktree: &Path, base: &str, end: &str) -> Result<Vec<u8>, String> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
 
     let mut child = tokio::process::Command::new("git")
         .arg("-C")
         .arg(worktree)
-        .args(["diff", "--no-ext-diff", "--binary", "HEAD"])
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--binary",
+            base,
+            end,
+            "--",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -3358,11 +4026,19 @@ async fn bounded_acp_git_diff(worktree: &Path) -> Result<Vec<u8>, String> {
     Ok(diff)
 }
 
-async fn diff_counts(worktree: &Path) -> (u64, u64) {
+async fn diff_counts(worktree: &Path, base: &str, end: &str) -> (u64, u64) {
     let output = tokio::process::Command::new("git")
         .arg("-C")
         .arg(worktree)
-        .args(["diff", "--numstat", "HEAD"])
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            base,
+            end,
+            "--",
+        ])
         .output()
         .await;
     let Ok(output) = output else {
@@ -3398,6 +4074,10 @@ impl RuntimeExecutor {
     /// decides ownership atomically; a rejected duplicate never gets a task or
     /// cancellation token that can outlive the registered owner.
     fn spawn_run_with_ownership(&self, launch: RunLaunch, ownership: RunStartOwnership) -> bool {
+        let mut launch = launch;
+        if launch.model.is_none() && self.routing.subscription_default() {
+            launch.model = Some(ModelId(codypendent_protocol::HOSTED_AUTO_MODEL_ID.into()));
+        }
         let hosted_only = is_hosted_auto(&launch) || is_hosted_critique(&launch);
         let mut executor = self.clone();
         if hosted_only {
@@ -3440,16 +4120,16 @@ impl RuntimeExecutor {
 
             executor.ensure_repository_scanned(launch.repository.clone());
 
-            // Build the run's seed transcript ONCE (continuous-session plan,
-            // Task 3 + 2026-08-11 review item 1): it reconstructs the
-            // continuation prior, opens the trace (full manifest note for a
-            // first run, carried-context marker for a follow-up), and seeds the
-            // manifest into the MODEL-VISIBLE transcript — the wire the review
-            // found missing. Done here, BEFORE the agent loop, so neither the
-            // opening note nor the seed races the loop's sequences.
-            let prior = executor
-                .build_run_seed(session_id, run_id, repository, &objective)
-                .await;
+            // Resolve history and refresh objective-specific evidence before
+            // the loop starts appending. Feedback votes are not new requests.
+            let feedback = crate::model_feedback::feedback_vote(&objective).is_some();
+            let prior = if feedback {
+                Vec::new()
+            } else {
+                executor
+                    .build_run_seed(session_id, run_id, repository, &objective)
+                    .await
+            };
 
             // Run the work in a CHILD task so even a panic in the agent loop
             // becomes a clean terminal failure (a `JoinError`) rather than a
@@ -3506,6 +4186,9 @@ impl RuntimeExecutor {
             // it, or `fail_run` above did). Harvest any curated memories from its
             // event trace and note each durable one — emitted AFTER the loop, so
             // these appends never race it either.
+            if feedback || executor.evaluation_session(session_id).await {
+                return;
+            }
             if !hosted_only {
                 executor
                     .harvest_memories(session_id, run_id, repository, mode)
@@ -3881,6 +4564,7 @@ pub(crate) fn run_journal_with_processes(
     let approve_pool = pool.clone();
     let state_pool = pool.clone();
     let terminal_pool = pool.clone();
+    let steering_pool = pool.clone();
     let approve_broker = approvals.clone();
     let terminal_broker = approvals.clone();
     let persist_processes = processes.clone();
@@ -3940,6 +4624,10 @@ pub(crate) fn run_journal_with_processes(
             }
         },
     )
+    .with_steering_reader(move |session, run| {
+        let pool = steering_pool.clone();
+        async move { codypendent_daemon::prompt_queue::apply_steering(&pool, session, run).await }
+    })
     .with_terminal_persist(move |session, actor, state, body| {
         let pool = terminal_pool.clone();
         let processes = processes.clone();
@@ -4156,16 +4844,57 @@ pub(crate) struct WorktreeBinding {
     pub worktree: PathBuf,
     /// The workspace lease to release on teardown, if a worktree was allocated.
     pub lease: Option<uuid::Uuid>,
+    /// Immutable input of a read-only continuation, for duplicate detection.
+    read_only_snapshot: Option<String>,
+    baseline_note: Option<String>,
 }
 
 /// Whether a run in `mode` may write to its worktree — the single source of the
 /// "does this run need an isolated worktree" decision. Keyed on the policy
 /// [`mode_overlay`], so it tracks the mode→write-capability mapping the runtime
 /// enforces (only `Build` writes the worktree today; Explore/Ask/Plan/Review are
-/// read-only). A read-only run keeps the repository root; a writer is isolated so
-/// two concurrent writers never share a tree (Phase 5 exit criterion 1).
+/// read-only). Read-only continuations may also lease a checkout to see
+/// earlier edits, but that does not grant write capabilities.
 pub(crate) fn run_writes_to_worktree(mode: AgentMode) -> bool {
     mode_overlay(mode).write_allowed
+}
+
+/// Resolve against both model id and configured endpoint. A stale benchmark
+/// for a different deployment must never shape this provider's request.
+pub(crate) async fn attach_execution_profile(
+    pool: &SqlitePool,
+    driver: &dyn ModelDriver,
+    ctx: &mut RunContext,
+    extras: &ModelExtras,
+) {
+    let id = driver.model_id();
+    let Some(endpoint) = driver.endpoint() else {
+        return;
+    };
+    let profile = match codypendent_daemon::model_profiles::ModelProfileStore::new()
+        .get(pool, &id, &endpoint)
+        .await
+    {
+        Ok(profile) => profile.map(|profile| profile.execution),
+        Err(error) => {
+            warn!(%error,model=%id,"could not load model execution profile");
+            None
+        }
+    };
+    let explicit = extras.harness_profiles.get(&id.0);
+    let harness = explicit.map(|v| HarnessProfile {
+        tools: v.tools.unwrap_or(ctx.harness_profile.tools),
+        prompt: v.prompt.unwrap_or(ctx.harness_profile.prompt),
+        meter: v.meter.unwrap_or(ctx.harness_profile.meter),
+    });
+    ctx.execution_profiles.insert(
+        id.0,
+        codypendent_runtime::agent::request_plan::ExecutionSettings {
+            profile,
+            explicit_tools: explicit.is_some_and(|v| v.tools.is_some()),
+            harness,
+        },
+    );
 }
 
 /// Convert a launch's dependency-safe prior-transcript carrier
@@ -4200,8 +4929,8 @@ fn convert_launch_prior(prior: &[PriorTurn]) -> Vec<TurnItem> {
 
 /// Bind a worktree for a run. When `isolate` is set, allocate a dedicated,
 /// isolated worktree through the [`WorktreeManager`] (recording the lease on the
-/// run's projection for provenance) and return its path; otherwise the run keeps
-/// the repository root read-only and no lease is taken. An allocation failure is
+/// run's projection for provenance) and return its path. A read-only run takes
+/// a lease only to replay an earlier workspace or fork. An allocation failure is
 /// returned as a human reason the caller fails the run with — never a silent
 /// fall-through to a shared writable tree.
 ///
@@ -4219,6 +4948,18 @@ pub(crate) async fn bind_run_worktree(
     isolate: bool,
     repository: &Path,
 ) -> Result<WorktreeBinding, String> {
+    bind_worktree_with_baseline(pool, artifacts, manager, run_id, isolate, repository, None).await
+}
+
+async fn bind_worktree_with_baseline(
+    pool: &SqlitePool,
+    artifacts: &ArtifactStore,
+    manager: &WorktreeManager,
+    run_id: RunId,
+    isolate: bool,
+    repository: &Path,
+    baseline: Option<(&Path, &codypendent_daemon::policy::PathScope)>,
+) -> Result<WorktreeBinding, String> {
     // A paused Build run keeps its active isolated worktree across daemon
     // restart. Reattach that exact, fully validated lease before attempting a
     // fresh deterministic allocation, which would otherwise collide with its
@@ -4231,12 +4972,19 @@ pub(crate) async fn bind_run_worktree(
         return Ok(WorktreeBinding {
             worktree: lease.worktree_path,
             lease: Some(lease.id),
+            read_only_snapshot: None,
+            baseline_note: None,
         });
     }
 
     let previous = crate::continuation_workspace::previous_snapshot(pool, run_id, repository)
         .await
         .map_err(|error| format!("could not continue previous workspace: {error}"))?;
+
+    let read_only_snapshot = previous
+        .as_ref()
+        .filter(|cp| !isolate && cp.kind == codypendent_protocol::CheckpointKind::Stash)
+        .map(|cp| cp.commit_sha.clone());
 
     // Query session fork metadata to see if this run belongs to a forked session
     let fork_info: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
@@ -4265,51 +5013,86 @@ pub(crate) async fn bind_run_worktree(
         (None, None) => (None, None, None),
     };
     if !isolate && base_commit.is_none() && checkpoint_sha.is_none() {
+        // A read-only run also works in a plain directory or an unborn repo.
+        let baseline_note = if let Some((_, scope)) = baseline {
+            codypendent_daemon::worktrees::build_baseline(repository, false, scope)
+                .await
+                .ok()
+                .map(|source| {
+                    let status = if source.dirty {
+                        "includes saved uncommitted files"
+                    } else {
+                        "clean checkout"
+                    };
+                    format!("Read-only working copy at {} ({status})", source.head)
+                })
+        } else {
+            None
+        };
         return Ok(WorktreeBinding {
             worktree: repository.to_path_buf(),
             lease: None,
+            read_only_snapshot: None,
+            baseline_note,
         });
     }
 
-    let alloc_res = manager
+    let mut baseline_note = None;
+    let (base_commit, checkpoint_sha, checkpoint_kind) = if let Some((data, scope)) =
+        baseline.filter(|_| isolate && base_commit.is_none() && checkpoint_sha.is_none())
+    {
+        let choice = codypendent_daemon::baseline::get(data, repository)
+            .map_err(|error| error.to_string())?;
+        let selected = codypendent_daemon::worktrees::build_baseline(
+            repository,
+            choice == "working-copy",
+            scope,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let status = match (selected.dirty, selected.snapshot.is_some()) {
+            (true, true) => "included saved uncommitted files",
+            (true, false) => "excluded uncommitted files",
+            (false, _) => "clean checkout",
+        };
+        baseline_note = Some(format!(
+            "Build baseline {choice} at {} ({status})",
+            selected.head
+        ));
+        let kind = selected.snapshot.as_ref().map(|_| "stash".to_owned());
+        (Some(selected.head), selected.snapshot, kind)
+    } else {
+        (base_commit, checkpoint_sha, checkpoint_kind)
+    };
+
+    let lease = manager
         .allocate_at(pool, repository, run_id, base_commit.as_deref())
-        .await;
+        .await
+        .map_err(|error| match error {
+            WorktreeError::NotAGitRepository { .. } => error.to_string(),
+            _ => format!("could not allocate an isolated worktree: {error}"),
+        })?;
 
-    match alloc_res {
-        Ok(lease) => {
-            // If the fork origin was a stash checkpoint, reapply the stash onto the fresh worktree
-            if checkpoint_kind.as_deref() == Some("stash") {
-                if let Some(sha) = checkpoint_sha.as_deref() {
-                    if let Err(error) =
-                        codypendent_daemon::worktrees::apply_stash(&lease.worktree_path, sha).await
-                    {
-                        let _ = manager.release(pool, artifacts, lease.id, true).await;
-                        return Err(format!("could not reapply fork checkpoint stash: {error}"));
-                    }
-                }
-            }
-
-            // Record run→lease provenance on the reserved projection column, so a
-            // run's real worktree is recoverable from its `runs` row alone.
-            if let Err(error) = projections::set_run_workspace_lease(pool, run_id, lease.id).await {
-                let _ = manager.release(pool, artifacts, lease.id, true).await;
-                return Err(format!(
-                    "could not record the run's workspace lease: {error}"
-                ));
-            }
-            Ok(WorktreeBinding {
-                worktree: lease.worktree_path,
-                lease: Some(lease.id),
-            })
-        }
-        Err(error) => {
-            let message = match &error {
-                WorktreeError::NotAGitRepository { .. } => error.to_string(),
-                _ => format!("could not allocate an isolated worktree: {error}"),
-            };
-            Err(message)
+    if let (Some("stash"), Some(sha)) = (checkpoint_kind.as_deref(), checkpoint_sha.as_deref()) {
+        if let Err(error) =
+            codypendent_daemon::worktrees::apply_stash(&lease.worktree_path, sha).await
+        {
+            let _ = manager.release(pool, artifacts, lease.id, true).await;
+            return Err(format!("could not reapply fork checkpoint stash: {error}"));
         }
     }
+    if let Err(error) = projections::set_run_workspace_lease(pool, run_id, lease.id).await {
+        let _ = manager.release(pool, artifacts, lease.id, true).await;
+        return Err(format!(
+            "could not record the run's workspace lease: {error}"
+        ));
+    }
+    Ok(WorktreeBinding {
+        worktree: lease.worktree_path,
+        lease: Some(lease.id),
+        read_only_snapshot,
+        baseline_note,
+    })
 }
 
 /// Release a run's bound worktree, protecting any unmerged work (the manager
@@ -4324,6 +5107,18 @@ pub(crate) async fn release_run_worktree(
     binding: &WorktreeBinding,
 ) {
     if let Some(lease_id) = binding.lease {
+        if let Some(snapshot) = &binding.read_only_snapshot {
+            if let Err(error) = codypendent_daemon::worktrees::prepare_replay_release(
+                pool,
+                lease_id,
+                snapshot,
+                crate::continuation_workspace::TERMINAL_WORKSPACE_SNAPSHOT_ORDINAL,
+            )
+            .await
+            {
+                warn!(%lease_id, %error, "could not verify read-only replay for cleanup");
+            }
+        }
         match manager.release(pool, artifacts, lease_id, false).await {
             Ok(outcome) => announce_preserved_worktree(pool, &outcome).await,
             Err(error) => warn!(%lease_id, %error, "could not release the run's worktree"),
@@ -4576,6 +5371,9 @@ async fn stop_worktree_processes(
 /// if the checkout has no GitHub origin (the `github.*` tools then stay inert).
 pub(crate) async fn resolve_github_repo(repository: &Path) -> Option<RepoId> {
     let output = tokio::process::Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
         .arg("-C")
         .arg(repository)
         .args(["remote", "get-url", "origin"])
@@ -4640,6 +5438,131 @@ fn acp_failure(
 mod tests {
     use super::*;
 
+    #[test]
+    fn codex_sol_fallback_requires_live_evidence_on_the_same_adapter() {
+        let candidate = AcpRoute {
+            id: &ModelId("preferred".into()),
+            coordinate: "codex-acp@2#gpt-6.2-sol",
+        };
+        let mut fallback = AcpRoute {
+            id: &ModelId("fallback".into()),
+            coordinate: "codex-acp@2#gpt-6.1-sol",
+        };
+        let old_only = |id: &str| id == "gpt-6.1-sol";
+        assert!(candidate.needs_fallback(&fallback, old_only));
+        assert!(!candidate.needs_fallback(&fallback, |_| true));
+        assert!(!candidate.needs_fallback(&fallback, |_| false));
+        fallback.coordinate = "codex-acp@1#gpt-6.1-sol";
+        assert!(!candidate.needs_fallback(&fallback, old_only));
+    }
+
+    #[test]
+    fn acp_stop_copilot_quota_is_a_failure_only_for_a_standalone_provider_notice() {
+        let notice = "Error: You have exceeded your monthly quota (Request ID: 01234567-1234-4000-8000-123456789abc)";
+        let agent = "copilot@1.2.3#gpt-6.2-sol";
+        let end = AcpStopReason::EndTurn;
+        let complete = |stop, id: &str, text: &str| {
+            RuntimeExecutor::acp_completion(stop, id, text, vec!["ledger.py".into()])
+        };
+        let failed = complete(end, agent, notice);
+        assert_eq!(failed.state, RunState::Failed);
+        assert_eq!(failed.changed_files, ["ledger.py"]);
+        assert!(
+            matches!(failed.disposition, RunDisposition::Failed {error: Some(error),..} if error.code == "acp.copilot-quota" && !error.retryable)
+        );
+        assert_eq!(
+            complete(AcpStopReason::Cancelled, agent, notice).state,
+            RunState::Cancelled
+        );
+        assert_eq!(
+            complete(end, "codex-acp#gpt-6.1-sol", notice).state,
+            RunState::Completed
+        );
+        assert_eq!(
+            complete(end, agent, &format!("Example:\n{notice}")).state,
+            RunState::Completed
+        );
+        assert_eq!(
+            complete(end, agent, &format!("{notice} is the example")).state,
+            RunState::Completed
+        );
+    }
+
+    #[test]
+    fn acp_stop_copilot_cancellation_needs_a_matching_denied_call_and_exact_notice() {
+        use codypendent_protocol::ToolOutcome;
+        let agent = "copilot@1.2.3#gpt-6.2-sol";
+        let notice = "Info: Operation cancelled by user";
+        let failed = ToolOutcome::Failed {
+            message: "The user rejected this tool call.".into(),
+        };
+        let mut rejected = AcpRejections::default();
+        let end = AcpStopReason::EndTurn;
+        assert_eq!(rejected.stop_reason(end, agent, notice), end);
+        rejected.reject(&serde_json::json!({"toolCallId":"write"}));
+        rejected.completed("acp:read", &failed);
+        assert_eq!(rejected.stop_reason(end, agent, notice), end);
+        rejected.completed("acp:write", &failed);
+        assert_eq!(rejected.stop_reason(end, "claude-acp", notice), end);
+        assert_eq!(rejected.stop_reason(end, agent, "Tests passed."), end);
+        assert_eq!(
+            rejected.stop_reason(end, agent, &format!("Quoted:\n{notice}")),
+            end
+        );
+        assert_eq!(
+            rejected.stop_reason(AcpStopReason::Refusal, agent, notice),
+            AcpStopReason::Refusal
+        );
+        let stop = rejected.stop_reason(end, agent, notice);
+        let completion =
+            RuntimeExecutor::acp_completion(stop, agent, notice, vec!["pagination.py".into()]);
+        assert_eq!(completion.state, RunState::Cancelled);
+        assert!(matches!(
+            completion.disposition,
+            RunDisposition::Cancelled { .. }
+        ));
+        assert_eq!(completion.changed_files, ["pagination.py"]);
+    }
+
+    #[test]
+    fn acp_stop_keeps_partial_edits_without_claiming_success() {
+        use codypendent_integrations::acp_client::AcpInterruption;
+
+        for cause in [
+            AcpInterruption::MaxTokens,
+            AcpInterruption::MaxTurnRequests,
+            AcpInterruption::Unknown,
+        ] {
+            let completion = RuntimeExecutor::acp_completion(
+                AcpStopReason::Incomplete(cause),
+                "codex-acp",
+                "All tests passed.",
+                vec!["price.py".into()],
+            );
+            assert_eq!(completion.state, RunState::Failed);
+            assert_eq!(completion.changed_files, ["price.py"]);
+            assert_eq!(completion.summary, Some(cause.to_string()));
+            assert!(matches!(
+                completion.disposition,
+                RunDisposition::Failed { reason, error: Some(error) }
+                    if reason == cause.to_string() && error.retryable && error.code == "acp.incomplete-turn"
+            ));
+        }
+    }
+
+    #[test]
+    fn acp_stop_preserves_cancel_refusal_and_empty_turn_handling() {
+        for (stop, reply, state) in [
+            (AcpStopReason::Cancelled, "Partial", RunState::Cancelled),
+            (AcpStopReason::Refusal, "No", RunState::Failed),
+            (AcpStopReason::EndTurn, "  \n", RunState::Failed),
+            (AcpStopReason::EndTurn, "Done", RunState::Completed),
+        ] {
+            let completion = RuntimeExecutor::acp_completion(stop, "claude-acp", reply, vec![]);
+            assert_eq!(completion.state, state);
+        }
+    }
+
     #[tokio::test]
     async fn acp_stream_actors_keep_reported_models_while_completion_keeps_configured_route() {
         let temporary = tempfile::tempdir().unwrap();
@@ -4662,7 +5585,11 @@ mod tests {
             registry_agent_id: "antigravity-acp#requested".into(),
             cancellation: CancellationToken::never(),
             assistant_text: String::new(),
-            tools: Vec::new(),
+            verification: None,
+            native_reads: None,
+            usage_dir: None,
+            usage: Default::default(),
+            rejections: Default::default(),
             failure: None,
         };
         for reported in [Some("gemini-first"), Some("gemini-second"), None] {
@@ -4757,7 +5684,11 @@ mod tests {
             registry_agent_id: "opencode".to_string(),
             cancellation: CancellationToken::never(),
             assistant_text: String::new(),
-            tools: Vec::new(),
+            verification: None,
+            native_reads: None,
+            usage_dir: None,
+            usage: Default::default(),
+            rejections: Default::default(),
             failure: None,
         };
         sink.on_event(EventBody::ModelStreamDelta {
@@ -5614,12 +6545,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_run_emits_the_full_context_a_continuation_does_not() {
-        // Continuous-session plan (Task 4): the FIRST run of a session (empty
-        // reconstructed prior) opens its trace with the full `=== CONTEXT`
-        // repo-map manifest; a CONTINUATION (non-empty prior) opens with the
-        // one-line carried-context marker instead, never re-mapping the
-        // repository on a follow-up.
+    async fn first_and_continuation_runs_refresh_the_manifest() {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = RuntimePaths::from_data_dir(dir.path().to_path_buf());
         paths.ensure_directories().expect("directories");
@@ -5637,7 +6563,7 @@ mod tests {
             .await
             .expect("create session");
         let manifest = executor
-            .emit_run_opening(first_session, RunId::new(), repository, "objective", &[])
+            .emit_context(first_session, RunId::new(), repository, "objective")
             .await;
         assert!(
             context_manifest_present(&pool, first_session).await,
@@ -5648,26 +6574,11 @@ mod tests {
             "the first run's opening must hand back the manifest for the model seed"
         );
 
-        // Continuation: non-empty prior → NO manifest, the marker instead — and
-        // nothing returned (the seed already carries the stored context turn).
-        let cont_session = SessionId::new();
-        ledger::create_session(&pool, cont_session, "cont")
-            .await
-            .expect("create session");
-        let prior = vec![
-            TurnItem::Objective("earlier".to_string()),
-            TurnItem::Assistant("reply".to_string()),
-        ];
         let continuation = executor
-            .emit_run_opening(cont_session, RunId::new(), repository, "follow up", &prior)
+            .build_run_seed(first_session, RunId::new(), repository, "follow up")
             .await;
         assert!(
-            !context_manifest_present(&pool, cont_session).await,
-            "a continuation must NOT emit the === CONTEXT manifest"
-        );
-        assert!(
-            continuation.is_none(),
-            "a continuation opening returns no manifest to seed"
+            matches!(continuation.first(),Some(TurnItem::ToolResult{tool,..}) if tool==CONTEXT_PSEUDO_TOOL)
         );
     }
 
@@ -6570,13 +7481,70 @@ api_key_env = "CODYPENDENT_TEST_EXECUTOR_AUTHJSON_UNSET_9c1d"
     }
 
     #[tokio::test]
+    async fn acp_diff_uses_dirty_launch_including_untracked_without_staging() {
+        use codypendent_daemon::worktrees::{
+            create_run_checkpoint, launch_review_tree, working_review_tree,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_git_repo(dir.path());
+        let (pool, _) = test_pool(dir.path()).await;
+        let run = seed_run(&pool).await;
+        std::fs::write(repo.join("README.md"), "staged only\n").unwrap();
+        git(&repo, &["add", "README.md"]);
+        std::fs::write(repo.join("README.md"), "inherited tracked\n").unwrap();
+        std::fs::write(repo.join("draft.txt"), "inherited draft\n").unwrap();
+        std::fs::write(repo.join("untouched.txt"), "prior work\n").unwrap();
+        create_run_checkpoint(&pool, &repo, &repo, run, 1)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let index = repo.join(".git/index");
+        let original = std::fs::read(&index).unwrap();
+        let base = launch_review_tree(&pool, run, &repo).await.unwrap();
+        let same = working_review_tree(&repo).await.unwrap();
+        assert!(bounded_acp_git_diff(&repo, &base, &same)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(std::fs::read(&index).unwrap(), original);
+
+        std::fs::write(repo.join("draft.txt"), "new draft\n").unwrap();
+        std::fs::write(repo.join("new.txt"), "new file\n").unwrap();
+        std::fs::remove_file(repo.join("README.md")).unwrap();
+        let end = working_review_tree(&repo).await.unwrap();
+        let patch =
+            String::from_utf8(bounded_acp_git_diff(&repo, &base, &end).await.unwrap()).unwrap();
+        assert!(
+            patch.contains("-inherited tracked") && !patch.contains("staged only"),
+            "{patch}"
+        );
+        assert!(
+            patch.contains("-inherited draft") && patch.contains("+new draft"),
+            "{patch}"
+        );
+        assert!(
+            patch.contains("+new file") && !patch.contains("untouched.txt"),
+            "{patch}"
+        );
+        assert_eq!(diff_counts(&repo, &base, &end).await, (2, 2));
+        assert_eq!(std::fs::read(&index).unwrap(), original);
+        assert_eq!(launch_review_tree(&pool, run, &repo).await.unwrap(), base);
+    }
+
+    #[tokio::test]
     async fn acp_diff_snapshot_includes_new_and_empty_files() {
         let dir = tempfile::tempdir().expect("tempdir");
         let repo = init_git_repo(dir.path());
         std::fs::write(repo.join("created.txt"), "from ACP\n").unwrap();
         std::fs::write(repo.join("empty.txt"), "").unwrap();
-        git(&repo, &["add", "--all", "--"]);
-        let diff = bounded_acp_git_diff(&repo).await.expect("bounded diff");
+        let end = codypendent_daemon::worktrees::working_review_tree(&repo)
+            .await
+            .unwrap();
+        let diff = bounded_acp_git_diff(&repo, "HEAD", &end)
+            .await
+            .expect("bounded diff");
         let text = String::from_utf8_lossy(&diff);
         assert!(text.contains("created.txt"), "new content file: {text}");
         assert!(text.contains("empty.txt"), "new empty file: {text}");
@@ -7676,6 +8644,7 @@ api_key_env = "CODYPENDENT_TEST_EXECUTOR_AUTHJSON_UNSET_9c1d"
     /// 2026-08-11 review's headline fix: what does the MODEL actually receive?
     struct RecordingDriver {
         transcripts: Arc<Mutex<Vec<Vec<TurnItem>>>>,
+        first_request: std::sync::OnceLock<std::time::Instant>,
     }
 
     #[async_trait]
@@ -7691,6 +8660,7 @@ api_key_env = "CODYPENDENT_TEST_EXECUTOR_AUTHJSON_UNSET_9c1d"
             _sink: &mut dyn codypendent_runtime::agent::DeltaSink,
         ) -> anyhow::Result<codypendent_runtime::agent::StepOutcome> {
             use codypendent_runtime::agent::{ModelStep, StepOutcome};
+            self.first_request.get_or_init(std::time::Instant::now);
             self.transcripts
                 .lock()
                 .expect("recording lock")
@@ -7840,6 +8810,7 @@ api_key_env = "CODYPENDENT_TEST_EXECUTOR_AUTHJSON_UNSET_9c1d"
         );
         let transcripts = Arc::new(Mutex::new(Vec::new()));
         let driver = RecordingDriver {
+            first_request: Default::default(),
             transcripts: transcripts.clone(),
         };
         let ctx = RunContext::new(
@@ -7878,13 +8849,205 @@ api_key_env = "CODYPENDENT_TEST_EXECUTOR_AUTHJSON_UNSET_9c1d"
         );
     }
 
-    /// The continuation side of review item 1: a follow-up run's seed —
-    /// built by the same real `build_run_seed` — re-carries the FIRST run's
-    /// stored manifest note as its head turn (bounded), while the trace gets
-    /// only the carried-context marker (no second `=== CONTEXT` note, no
-    /// re-assembly).
     #[tokio::test]
-    async fn continuation_seed_recarries_the_stored_manifest_to_the_model() {
+    async fn hundred_thousand_event_pivot_reaches_first_request_with_fresh_evidence() {
+        use codypendent_knowledge::{register_builtins, Registry};
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::from_data_dir(dir.path().to_path_buf());
+        paths.ensure_directories().unwrap();
+        let pool = codypendent_daemon::db::open_database(&paths.data_dir.join("codypendent.db"))
+            .await
+            .unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let repository = scan::repository_id_for(repo.path());
+        let executor =
+            RuntimeExecutor::new(pool.clone(), paths, repository, repo.path().to_path_buf());
+        let session = SessionId::new();
+        let ui = RunId::new();
+        let last = RunId::new();
+        let current = RunId::new();
+        let objective = "Inspect the database migration";
+        let constraint = "Preserve the entire schema";
+        ledger::create_session(&pool, session, "pivot")
+            .await
+            .unwrap();
+        register_builtins(&pool).await.unwrap();
+        let event = |sequence, body| codypendent_protocol::SessionEvent {
+            sequence,
+            occurred_at: Utc::now(),
+            causation_id: None,
+            correlation_id: None,
+            actor: Actor::System,
+            body,
+        };
+        let start = |sequence, id, task: &str| {
+            event(
+                sequence,
+                EventBody::RunStarted {
+                    run_id: id,
+                    mode: AgentMode::Explore,
+                    objective: task.into(),
+                },
+            )
+        };
+        ledger::append_event(
+            &pool,
+            session,
+            &start(1, ui, "Original UI constraint: preserve layout"),
+        )
+        .await
+        .unwrap();
+        executor
+            .emit_context(session, ui, repository, "Improve the UI")
+            .await
+            .unwrap();
+
+        // Bulk-load a real indexed SQLite ledger. Keep inserts out of all
+        // timings and use the same JSON representation as append_event.
+        sqlx::query("WITH RECURSIVE numbers(n) AS (SELECT 3 UNION ALL SELECT n+1 FROM numbers WHERE n<99979)
+           INSERT INTO events(session_id,sequence,occurred_at,actor,body) SELECT ?,n,?,?,? FROM numbers")
+            .bind(session.to_string()).bind(Utc::now().to_rfc3339())
+            .bind(serde_json::to_string(&Actor::System).unwrap())
+            .bind(serde_json::to_string(&EventBody::ModelStreamDelta{run_id:ui,text:"x".into(),thought:false}).unwrap())
+            .execute(&pool).await.unwrap();
+        for seq in 99980..=100000 {
+            ledger::append_event(&pool, session, &start(seq, RunId::new(), "UI polish"))
+                .await
+                .unwrap();
+        }
+        ledger::append_event(
+            &pool,
+            session,
+            &start(100001, last, "Switch to database work"),
+        )
+        .await
+        .unwrap();
+        let cold = Instant::now();
+        let (_, read) = crate::session_history::project_prior(&pool, session, last, VERBATIM_RUNS)
+            .await
+            .unwrap();
+        let elapsed = cold.elapsed();
+        assert_eq!(read, 100000);
+
+        // An applied correction, a newly installed skill and the new objective
+        // all postdate the snapshot. None may be hidden by the old UI context.
+        ledger::append_event(
+            &pool,
+            session,
+            &event(
+                100002,
+                EventBody::SteeringApplied {
+                    run_id: last,
+                    prompt_id: None,
+                    text: Some(constraint.into()),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        ledger::append_event(&pool, session, &start(100003, current, objective))
+            .await
+            .unwrap();
+        projections::insert_run(
+            &pool,
+            current,
+            session,
+            objective,
+            AgentMode::Explore,
+            "recording",
+            "{}",
+        )
+        .await
+        .unwrap();
+        let skill = dir.path().join("database-skill");
+        write_ci_skill_package(&skill);
+        let manifest = skill.join("skill.toml");
+        let body = std::fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("test.fix-flaky-ci", "test.database-migration")
+            .replace("Fix Flaky CI", "Inspect database migration")
+            .replace(
+                "Diagnose and repair flaky CI test failures.",
+                "Inspect the database migration.",
+            )
+            .replace("ci failure", "database")
+            .replace("flaky test", "database migration");
+        std::fs::write(&manifest, body).unwrap();
+        Registry::new()
+            .register_package(&pool, &skill, Scope::Repository(repository))
+            .await
+            .unwrap();
+
+        let broker = ApprovalBroker::new();
+        let runtime = FrameworkAgentRuntime::new(
+            ModelRegistry::new(Vec::new()),
+            PolicyEngine::with_defaults(),
+            broker.clone(),
+            SubscriptionHub::new(),
+            run_journal(&pool, &broker),
+            artifact_sink(&pool, executor.artifacts()),
+        );
+        let driver = RecordingDriver {
+            transcripts: Default::default(),
+            first_request: Default::default(),
+        };
+        let began = Instant::now();
+        let (prior, read) =
+            crate::session_history::project_prior(&pool, session, current, VERBATIM_RUNS)
+                .await
+                .unwrap();
+        let replay = began.elapsed();
+        assert_eq!(read, 2);
+        assert!(
+            matches!(&prior[0], TurnItem::ToolResult{output,..} if !output.contains("test.database-migration"))
+        );
+        let prior = executor
+            .refresh_seed(
+                session,
+                current,
+                repository,
+                objective,
+                executor.hydrate_tool_artifacts(prior).await,
+            )
+            .await;
+        let ctx = RunContext::new(
+            session,
+            current,
+            objective,
+            AgentMode::Explore,
+            repo.path(),
+            repo.path(),
+        )
+        .with_prior(prior.clone());
+        runtime
+            .execute_run(&driver, ctx, CancellationToken::never())
+            .await
+            .unwrap();
+        let first_request = driver.first_request.get().unwrap().duration_since(began);
+        let full = Instant::now();
+        let mut expected = crate::session_history::continuation_prior(
+            ledger::load_events(&pool, session).await.unwrap(),
+            current,
+            VERBATIM_RUNS,
+        );
+        expected[0] = prior[0].clone();
+        eprintln!("cold 100000 rows {elapsed:?}, replay {read} rows {replay:?}, through first request {first_request:?}, full replay {:?}",full.elapsed());
+        assert_eq!(prior, expected);
+        let transcripts = driver.transcripts.lock().unwrap();
+        let first = &transcripts[0];
+        assert!(
+            matches!(&first[0],TurnItem::ToolResult{output,..} if output.contains("test.database-migration"))
+        );
+        assert!(first
+            .iter()
+            .any(|t| matches!(t,TurnItem::Assistant(s) if s.contains("preserve layout"))));
+        assert!(first.contains(&TurnItem::Steering(constraint.into())));
+        assert_eq!(first.last(), Some(&TurnItem::Objective(objective.into())));
+    }
+
+    #[tokio::test]
+    async fn continuation_seed_replaces_stale_cards_with_fresh_context() {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = RuntimePaths::from_data_dir(dir.path().to_path_buf());
         paths.ensure_directories().expect("directories");
@@ -7946,15 +9109,15 @@ api_key_env = "CODYPENDENT_TEST_EXECUTOR_AUTHJSON_UNSET_9c1d"
             .build_run_seed(session, current_run, repository, "the follow up")
             .await;
 
-        // The seed re-carries the stored manifest as its head turn…
+        // The fresh manifest replaces the old one without duplicating it.
         match prior.first() {
             Some(TurnItem::ToolResult { tool, output, .. }) => {
                 assert_eq!(tool, CONTEXT_PSEUDO_TOOL);
                 assert!(
                     !output.contains("pkg engine")
                         && output.contains("graph.find_symbols")
-                        && output.contains("test.fix-flaky-ci"),
-                    "the stored manifest content must re-enter the seed: {output}"
+                        && !output.contains("test.fix-flaky-ci"),
+                    "the stored manifest must be replaced: {output}"
                 );
             }
             other => panic!("expected the context turn at the seed head, got {other:?}"),
@@ -7964,8 +9127,15 @@ api_key_env = "CODYPENDENT_TEST_EXECUTOR_AUTHJSON_UNSET_9c1d"
             .iter()
             .any(|t| matches!(t, TurnItem::Objective(o) if o == "first objective")));
 
-        // The trace got the one-line marker — the manifest note still appears
-        // exactly ONCE (the first run's), never re-emitted by the follow-up.
+        assert_eq!(
+            prior
+                .iter()
+                .filter(
+                    |turn| matches!(turn,TurnItem::ToolResult{tool,..} if tool==CONTEXT_PSEUDO_TOOL)
+                )
+                .count(),
+            1
+        );
         let events = ledger::load_events(&pool, session).await.expect("load");
         let manifest_notes = events
             .iter()
@@ -7976,14 +9146,7 @@ api_key_env = "CODYPENDENT_TEST_EXECUTOR_AUTHJSON_UNSET_9c1d"
                 )
             })
             .count();
-        assert_eq!(manifest_notes, 1, "no re-assembled manifest on a follow-up");
-        assert!(
-            events.iter().any(|event| matches!(
-                &event.body,
-                EventBody::NoteAppended { text, .. } if text == CONTINUATION_CONTEXT_NOTE
-            )),
-            "the continuation marker opens the follow-up's trace"
-        );
+        assert_eq!(manifest_notes, 2, "a fresh manifest on each run");
     }
 
     /// The ACP path of review item 1: the seeded context turn renders as a
@@ -8035,6 +9198,30 @@ api_key_env = "CODYPENDENT_TEST_EXECUTOR_AUTHJSON_UNSET_9c1d"
                 && !cont.contains("=== REPOSITORY MAP ==="),
             "the manifest retains skill and graph-tool guidance without legacy graph contents:\n{cont}"
         );
+    }
+
+    #[test]
+    fn portable_handoff_keeps_goals_commands_and_newest_request() {
+        let turns = vec![
+            TurnItem::Objective("Never change the schema".into()),
+            TurnItem::Assistant("界".repeat(400000)),
+            TurnItem::Assistant("Tests failed in validation".into()),
+        ];
+        let small = render_acp_prompt_with_budget(&turns, "Continue", 16_384);
+        assert!(
+            small.len() <= 16384
+                && small.contains("Never change the schema")
+                && small.ends_with("Continue")
+        );
+        let text = render_acp_prompt(&turns, "Continue with Claude");
+        assert!(
+            text.len() <= 1024 * 1024
+                && text.contains("Never change the schema")
+                && text.contains("Tests failed")
+                && text.ends_with("Continue with Claude")
+        );
+        let huge = "🧪".repeat(300000);
+        assert!(render_acp_prompt(&turns, &huge).ends_with(&huge));
     }
 
     #[test]

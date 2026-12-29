@@ -552,7 +552,7 @@ pub fn classify_run_failure(
                     false,
                     Some(UserAction::ReconfigureModel),
                 )),
-                Framework::ServiceContentFilter { message } => Some(classified(
+                Framework::ServiceContentFilter { message, .. } => Some(classified(
                     "model.content-filter",
                     format!("the provider's content filter refused the request: {message}"),
                     false,
@@ -2073,6 +2073,19 @@ impl NativeChatClient {
                     } else {
                         serde_json::json!({"text":t.text})
                     }),
+                    Content::Data(image) if image.media_type.as_deref() == Some("image/jpeg") => {
+                        let data = image
+                            .uri
+                            .strip_prefix("data:image/jpeg;base64,")
+                            .ok_or_else(|| {
+                                Error::service_invalid_request("invalid JPEG data URI")
+                            })?;
+                        parts.push(if anthropic {
+                            serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":data}})
+                        } else {
+                            serde_json::json!({"inlineData":{"mimeType":"image/jpeg","data":data}})
+                        });
+                    }
                     Content::FunctionCall(c) => {
                         let args = c
                             .parse_arguments()
@@ -3020,7 +3033,7 @@ impl HeaderAuthChatClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let retry_after_ms = retry_after_hint_ms(resp.headers());
-            let text = error_body(resp).await;
+            let text = clamp_error_body(resp.text().await.unwrap_or_default());
             let mut message = format!("OpenAI-compatible API error {status}: {text}");
             if let Some(ms) = retry_after_ms {
                 message.push_str(&format!(" [retry-after-ms={ms}]"));
@@ -3114,7 +3127,11 @@ impl agent_framework_core::client::ChatClient for HeaderAuthChatClient {
         use futures::StreamExt;
         let body = self.build_body(&messages, &options, true);
         let resp = self.post(&body).await?;
-        Ok(agent_framework_openai::parse_sse_stream(resp).boxed())
+        // The framework's parser only consumes the byte stream. Keep the
+        // response adapter local until the framework moves to reqwest 0.13.
+        let stream = reqwest012::Body::wrap_stream(resp.bytes_stream());
+        let input = http::Response::new(stream);
+        Ok(agent_framework_openai::parse_sse_stream(input.into()).boxed())
     }
 
     fn model(&self) -> Option<&str> {
@@ -5335,18 +5352,10 @@ base_url = "http://127.0.0.1:8078/desktop-csv/v1"
         (format!("http://{address}/v1beta"), task)
     }
 
-    /// The HIGH-severity auth-flatten regression: an azure-shaped provider
-    /// (catalog auth `header = "api-key"`, `prefix = ""` — the built-in
-    /// `azure-openai` entry) must round-trip its key under `api-key`, not
-    /// under a hardcoded `Authorization: Bearer`. `check_model` is asserted
-    /// on the wire; `client_for` must agree because both resolve the same
-    /// [`EndpointAuth`].
     #[cfg(feature = "provider-openai")]
-    #[tokio::test]
-    async fn check_model_sends_the_catalog_declared_api_key_header_for_azure() {
+    fn azure_test_registry(url: String) -> (ModelRegistry, ModelId) {
         use crate::auth::AuthStore;
         let id = model_id("azure-openai/gpt-5.1");
-        let (url, server) = capture_server(r#"{"data":[{"id":"gpt-5.1"}]}"#).await;
         let mut auth = AuthStore::default();
         auth.set(id.0.as_str(), "azure-secret-key");
         let registry = ModelRegistry::new([ModelConfig {
@@ -5359,6 +5368,52 @@ base_url = "http://127.0.0.1:8078/desktop-csv/v1"
             provider_id: Some("azure-openai".to_string()),
         }])
         .with_auth(auth);
+        (registry, id)
+    }
+
+    #[cfg(feature = "provider-openai")]
+    #[tokio::test]
+    async fn openai_stream_preserves_provider_headers_and_fragmented_unicode() {
+        use agent_framework_core::types::{ChatOptions, ChatResponse, Message};
+        use futures::TryStreamExt;
+
+        let body = concat!(
+            r#"data: {"model":"served","choices":[{"delta":{"content":"€"}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            "\n\ndata: [DONE]\n\n"
+        );
+        let (url, server) = bytewise_native_server(body.into()).await;
+        let (registry, id) = azure_test_registry(url);
+        let updates = registry
+            .client_for(&id)
+            .await
+            .unwrap()
+            .get_streaming_response(vec![Message::user("ping")], ChatOptions::default())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let response = ChatResponse::from_updates(updates);
+        assert_eq!(response.text(), "€");
+        assert_eq!(response.model.as_deref(), Some("served"));
+        let request = server.await.unwrap().to_ascii_lowercase();
+        assert!(request.contains("api-key: azure-secret-key"));
+        assert!(!request.contains("authorization:"));
+    }
+
+    /// The HIGH-severity auth-flatten regression: an azure-shaped provider
+    /// (catalog auth `header = "api-key"`, `prefix = ""` — the built-in
+    /// `azure-openai` entry) must round-trip its key under `api-key`, not
+    /// under a hardcoded `Authorization: Bearer`. `check_model` is asserted
+    /// on the wire; `client_for` must agree because both resolve the same
+    /// [`EndpointAuth`].
+    #[cfg(feature = "provider-openai")]
+    #[tokio::test]
+    async fn check_model_sends_the_catalog_declared_api_key_header_for_azure() {
+        let (url, server) = capture_server(r#"{"data":[{"id":"gpt-5.1"}]}"#).await;
+        let (registry, id) = azure_test_registry(url);
 
         registry
             .check_model(&id)
@@ -5759,6 +5814,42 @@ prefix = "Key "
         assert!(stream_request.starts_with(
             "POST /v1beta/models/gemini-test:streamGenerateContent?alt=sse&region=north+west&token=a%26b "
         ));
+    }
+
+    #[cfg(feature = "provider-openai")]
+    #[test]
+    fn browser_image_uses_native_provider_formats() {
+        use agent_framework_core::types::{ChatOptions, Content, DataContent, Message, Role};
+        let cfg = ModelConfig {
+            id: model_id("fixture"),
+            provider: "openai-compatible".into(),
+            base_url: "http://127.0.0.1:8181".into(),
+            model: "test".into(),
+            api_key_env: String::new(),
+            provider_id: None,
+            context_tokens: None,
+        };
+        let messages = [Message::with_contents(
+            Role::user(),
+            vec![Content::Data(DataContent::from_bytes(
+                b"jpeg",
+                "image/jpeg",
+            ))],
+        )];
+        for (protocol, path) in [
+            (
+                NativeProtocol::Anthropic,
+                "/messages/0/content/0/source/data",
+            ),
+            (
+                NativeProtocol::Gemini,
+                "/contents/0/parts/0/inlineData/data",
+            ),
+        ] {
+            let client = NativeChatClient::new(&cfg, protocol, "").unwrap();
+            let body = client.body(&messages, &ChatOptions::default()).unwrap();
+            assert_eq!(body.pointer(path).unwrap(), "anBlZw==");
+        }
     }
 
     #[cfg(feature = "provider-openai")]

@@ -71,6 +71,8 @@ pub enum PaletteCommand {
     VoiceSpeak,
     /// Open the theme picker (7 built-in variants + installed packs).
     Theme,
+    /// Choose a conversation layout without switching workspace panes.
+    RunLayout,
     /// Flip between the chat and workspace layouts.
     ToggleLayout,
     /// Toggle the help overlay.
@@ -345,6 +347,13 @@ pub const COMMANDS: &[PaletteEntry] = &[
         group: "Session",
     },
     PaletteEntry {
+        command: PaletteCommand::RunLayout,
+        title: "/layout  Run layout",
+        description: "choose a run layout by name or number · /layout 2 for Workbench",
+        key: "—",
+        group: "Session",
+    },
+    PaletteEntry {
         command: PaletteCommand::ToggleLayout,
         title: "Toggle layout",
         description: "switch between chat and workspace panes",
@@ -396,6 +405,15 @@ pub const COMMANDS: &[PaletteEntry] = &[
     },
 ];
 
+/// The palette usually receives "layout 2" (the opening slash is a hotkey).
+/// Text pasted into the composer and accessible input include the slash.
+pub(crate) fn layout_argument(query: &str) -> Option<&str> {
+    let query = query.trim();
+    let input = query.strip_prefix('/').unwrap_or(query);
+    let (cmd, arg) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    cmd.eq_ignore_ascii_case("layout").then(|| arg.trim())
+}
+
 /// The commands matching `query`, ranked by intent. An empty query preserves
 /// the curated table order. A non-empty query prefers an exact title/word/key,
 /// then title prefixes, then title/description substrings. This matters for
@@ -406,6 +424,12 @@ pub fn filtered(query: &str) -> Vec<&'static PaletteEntry> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return COMMANDS.iter().collect();
+    }
+    if layout_argument(&needle).is_some_and(|arg| !arg.is_empty()) {
+        return COMMANDS
+            .iter()
+            .filter(|row| row.command == PaletteCommand::RunLayout)
+            .collect();
     }
 
     let mut matches: Vec<_> = COMMANDS
@@ -422,6 +446,9 @@ pub fn filtered(query: &str) -> Vec<&'static PaletteEntry> {
 /// Lower is a stronger palette match. Kept deliberately small and predictable:
 /// command discovery should feel smart without making ordering mysterious.
 fn palette_match_score(entry: &PaletteEntry, needle: &str) -> Option<u8> {
+    if entry.command == PaletteCommand::Sessions && matches!(needle, "resume" | "/resume") {
+        return Some(0);
+    }
     let title = entry.title.to_lowercase();
     let description = entry.description.to_lowercase();
     let key = entry.key.to_lowercase();
@@ -466,6 +493,22 @@ mod tests {
     #[test]
     fn empty_query_matches_every_command() {
         assert_eq!(filtered("").len(), COMMANDS.len());
+    }
+
+    #[test]
+    fn resume_prefers_the_session_picker_and_keeps_run_controls_searchable() {
+        let entries = filtered(" RESUME ");
+        assert_eq!(entries[0].command, PaletteCommand::Sessions);
+        assert!(entries
+            .iter()
+            .any(|e| e.command == PaletteCommand::PauseResume));
+        assert_eq!(filtered("/resume")[0].command, PaletteCommand::Sessions);
+        assert_eq!(filtered("sessions")[0].command, PaletteCommand::Sessions);
+        assert_eq!(
+            filtered("resume run")[0].command,
+            PaletteCommand::PauseResume
+        );
+        assert_eq!(filtered("new")[0].command, PaletteCommand::NewRun);
     }
 
     #[test]

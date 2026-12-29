@@ -34,6 +34,8 @@
 //! codypendent plugin diff installed.toml update.toml
 //! ```
 
+mod graph_find;
+
 use std::path::PathBuf;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -75,6 +77,10 @@ struct Cli {
     /// themed UI.
     #[arg(long, global = true)]
     theme: Option<String>,
+    #[arg(long, hide = true, conflicts_with = "accessible")]
+    desktop_pty: Option<SessionId>,
+    #[arg(long, hide = true, requires = "desktop_pty")]
+    desktop_session: Option<SessionId>,
     /// Use the cooked, line-oriented accessible client for the bare invocation.
     /// No raw mode, alternate screen, mouse capture, colour, or Unicode chrome
     /// is emitted. `--plain` is an alias for scripts and limited terminals.
@@ -88,6 +94,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum TopCommand {
+    /// Show or set the first Build baseline for this checkout. Existing sessions keep their snapshots.
+    Baseline {
+        /// working-copy includes saved edits and non-ignored new files. head uses committed files.
+        #[arg(value_parser = ["head", "working-copy"])]
+        selection: Option<String>,
+    },
     /// Run the daemon in-process. `codypendent __daemon` *is* the daemon — the
     /// hidden self-spawn target `ensure_daemon` launches as `current_exe
     /// __daemon`, so an updated `codypendent` always runs a matching daemon.
@@ -991,6 +1003,8 @@ enum IndexCommand {
 
 #[derive(Subcommand)]
 enum GraphCommand {
+    /// Search saved code and trace calls directly without starting a model.
+    Find(graph_find::Find),
     /// Fold this repository's code graph now, and report what the fold saw:
     /// files walked, files folded, nodes and edges written, a per-language
     /// breakdown, and — the point of the command — every file extension that
@@ -1943,11 +1957,13 @@ async fn run() -> anyhow::Result<()> {
         theme_select::resolve_theme_override(cli.theme, std::env::var("CODYPENDENT_THEME").ok());
     let Some(command) = cli.command else {
         // Bare `codypendent`: open the TUI for the current directory's repo.
-        return tui::run(
+        return tui::run_linked(
             &paths,
             std::env::current_dir()?,
             theme_override,
             cli.accessible,
+            cli.desktop_pty,
+            cli.desktop_session,
         )
         .await;
     };
@@ -1957,6 +1973,16 @@ async fn run() -> anyhow::Result<()> {
         TopCommand::InternalDaemon => unreachable!("__daemon is dispatched before the match"),
         TopCommand::InternalDesktopToolsMcp { .. } => {
             unreachable!("desktop MCP proxy is dispatched before the match")
+        }
+        TopCommand::Baseline { selection } => {
+            let repository =
+                codypendent_cli::repo_anchor::anchor_repository_path(&std::env::current_dir()?);
+            if let Some(choice) = selection {
+                codypendent_daemon::baseline::set(&paths.data_dir, &repository, &choice)?;
+            }
+            let choice = codypendent_daemon::baseline::get(&paths.data_dir, &repository)?;
+            println!("{}  {choice}", repository.display());
+            Ok(())
         }
         TopCommand::Daemon { command } => match command {
             DaemonCommand::Start => commands::start(&paths).await,
@@ -2007,6 +2033,7 @@ async fn run() -> anyhow::Result<()> {
             command: IndexCommand::Rebuild,
         } => commands::index_rebuild(&paths).await,
         TopCommand::Graph { command } => match command {
+            GraphCommand::Find(search) => search.run().await,
             GraphCommand::Build { repo, json } => commands::graph_build(&paths, repo, json).await,
             GraphCommand::Status { repo, json } => commands::graph_status(&paths, repo, json).await,
             GraphCommand::Show {

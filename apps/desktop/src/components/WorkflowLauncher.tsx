@@ -189,7 +189,9 @@ export function WorkflowLauncher({ transport, repository = null, connectionEpoch
             <label className="workflow-launcher-search"><Search size={15} aria-hidden="true" /><span className="workflow-launcher-sr-only">Filter Loaded Workflows</span><input value={editor.query} placeholder="Filter loaded workflows…" onChange={event => updateEditor(current => ({ ...current, query: event.target.value }), true)} disabled={editor.pending} /></label>
             <p className="workflow-launcher-count">{filtered.length} of {items.length} loaded definitions</p>
             <ul aria-label="Available Workflows">{filtered.map(entry => <li key={entry.id}><button type="button" aria-pressed={selected?.id === entry.id} disabled={editor.pending || Boolean(unavailable)} onClick={() => choose(entry)}>
-              <strong>{entry.id}</strong>{entry.description && <span>{entry.description}</span>}<small>{origin(entry)} · v{entry.version} · {entry.node_count} steps</small>
+              <strong>{entry.id}</strong>{" "}
+              {entry.description && <span>{entry.description} </span>}
+              <small>{origin(entry)} · v{entry.version} · {entry.node_count} steps</small>
             </button></li>)}</ul>
             {filtered.length === 0 && <p className="workflow-launcher-state">No loaded definitions match this filter.</p>}
           </div>

@@ -6,7 +6,7 @@
 //! so a forged payload never reaches the JSON deserializer. The comparison is
 //! constant-time (via [`Mac::verify_slice`]) to avoid a timing oracle.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 /// HMAC-SHA256, the algorithm named by the `sha256=` prefix.

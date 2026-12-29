@@ -5,38 +5,28 @@
       "description": "Data sensitivity classification hierarchy.",
       "oneOf": [
         {
+          "const": "public",
           "description": "Publicly shareable data.",
-          "enum": [
-            "public"
-          ],
           "type": "string"
         },
         {
+          "const": "internal",
           "description": "Internal organization data.",
-          "enum": [
-            "internal"
-          ],
           "type": "string"
         },
         {
+          "const": "confidential",
           "description": "Confidential data requiring elevated access.",
-          "enum": [
-            "confidential"
-          ],
           "type": "string"
         },
         {
+          "const": "secret",
           "description": "Highly sensitive secrets and credentials.",
-          "enum": [
-            "secret"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized classification. Treated as at least as restrictive as Secret.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -110,7 +100,7 @@
       "type": "object"
     },
     "PolicySnapshot": {
-      "description": "Narrowed policy snapshot delivered from control plane to daemon. The local daemon uses this strictly as narrowing inputs (`local.strictest(remote)`).",
+      "description": "Narrowed policy snapshot delivered from control plane to daemon.\nThe local daemon uses this strictly as narrowing inputs (`local.strictest(remote)`).",
       "properties": {
         "max_classification": {
           "$ref": "#/definitions/DataClassification"
@@ -119,11 +109,11 @@
           "$ref": "#/definitions/PublicationClass"
         },
         "payload_hash": {
-          "type": "string"
+          "$ref": "#/definitions/Sha256Digest"
         },
         "policy_version": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "received_at": {
@@ -135,12 +125,12 @@
         }
       },
       "required": [
-        "max_classification",
-        "max_publication_class",
-        "payload_hash",
         "policy_version",
+        "max_publication_class",
+        "max_classification",
+        "restrictions",
         "received_at",
-        "restrictions"
+        "payload_hash"
       ],
       "type": "object"
     },
@@ -148,48 +138,40 @@
       "description": "Publication class hierarchy. Defines how far data may be synchronized or shared.",
       "oneOf": [
         {
+          "const": "private-local",
           "description": "Stays on the local machine only; never sent off-device.",
-          "enum": [
-            "private-local"
-          ],
           "type": "string"
         },
         {
+          "const": "metadata-shared",
           "description": "Bounded operational metadata only (e.g. session counts, run states). No titles/content.",
-          "enum": [
-            "metadata-shared"
-          ],
           "type": "string"
         },
         {
+          "const": "content-shared",
           "description": "Shared session and artifact titles and content summaries within the organization.",
-          "enum": [
-            "content-shared"
-          ],
           "type": "string"
         },
         {
+          "const": "organization-knowledge",
           "description": "Indexed in the shared organization knowledge graph.",
-          "enum": [
-            "organization-knowledge"
-          ],
           "type": "string"
         },
         {
+          "const": "public-marketplace",
           "description": "Signed and publishable to the public marketplace.",
-          "enum": [
-            "public-marketplace"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unknown or newer publication class. Treated as strictly local (strictest rank).",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "Sha256Digest": {
+      "description": "A 64-character lowercase hexadecimal SHA-256 digest.",
+      "type": "string"
     }
   },
   "properties": {
@@ -207,10 +189,10 @@
     }
   },
   "required": [
-    "data_classification",
-    "publication_class",
+    "snapshot",
     "restrictions",
-    "snapshot"
+    "publication_class",
+    "data_classification"
   ],
   "title": "PolicyCatalog",
   "type": "object"

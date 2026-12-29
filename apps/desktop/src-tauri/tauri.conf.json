@@ -6,8 +6,8 @@
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeDevCommand": "python3 scripts/prepare-monty-runtime.py && python3 scripts/prepare-embedding-runtime.py && npm run dev",
-    "beforeBuildCommand": "python3 scripts/prepare-monty-runtime.py --output ../../target/release && python3 scripts/prepare-embedding-runtime.py --output ../../target/release && npm run build"
+    "beforeDevCommand": "python3 scripts/prepare-monty-runtime.py && python3 scripts/prepare-embedding-runtime.py && python3 scripts/prepare-language-servers.py --dev && npm run dev",
+    "beforeBuildCommand": "python3 scripts/prepare-monty-runtime.py --output ../../target/release && python3 scripts/prepare-embedding-runtime.py --output ../../target/release && python3 scripts/prepare-language-servers.py && npm run build"
   },
   "app": {
     "windows": [
@@ -16,12 +16,14 @@
         "width": 1280,
         "height": 840,
         "resizable": true,
+        "backgroundThrottling": "disabled",
+        "dragDropEnabled": false,
         "minWidth": 780,
         "minHeight": 520
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self' cody-sandbox: http://cody-sandbox.localhost https://cody-sandbox.localhost data:"
+      "csp": "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'self' cody-sandbox: http://cody-sandbox.localhost https://cody-sandbox.localhost data: https: http://localhost:* http://127.0.0.1:*"
     }
   },
   "bundle": {
@@ -32,8 +34,13 @@
     "resources": {
       "resources/monty-license.txt": "licenses/monty.txt",
       "resources/embedding-runtime/": "embedding-runtime/",
+      "resources/language-servers/": "language-servers/",
       "../../../LICENSE": "licenses/CODYPENDENT_LICENSE",
-      "../../../third_party/tantivy-sstable/LICENSE": "licenses/TANTIVY_SSTABLE_LICENSE"
+      "../../../third_party/tantivy-sstable/LICENSE": "licenses/TANTIVY_SSTABLE_LICENSE",
+      "../../../third_party/libbz2-rs-sys/LICENSE": "licenses/LIBBZ2_RS_SYS_LICENSE",
+      "../../../third_party/zstd-sys/LICENSE": "licenses/ZSTD_SYS_LICENSE",
+      "../../../third_party/zstd-sys/LICENSE.BSD-2-Clause": "licenses/ZSTD_SYS_LICENSE.BSD-2-Clause",
+      "../../../third_party/zstd-sys/LICENSE.BSD-3-Clause": "licenses/ZSTD_SYS_LICENSE.BSD-3-Clause"
     },
     "targets": [
       "app",

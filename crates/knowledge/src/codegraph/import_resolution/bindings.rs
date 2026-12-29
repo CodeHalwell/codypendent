@@ -146,3 +146,33 @@ pub(super) fn rust_use(node: Node, source: &str, prefix: &str, bindings: &mut Ve
         }
     }
 }
+
+pub(super) fn explicit_bindings(root: Node, source: &str, language: Language) -> Vec<Binding> {
+    let mut bindings = match language {
+        Language::Python => python_bindings(root, source),
+        Language::TypeScript | Language::Tsx | Language::JavaScript => ecma_bindings(root, source),
+        Language::Rust => {
+            let mut bindings = Vec::new();
+            for item in root
+                .named_children(&mut root.walk())
+                .filter(|node| node.kind() == "use_declaration")
+            {
+                if let Some(argument) = item.child_by_field_name("argument") {
+                    rust_use(argument, source, "", &mut bindings);
+                }
+            }
+            bindings
+        }
+    };
+    let shadowed = shadowed_names(root, source);
+    let separator = language.separator();
+    let mut counts = HashMap::new();
+    for binding in &bindings {
+        *counts.entry(binding.local.clone()).or_insert(0) += 1;
+    }
+    bindings.retain(|binding| {
+        counts.get(&binding.local) == Some(&1)
+            && !shadowed.contains(binding.local.split(separator).next().unwrap_or(""))
+    });
+    bindings
+}

@@ -1,0 +1,141 @@
+.ide-workspace {
+  --ide-file-surface: var(--ide-editor, var(--cody-canvas));
+  --ide-file-active: var(--ide-selection, var(--cody-inset));
+  --ide-file-accent: var(--ide-tab, var(--cody-accent));
+  container-name: files;
+}
+.ide-editor-deck, .ide-file-stage, .ide-project:not([hidden]) {
+  display: flex;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+.ide-editor-deck { position: relative; }
+.ide-file-stage, .ide-project { flex-direction: column; }
+.ide-file-stage { background: var(--ide-file-surface); flex: 1; }
+.ide-project {
+  width: var(--ide-explorer-width, 224px);
+  flex: none;
+  border-right: 1px solid var(--cody-border);
+  background: var(--cody-panel);
+  color: var(--cody-text-secondary);
+}
+.ide-project-head, .ide-file-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  min-width: 0;
+  height: 43px;
+  background: var(--cody-panel);
+  border-bottom: 1px solid var(--cody-border);
+}
+.ide-project-head { padding: 0 8px 0 16px; }
+.ide-project-head strong { font-weight: 550; margin-right: auto; }
+.ide-project > .wb-scroll, .ide-file-stage .wb-editor { flex: 1; }
+.ide-project .wb-row { border-radius: 0; padding-left: 14px; gap: 7px; }
+.ide-project .wb-leaf { padding-left: 34px; }
+.ide-project .wb-status, .ide-project details .wb-row span:last-child { margin-left: auto; padding-right: 6px; }
+.ide-project .wb-tree .wb-tree { border: none; padding: 0; margin-left: 15px; }
+.ide-project .wb-folder { color: var(--cody-text-muted); }
+.ide-project .wb-row[aria-current="true"] { background: var(--ide-file-active); color: var(--ide-file-accent); }
+.ide-project button.ide-directory { text-transform: uppercase; font-size: 11px; font-weight: 650; letter-spacing: .05em; margin: 8px 0 3px; }
+.ide-project details { border-top: 1px solid var(--cody-border); max-height: 28%; overflow: auto; }
+.ide-project summary {
+  position: sticky; top: 0; cursor: pointer; padding: 8px 16px;
+  background: var(--cody-panel); font-weight: 550;
+}
+.ide-project summary::marker { color: var(--cody-text-muted); font-size: 10px; }
+.ide-project summary:focus-visible { outline: 2px solid var(--ide-file-accent); outline-offset: -2px; }
+.ide-tabs, .ide-file-tab { display: flex; height: 100%; }
+.ide-tabs { min-width: 0; overflow-x: auto; scrollbar-width: thin; }
+.ide-file-tab {
+  flex: none; align-items: center; color: var(--cody-text-muted); padding: 0 6px 0 10px;
+  border-right: 1px solid var(--cody-border);
+}
+.ide-file-tab[data-current="true"] {
+  color: var(--cody-text);
+  background: var(--ide-file-surface);
+  box-shadow: inset 0 2px var(--ide-file-accent);
+}
+.ide-file-tab > button:first-child { height: 100%; max-width: 205px; gap: 8px; }
+.ide-file-tab > button:first-child:hover { background: transparent; color: var(--cody-text); }
+.ide-empty {
+  display: flex; flex-direction: column; align-items: center;
+  margin: auto; max-width: 90%; overflow-y: auto; padding: 12px 0;
+}
+.ide-empty > button { gap: 8px; padding: 4px 10px; color: var(--cody-text-muted); max-width: 100%; }
+.ide-empty > button:hover { color: var(--cody-text); }
+.ide-empty .welcome-actions { margin: 14px 0 6px; }
+.ide-breadcrumbs, .ide-breadcrumbs .wb-actions-row, .ide-trail, .ide-trail > span {
+  display: flex; align-items: center; gap: 6px; color: var(--cody-text-muted); font-size: 12px;
+}
+.ide-breadcrumbs { min-height: 38px; padding: 4px 10px 4px 18px; flex-wrap: wrap; }
+.ide-trail { flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.ide-trail > span { flex: none; }
+.ide-breadcrumbs .wb-actions-row { padding: 0; border: none; }
+.ide-breadcrumbs button { white-space: nowrap; }
+.ide-breadcrumbs .ide-send-code { color: var(--cody-link); gap: 6px; padding: 5px 8px; }
+.ide-breadcrumbs .ide-send-code svg { color: inherit; }
+
+/* Keep the native textarea responsible for caret, IME, selection and scrolling.
+   The small visible portion of the highlighted layer mirrors the same metrics. */
+.ide-source {
+  position: relative; overflow: hidden; flex: 1; min-height: 0; --gutter: 7ch;
+  font: 14px/var(--ide-source-line) var(--cody-mono);
+}
+.ide-paint, .ide-workspace .ide-source textarea {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  font: inherit;
+  font-variant-ligatures: none;
+  letter-spacing: normal;
+  tab-size: 4;
+  white-space: pre;
+  padding: 7px 0;
+}
+.ide-paint { pointer-events: none; user-select: none; }
+.ide-source-row { display: flex; height: var(--ide-source-line); }
+.ide-source-row[data-current="true"] { background: color-mix(in srgb, var(--cody-text) 7%, var(--ide-file-surface)); }
+.ide-line-number {
+  flex: none; position: relative; z-index: 1; width: var(--gutter);
+  text-align: right; padding-right: 1.5ch; color: var(--cody-text-faint);
+  background: var(--ide-file-surface); box-sizing: border-box;
+}
+.ide-source-row[data-current="true"] .ide-line-number { color: var(--cody-text); background: inherit; }
+.ide-line-text { flex: none; }
+.ide-workspace .ide-source textarea {
+  left: var(--gutter); width: calc(100% - var(--gutter)); height: 100%;
+  background: transparent; color: transparent; caret-color: var(--ide-file-accent);
+  border: 0; border-radius: 0; margin: 0; resize: none; overflow: auto;
+}
+.ide-workspace .ide-source textarea::selection { background: color-mix(in srgb, var(--ide-file-accent) 33%, transparent); }
+.ide-workspace .ide-source textarea:focus-visible { outline: none; }
+.ide-workspace .ide-source:focus-within { box-shadow: inset 2px 0 var(--ide-file-accent); }
+.ide-comment { color: var(--cody-text-faint); }
+.ide-literal { color: light-dark(#197343, #99d6a2); }
+.ide-type { color: light-dark(#9a4f16, #f7c07a); }
+.ide-call { color: light-dark(#125fb4, #83bcfb); }
+.ide-keyword { color: light-dark(#7646ad, #c999f8); }
+@container files (max-width: 519px) {
+  .ide-project { position: absolute; inset: 0; width: 100%; z-index: 2; }
+  .ide-editor-deck:has(.ide-project:not([hidden])) .ide-file-stage { visibility: hidden; }
+}
+@media (forced-colors: active) {
+  .ide-paint { display: none; }
+  .ide-workspace .ide-source textarea { color: CanvasText; left: 0; width: 100%; }
+}
+.ide-find {
+  position: absolute; inset: 5px 10px auto auto; z-index: 6; max-width: calc(100% - 20px);
+  display: flex; gap: 5px; align-items: center; background: var(--cody-panel-raised);
+  border-radius: 7px; border: 1px solid var(--cody-border-strong); padding: 5px;
+  color: var(--cody-text-muted); font: 12px var(--cody-font);
+}
+.ide-find input { min-width: 0; font: inherit; padding: 5px; background: var(--cody-inset); color: var(--cody-text); border: 1px solid var(--cody-border); border-radius: 4px; }
+.ide-find button { padding: 4px; }
+.ide-find span { white-space: nowrap; }
+.ide-file-tab[data-dirty=true] > button:first-child::after {
+  content: ""; border-radius: 50%; width: 7px; height: 7px; flex: none; background: var(--ide-file-accent);
+}
+.ide-file-tab[draggable=true] > button:first-child { cursor: grab; }
+.ide-file-tab[draggable=true] > button:first-child:active { cursor: grabbing; }

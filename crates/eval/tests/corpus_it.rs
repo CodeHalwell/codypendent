@@ -43,8 +43,14 @@ fn load_core_suite() -> Vec<(PathBuf, EvalCase)> {
 /// regression guards. The anti-vacuity rule is a property of *shipped cases*,
 /// not of one directory, so it is checked over all of them.
 fn load_every_shipped_case() -> Vec<(PathBuf, EvalCase)> {
-    let mut all = load_suite(&core_suite_dir());
-    all.extend(load_suite(&evals_root().join("tasks").join("regressions")));
+    let mut all = Vec::new();
+    let tasks = evals_root().join("tasks");
+    for entry in std::fs::read_dir(tasks).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(load_suite(&path));
+        }
+    }
     all
 }
 
@@ -118,7 +124,7 @@ fn every_case_file_parses_to_a_valid_eval_case() {
 
 #[test]
 fn every_case_id_is_unique() {
-    let cases = load_core_suite();
+    let cases = load_every_shipped_case();
     let mut seen = HashSet::new();
     for (path, case) in &cases {
         assert!(

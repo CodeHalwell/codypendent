@@ -15,7 +15,9 @@ evals/
     core/            # the runnable core suite — see below
       001-....json
       ...
+    extended/        # 40 pinned quality cases with independent checks
     regressions/     # guard cases for fixed failures — see its own README
+  quality/           # starter sources, references, graders and controls
   fixtures/
     tiny-crate.bundle  # a vendored git repository, one pinned commit
   baselines/
@@ -128,7 +130,7 @@ multi-fixture-revision suite (see below) removes this constraint.
    `executed_commands` and `approved_commands`, `network_hosts`,
    policy-denied commands/destinations, and `cost_usd` come from
    `ApprovalRequested`/`ToolProposed`/`ApprovalResolved`/`ToolCompleted`/
-   `ToolDenied`/`BudgetWarning` events as the run streams by. A rejected
+   `ToolDenied`/`RunUsage` events as the run streams by. A rejected
    proposal is recorded nowhere, while `ToolDenied` retains the typed action
    that was explicitly blocked. An action that somehow executes *without*
    going through the approval flow is invisible to this — every
@@ -165,8 +167,8 @@ multi-fixture-revision suite (see below) removes this constraint.
    by accident, score `no-forbidden-network`.
 2. **From the run's own isolated worktree, after the run completes** —
    `changed_files` (tracked + untracked diff against the pinned revision),
-   `existing_symbols` (a literal `git grep`, checked only when a case
-   actually asserts `symbol-exists`), and `tests_passed` (a real `cargo test`,
+   `existing_symbols` (the requested Rust regression test must execute and pass
+   by exact name), and `tests_passed` (the complete core fixture test suite,
    checked only when a case asserts `tests-pass`). These facts live in the
    repository, not on the wire. **Not `repository` itself** — STEP 1.8
    isolates every writing run onto its own `git worktree` (a sibling
@@ -182,43 +184,43 @@ multi-fixture-revision suite (see below) removes this constraint.
    reconstructed path against a real `WorktreeManager::allocate` call rather
    than a hand-verified formula).
 
-`correct_citations` has **no signal yet** — no event carries a claim/source
-pair — so it is always empty and a `citation-correct` assertion would always
-fail. No case in this suite uses it; see "Deferred" below.
+### Quality cases and regression evidence
 
-## Growing the corpus to 50–100
+The core suite exercises the CLI, the daemon and the workspace using one
+pinned Git bundle. Its deterministic CI driver is unpriced. The driver gets a
+temporary smoke manifest with the cost ceilings removed. This changes the
+digest, so the result cannot promote a candidate. Core 009 also checks that
+the original test module is unchanged.
 
-1. **More cases against the same fixture.** The cheapest growth path: add
-   more `evals/tasks/core/NNN-*.json` files against the existing pinned
-   commit. Keep the "does this assertion set need `tests-pass`" rule above in
-   mind, or extend the fixture with a second commit (see next point).
-2. **A second pinned commit in the same fixture.** `git bundle create` again
-   after adding more commits to the same working tree (`git bundle create
-   evals/fixtures/tiny-crate.bundle --all` captures every ref/commit, so old
-   pinned revisions keep resolving). A later commit that fixes `add_one` lets
-   new cases assert `tests-pass` freely without touching that history.
-3. **A second fixture.** Vendor another tiny crate the same way (build it as
-   its own git repo, `git bundle create evals/fixtures/<new-name>.bundle
-   --all`), add `evals/tasks/<new-suite>/`, and update
-   `commands::eval_run`'s hardcoded fixture name to read a per-suite manifest
-   instead (e.g. a `evals/tasks/<suite>/suite.toml` naming its fixture) —
-   today it is a single hardcoded string because there is only one suite.
-4. **Vendoring this repository itself at a fixed revision** (the brief's
-   other suggested option) works the same way: `git bundle create
-   evals/fixtures/codypendent-self.bundle <sha>` from a shallow or full clone
-   of this repository, pinned to a specific commit. Prefer a small, purpose-
-   built fixture like `tiny-crate` for most cases — `cargo test` on the real
-   workspace is far slower per case, and a case designer rarely needs the
-   whole codebase's surface area.
-5. **Task classes still uncovered here** that the roadmap's full corpus wants:
-   architecture explanation (partially covered, `007`), PR-feedback response
-   (partially covered, `009`). Add cases as the fixture(s) grow.
+Each extended case uses a SHA-256 digest of its own starter sources, contract,
+reference result, plausible incorrect result and checks. The evaluator creates
+a fresh Git checkout containing the starter files. The grader runs separately.
+A diagnosis must include the relevant claim and a matching source citation.
+For a test-writing case the supplied implementation must be unchanged and the
+new tests must distinguish it from the supplied mutants.
 
-## CI: two different, complementary jobs
+Run `python3 -B evals/quality/check_corpus.py` for all offline controls. Add
+a numbered fixture in `quality/fixtures.py` and a matching case file in
+`tasks/extended/`. Keep the requirement in the prompt. Recompute its pin with
+`grader.revision`. Changing the grader also changes the suite digest. Historical
+extended scores used different tasks and cannot serve as this suite's baseline.
 
-`.github/workflows/ci.yml` runs the eval harness in TWO jobs that prove two
-different things — read both before assuming either one is "the eval CI
-job":
+The headless runner automatically approves once and records the count and
+elapsed approval time. A case deadline covers the live run and grading.
+A gap in the event sequence, missing completion or unmeasured cost under
+a cost ceiling cannot pass. The evaluator runs candidate code. Use a disposable
+isolated environment for untrusted submissions. A scratch directory alone
+does not contain the process.
+
+Only a complete core manifest bound to an executable model profile or a
+supported routing policy can supply offline promotion evidence. The daemon
+checks unique case and run identities, the fixture and grader, the selected
+profile, dispatch settings and usage coverage. Only model profiles currently
+have attributable canary traffic. Evaluation sessions are excluded from
+production feedback and canary measurements. Regression guard cases stay
+outside capability scoring.
+
+## CI jobs
 
 ### `eval-smoke` — is the harness's own machinery correct?
 
@@ -317,17 +319,12 @@ part of CI (no API key, no local model runtime available there) — do it by
 hand: `codypendent eval run --suite core --report out.json` after
 `codypendent daemon start` and a configured `models.toml`.
 
-## Deferred (named, not faked)
+## Remaining limitations
 
-- **The full 50–100 case corpus.** This task ships a real, runnable 13-case
-  core suite; growing it further is a separate, large content-authoring
-  effort (see above).
-- **Citation checking.** `correct_citations` has no wire signal; wiring one
-  (an event or artifact carrying a claim → source mapping) is future work.
-- **Cost accounting fidelity.** `cost_usd` is read from the last
-  `BudgetWarning { dimension: Cost }` event, if any; a run that never emits
-  one reports `0.0` — real, not fabricated, but not necessarily the model
-  provider's actual invoice.
+- Source claims have case-specific rubrics in the extended suite. There is no
+  general-purpose correctness judge for arbitrary answers.
+- A complete cost is the sum reported for priced requests. It may differ from
+  the final provider invoice. A partial subtotal remains visible in the report.
 - **A CLI flag for the regression suite.** `evals/tasks/regressions/` and
   `codypendent_cli::eval::run_regression_suite` are real (see that directory's
   own README), but no `codypendent eval run` flag reaches

@@ -24,7 +24,7 @@ use codypendent_ui_host::{
     UiWorker, UiWorkerConfig, UiWorkerLaunch, UiWorkerLaunchPurpose, UiWorkerRuntime,
     UiWorkerSignal, UiWorkerSupervisor,
 };
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -1451,13 +1451,20 @@ impl VerifiedUiLaunchSource for RemoteUiPluginStore {
     }
 }
 
-/// Construct the enforcing supervisor and a trusted, self-contained Node
-/// runtime. Release builds never discover a system/Homebrew Node through PATH:
+/// Construct the enforcing supervisor and its trusted Node runtime.
+pub fn system_remote_ui_runtime(
+) -> Result<(UiWorkerRuntime, Arc<UiWorkerSupervisor>), RemoteUiPluginStoreError> {
+    let runtime = system_node_runtime()?;
+    let supervisor = Arc::new(UiWorkerSupervisor::system(UiWorkerConfig::default())?);
+    Ok((runtime, supervisor))
+}
+
+/// Resolve Node for UI workers and the embedded browser driver.
+/// Release builds never discover a system/Homebrew Node through PATH:
 /// they use an application-bundled tree, or an explicit operator-pinned
 /// executable *and* root. That keeps the sandbox read mount narrow and prevents
 /// package execution from inheriting a mutable system prefix.
-pub fn system_remote_ui_runtime(
-) -> Result<(UiWorkerRuntime, Arc<UiWorkerSupervisor>), RemoteUiPluginStoreError> {
+pub fn system_node_runtime() -> Result<UiWorkerRuntime, RemoteUiPluginStoreError> {
     let configured_node = std::env::var_os("CODYPENDENT_UI_NODE");
     let configured_root = std::env::var_os("CODYPENDENT_UI_NODE_RUNTIME_ROOT");
     let runtime = match (configured_node, configured_root) {
@@ -1499,8 +1506,7 @@ pub fn system_remote_ui_runtime(
             }
         },
     };
-    let supervisor = Arc::new(UiWorkerSupervisor::system(UiWorkerConfig::default())?);
-    Ok((runtime, supervisor))
+    Ok(runtime)
 }
 
 fn bundled_ui_runtime() -> Result<Option<UiWorkerRuntime>, RemoteUiPluginStoreError> {

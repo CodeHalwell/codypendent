@@ -4,54 +4,46 @@
  */
 
 /**
+ * A 64-character lowercase hexadecimal SHA-256 digest.
+ */
+type Sha256Digest = string;
+/**
+ * Stable identity of a registered repository in the control plane.
+ */
+type RepositoryId = string;
+/**
+ * Stable identity of an organization.
+ */
+type OrganizationId = string;
+/**
  * Structured payload for stream events.
  */
 export type StreamEventPayload =
-  | {
-      body: string;
-      category: string;
-      id: string;
-      read: boolean;
-      title: string;
+  | (NotificationEvent & {
       type: "notification";
-    }
-  | {
-      action_digest: string;
-      approval_id: string;
-      repository_id: string;
-      requested_action: string;
-      risk_level: string;
+    })
+  | (ApprovalRequestEvent & {
       type: "approval-request";
-    }
-  | {
-      schedule_id: string;
-      scheduled_time: string;
-      target: string;
+    })
+  | (ScheduleTriggerEvent & {
       type: "schedule-trigger";
-    }
-  | {
-      attempt: number;
-      details?: string | null;
-      job_id: string;
-      status: string;
+    })
+  | (RunnerStatusEvent & {
       type: "runner-status";
-    }
-  | {
-      max_classification: DataClassification;
-      max_publication_class: PublicationClass;
-      policy_version: number;
+    })
+  | (PolicyUpdateEvent & {
       type: "policy-update";
-    }
-  | {
-      class: PublicationClass;
-      delta_kind: SyncDeltaKind;
-      payload: JsonValue;
-      subject_id: string;
+    })
+  | (SyncDeltaEvent & {
       type: "sync-delta";
-    }
+    })
   | {
       type: "unknown";
     };
+/**
+ * Stable identity of a remote runner job.
+ */
+type RunnerJobId = string;
 /**
  * Data sensitivity classification hierarchy.
  */
@@ -97,9 +89,9 @@ export interface StreamCatalog {
  * Remote approval request delivery event.
  */
 export interface ApprovalRequestEvent {
-  action_digest: string;
+  action_digest: Sha256Digest;
   approval_id: string;
-  repository_id: string;
+  repository_id: RepositoryId;
   requested_action: string;
   risk_level: string;
 }
@@ -112,9 +104,9 @@ export interface StreamEvent {
    * Monotonic log sequence ID serving as resume cursor.
    */
   id: number;
-  organization_id: string;
+  organization_id: OrganizationId;
   payload: StreamEventPayload;
-  repository_id?: string | null;
+  repository_id?: RepositoryId | null;
   stream: StreamKind;
 }
 /**
@@ -128,23 +120,6 @@ export interface NotificationEvent {
   title: string;
 }
 /**
- * Organization policy update event.
- */
-export interface PolicyUpdateEvent {
-  max_classification: DataClassification;
-  max_publication_class: PublicationClass;
-  policy_version: number;
-}
-/**
- * Runner execution status event.
- */
-export interface RunnerStatusEvent {
-  attempt: number;
-  details?: string | null;
-  job_id: string;
-  status: string;
-}
-/**
  * Schedule trigger event.
  */
 export interface ScheduleTriggerEvent {
@@ -153,11 +128,37 @@ export interface ScheduleTriggerEvent {
   target: string;
 }
 /**
+ * Runner execution status event.
+ */
+export interface RunnerStatusEvent {
+  attempt: number;
+  details?: string | null;
+  job_id: RunnerJobId;
+  status: string;
+}
+/**
+ * Organization policy update event.
+ */
+export interface PolicyUpdateEvent {
+  max_classification: DataClassification;
+  max_publication_class: PublicationClass;
+  policy_version: number;
+}
+/**
+ * Redacted synchronization payload replayed to an authorized daemon.
+ */
+export interface SyncDeltaEvent {
+  class: PublicationClass;
+  delta_kind: SyncDeltaKind;
+  payload: JsonValue;
+  subject_id: string;
+}
+/**
  * Client subscription request to open a stream.
  */
 export interface StreamSubscribeRequest {
   from_cursor?: number | null;
-  repository_id?: string | null;
+  repository_id?: RepositoryId | null;
   stream: StreamKind;
 }
 

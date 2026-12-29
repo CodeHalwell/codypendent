@@ -31,11 +31,31 @@ const PARAGRAPH: &str = "The quick brown fox jumps over the lazy dog while the \
 
 /// Resolved crate versions (from this workspace's `Cargo.lock`), stamped into the
 /// report header so the numbers are attributable to exact versions.
-const LORO_VERSION: &str = "1.13.7";
-const AUTOMERGE_VERSION: &str = "0.10.0";
-// Yrs is pinned to 0.23.5: 0.27's `if let` match guards require a nightly
-// toolchain, and this workspace builds on stable.
-const YRS_VERSION: &str = "0.23.5";
+const LORO_VERSION: &str = "1.20.0";
+const AUTOMERGE_VERSION: &str = "0.12.0";
+const YRS_VERSION: &str = "0.28.2";
+
+#[test]
+fn report_versions_match_lockfile() {
+    let lock = include_str!("../Cargo.lock");
+    for (name, version) in [
+        ("loro", LORO_VERSION),
+        ("automerge", AUTOMERGE_VERSION),
+        ("yrs", YRS_VERSION),
+    ] {
+        assert!(
+            lock.contains(&format!("name = \"{name}\"\nversion = \"{version}\"")),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn single_paragraph_replicas_converge() {
+    assert!(loro_bench(1).converged);
+    assert!(automerge_bench(1).converged);
+    assert!(yrs_bench(1).converged);
+}
 
 /// Document sizes exercised, as a paragraph count and a human label. 10 MB is
 /// intentionally omitted from the op-by-op history run: 100k individual inserts

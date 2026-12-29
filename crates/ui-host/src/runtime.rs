@@ -35,6 +35,9 @@ use tokio::time::{sleep, timeout};
 
 use crate::{read_ui_message_with_limits_and_gate, write_ui_message, UiFramingError};
 
+#[cfg(target_os = "macos")]
+mod macos_launcher;
+
 /// Wall clock for a plugin's UI worker.
 ///
 /// A UI worker is a *persistent* process — it lives as long as the surface
@@ -1312,6 +1315,8 @@ impl UiWorkerSupervisor {
     }
 }
 
+const RESOURCE_LAUNCHER: &str = "codypendent-ui-worker-launcher";
+
 fn locate_resource_launcher() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(path) = option_env!("CARGO_BIN_EXE_codypendent-ui-worker-launcher") {
@@ -1319,9 +1324,13 @@ fn locate_resource_launcher() -> Option<PathBuf> {
     }
     if let Ok(current) = std::env::current_exe() {
         if let Some(directory) = current.parent() {
-            candidates.push(directory.join("codypendent-ui-worker-launcher"));
+            #[cfg(target_os = "macos")]
+            if directory.ends_with("Contents/MacOS") {
+                return macos_launcher::resolve(directory, std::env::home_dir().as_deref());
+            }
+            candidates.push(directory.join(RESOURCE_LAUNCHER));
             if let Some(parent) = directory.parent() {
-                candidates.push(parent.join("codypendent-ui-worker-launcher"));
+                candidates.push(parent.join(RESOURCE_LAUNCHER));
             }
         }
     }
@@ -1382,6 +1391,10 @@ fn spawn_sandboxed(
         ));
     };
     let resource_launcher = resource_launcher.ok_or(UiWorkerError::ResourceLauncherUnavailable)?;
+    #[cfg(target_os = "macos")]
+    if !macos_launcher::verified(resource_launcher) {
+        return Err(UiWorkerError::ResourceLauncherUnavailable);
+    }
     let memory_bytes = address_space_limit_mb.saturating_mul(1024 * 1024);
     let mut command = Command::new(resource_launcher);
     command
@@ -3711,12 +3724,17 @@ targets = ["shared"]
         );
     }
 
+    // The first subscriber's Tokio runtime owns the process-wide sampler task.
+    // Each test has a separate runtime, so don't let one tear down another's sampler.
+    static SAMPLER_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// One scan serves every watchdog. Eight private timers at the old 250ms
     /// period would take at least eight scans in this window — on this machine
     /// one scan of 1 122 processes costs ~88ms, so that arithmetic was the
     /// whole finding.
     #[tokio::test]
     async fn one_process_table_scan_serves_every_watchdog() {
+        let _guard = SAMPLER_TEST.lock().await;
         let before = PROCESS_TABLE_SCANS.load(Ordering::Relaxed);
         let subscriptions = (0..8)
             .map(|_| ProcessSampleSubscription::new())
@@ -3787,6 +3805,7 @@ targets = ["shared"]
             return;
         }
 
+        let _guard = SAMPLER_TEST.lock().await;
         let mut child = spawn_resident_watchdog_fixture().await;
         let group = child.id().expect("live owned process group");
         let violation = Arc::new(Mutex::new(None));
@@ -4048,8 +4067,13 @@ targets = ["shared"]
     #[tokio::test]
     async fn verified_fixture_completes_a_real_seatbelt_round_trip() {
         let Some(node) = test_node() else {
+            eprintln!("Node unavailable; skipping Seatbelt fixture");
             return;
         };
+        // Match the daemon's debug discovery when PATH points at a symlink.
+        let node = node
+            .canonicalize()
+            .expect("resolve fixture Node executable");
         let fixture = std::fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ui_worker.mjs"),
         )
@@ -4077,13 +4101,27 @@ targets = ["shared"]
         .unwrap();
         let supervisor = match UiWorkerSupervisor::system(test_config()) {
             Ok(supervisor) => supervisor,
-            Err(UiWorkerError::ResourceLauncherUnavailable) => return,
+            Err(UiWorkerError::ResourceLauncherUnavailable) => {
+                eprintln!("resource launcher unavailable; skipping Seatbelt fixture");
+                return;
+            }
             Err(error) => panic!("Seatbelt setup failed: {error}"),
         };
+        let _guard = SAMPLER_TEST.lock().await;
         let mut worker = supervisor
             .launch(launch, host_capabilities())
             .await
             .expect("sandboxed fixture handshake");
         worker.shutdown().await.expect("sandboxed fixture shutdown");
+        drop(worker);
+        // Worker shutdown requests cancellation. Let the watchdog drop its
+        // subscription before another test can start a fresh runtime.
+        timeout(Duration::from_secs(2), async {
+            while PROCESS_TABLE_SAMPLER.lock().unwrap().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Seatbelt watchdog releases the shared sampler");
     }
 }

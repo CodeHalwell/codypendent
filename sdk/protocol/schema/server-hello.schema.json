@@ -5,12 +5,14 @@
       "properties": {
         "major": {
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         },
         "minor": {
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -19,13 +21,17 @@
         "minor"
       ],
       "type": "object"
+    },
+    "ResumeToken": {
+      "description": "An opaque, daemon-signed reconnection token (STEP 1.11).\n\nClients treat it as an opaque blob: they store the token from a prior\nsession and present it on the next `ClientHello`, never parsing or minting\nit themselves.",
+      "type": "string"
     }
   },
-  "description": "The daemon's reply: the negotiated protocol plus liveness parameters.\n\nThe Chapter 03 sketch also carries an `authentication` result; local authentication in Phase 1 is enforced by socket permissions and OS peer identity, so this Phase 1 shape omits that field (it can be added additively when remote transports arrive).",
+  "description": "The daemon's reply: the negotiated protocol plus liveness parameters.\n\nThe Chapter 03 sketch also carries an `authentication` result; local\nauthentication in Phase 1 is enforced by socket permissions and OS peer\nidentity, so this Phase 1 shape omits that field (it can be added additively\nwhen remote transports arrive).",
   "properties": {
     "build_id": {
       "default": "",
-      "description": "The running daemon's per-build id ([`codypendent_protocol::BUILD_ID`](crate::BUILD_ID)), used by the client to detect that the connected daemon is a different build than the client binary (a stale in-memory daemon after a reinstall). Defaulted for wire compatibility with daemons predating this field — an empty string is treated by the client as \"unknown build\" (i.e. a mismatch).",
+      "description": "The running daemon's per-build id\n([`codypendent_protocol::BUILD_ID`](crate::BUILD_ID)), used by the\nclient to detect that the connected daemon is a different build than\nthe client binary (a stale in-memory daemon after a reinstall).\nDefaulted for wire compatibility with daemons predating this field —\nan empty string is treated by the client as \"unknown build\" (i.e. a\nmismatch).",
       "type": "string"
     },
     "daemon_instance": {
@@ -38,25 +44,29 @@
     "heartbeat_interval_ms": {
       "description": "How often the client should expect (and send) heartbeats.",
       "format": "uint64",
-      "minimum": 0.0,
+      "minimum": 0,
       "type": "integer"
     },
     "resume_token": {
-      "description": "A fresh [`ResumeToken`] for this connection's identity. The client stores it opaquely and presents it on its next `ClientHello`, so a reconnect resumes the same client identity even across a client-process restart. Optional and defaulted for wire compatibility with older daemons/clients.",
-      "type": [
-        "string",
-        "null"
-      ]
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ResumeToken"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "A fresh [`ResumeToken`] for this connection's identity. The client stores\nit opaquely and presents it on its next `ClientHello`, so a reconnect\nresumes the same client identity even across a client-process restart.\nOptional and defaulted for wire compatibility with older daemons/clients."
     },
     "selected_protocol": {
       "$ref": "#/definitions/ProtocolVersion"
     }
   },
   "required": [
-    "daemon_instance",
+    "selected_protocol",
     "daemon_version",
-    "heartbeat_interval_ms",
-    "selected_protocol"
+    "daemon_instance",
+    "heartbeat_interval_ms"
   ],
   "title": "ServerHello",
   "type": "object"

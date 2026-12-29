@@ -40,3 +40,8 @@
   .patch-review-files button { flex-wrap: wrap; gap: 3px; }
   .patch-review-controls select { max-width: 140px; }
 }
+.run-patch-backdrop { position: fixed; inset: 0; z-index: 220; display: grid; place-items: center; background: #0006; }
+.run-patch-dialog { width: min(92vw, 980px); max-height: 85vh; overflow: auto; box-sizing: border-box; padding: 18px; border: 1px solid var(--cody-border-strong); border-radius: 14px; background: var(--cody-panel-raised); color: var(--cody-text); box-shadow: 0 20px 80px #0005; }
+.run-patch-dialog header { position: sticky; top: -18px; background: var(--cody-panel-raised); display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; overflow-wrap: anywhere; z-index: 2; }
+.run-patch-dialog header button { padding: 6px 10px; border: 1px solid var(--cody-border-strong); border-radius: 6px; background: var(--cody-panel); color: inherit; cursor: pointer; }
+.patch-review-table tr[aria-current="location"] { outline: 2px solid var(--cody-link); outline-offset: -2px; }

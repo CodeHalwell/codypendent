@@ -1,3 +1,4 @@
+import { LineNote } from "./ContextShelf.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isReviewablePath, MAX_DISPLAY_LINE, parsePatchReview, REVIEW_PAGE_LINES, type ReviewFile } from "../patchReview.js";
 import { sanitizeFailureText } from "../failure.js";
@@ -5,25 +6,34 @@ import { useCommandFocus } from "../useCommandFocus.js";
 import "./patchReview.css";
 
 export type OpenReviewFile = (path: string, line?: number, runId?: string) => Promise<void>;
-interface Props { source?: string; label: string; files?: string[]; runId?: string; onOpenFile?: OpenReviewFile }
+interface Props { location?: { path: string; line?: number }; source?: string; label: string; files?: string[]; runId?: string; onOpenFile?: OpenReviewFile }
 const RAW_LIMIT = 32_000;
 const SOURCE_PAGE = 8_000;
 const pendingFeedback = { phase: "pending" } as const;
 
 /** Only the selected file/hunk/page is mounted, even for very large patches. */
-export function PatchReview({ source = "", label, files = [], runId, onOpenFile }: Props) {
+export function PatchReview({ location, source = "", label, files = [], runId, onOpenFile }: Props) {
   const parsed = useMemo(() => parsePatchReview(source), [source]);
   const [scope, setScope] = useState({ source, runId, generation: 0 });
   if (scope.source !== source || scope.runId !== runId) setScope({ source, runId, generation: scope.generation + 1 });
   // A changed source owns fresh navigation; a loaded full artifact must not
   // inherit an index that referred to a different preview file or hunk.
-  return <Review key={scope.generation} parsed={parsed} source={source} label={label} files={files} runId={runId} onOpenFile={onOpenFile} />;
+  return <Review location={location} key={scope.generation} parsed={parsed} source={source} label={label} files={files} runId={runId} onOpenFile={onOpenFile} />;
 }
 
-function Review({ parsed, source, label, files, runId, onOpenFile }: Props & { source: string; parsed: ReturnType<typeof parsePatchReview> }) {
-  const [fileIndex, setFileIndex] = useState(0);
-  const [hunkIndex, setHunkIndex] = useState(0);
-  const [page, setPage] = useState(0);
+function Review({ location, parsed, source, label, files, runId, onOpenFile }: Props & { source: string; parsed: ReturnType<typeof parsePatchReview> }) {
+  const target = useMemo(() => {
+    const index = location ? parsed.files.findIndex(file => file.path === location.path) : 0;
+    const hunks = parsed.files[index]?.hunks ?? [];
+    const hunk = location?.line ? hunks.findIndex(item => item.lines.some(row => row.newLine === location.line)) : 0;
+    const row = location?.line ? hunks[hunk]?.lines.findIndex(row => row.newLine === location.line) : 0;
+    return { index, hunk, page: Math.floor((row ?? 0) / REVIEW_PAGE_LINES) };
+  }, [location, parsed]);
+  const [fileIndex, setFileIndex] = useState(target.index);
+  const [hunkIndex, setHunkIndex] = useState(Math.max(0, target.hunk));
+  const [page, setPage] = useState(target.page);
+  const linkedRow = useRef<HTMLTableRowElement>(null);
+  useEffect(() => { linkedRow.current?.scrollIntoView?.({ block: "center" }); }, [target]);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { ref, preserveFocus } = useCommandFocus(opening ? pendingFeedback : undefined);
@@ -76,6 +86,8 @@ function Review({ parsed, source, label, files, runId, onOpenFile }: Props & { s
       : number ?? ""
   );
   return <div ref={ref} className="patch-review" role="region" tabIndex={-1} aria-label="Change review" aria-busy={opening}>
+    {location && fileIndex < 0 && <p role="status">This file is outside the available preview. Load the full patch to review it.</p>}
+    {location && target.hunk < 0 && fileIndex === target.index && file && <p role="status">Line {location.line} is outside the displayed changes.</p>}
     {(parsed.files.length > 0 || extraFiles.length > 0) && <nav className="patch-review-files" aria-label="Changed files">
       {parsed.files.map((item, index) => <button key={`${item.path}:${index}`} type="button" aria-current={index === fileIndex ? "true" : undefined}
         onClick={() => selectFile(index)} title={item.path}>
@@ -107,11 +119,13 @@ function Review({ parsed, source, label, files, runId, onOpenFile }: Props & { s
           <table className="patch-review-table">
             <caption>{hunk?.header}</caption>
             <thead><tr><th scope="col">Before</th><th scope="col">After</th><th scope="col" aria-label="Change">+/−</th><th scope="col">Code</th></tr></thead>
-            <tbody>{rows.map((row, index) => <tr key={page * REVIEW_PAGE_LINES + index} data-kind={row.kind}>
+            <tbody>{rows.map((row, index) => <tr key={page * REVIEW_PAGE_LINES + index} data-kind={row.kind}
+              ref={location?.line && file.path === location.path && row.newLine === location.line ? linkedRow : undefined}
+              aria-current={location?.line && file.path === location.path && row.newLine === location.line ? "location" : undefined}>
               <td>{row.newLine === undefined ? lineLink(row.oldLine, row.targetLine, row.kind === "deletion") : row.oldLine ?? ""}</td>
               <td>{lineLink(row.newLine, row.targetLine, false)}</td>
               <td aria-label={row.kind}>{row.kind === "addition" ? "+" : row.kind === "deletion" ? "−" : row.kind === "note" ? "\\" : " "}</td>
-              <td><code>{row.text.slice(0, MAX_DISPLAY_LINE) || " "}</code>
+              <td><LineNote path={file.path} line={row.newLine??row.oldLine} side={row.newLine?"after":"before"} text={row.text} run={runId} source={label}/><code>{row.text.slice(0, MAX_DISPLAY_LINE) || " "}</code>
                 {row.text.length > MAX_DISPLAY_LINE && <span className="patch-review-line-limit">… long line clipped; save patch for full text</span>}
               </td>
             </tr>)}</tbody>

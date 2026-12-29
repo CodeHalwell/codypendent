@@ -1,5 +1,35 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AutomationBindingId": {
+      "description": "Stable identity of one trigger or schedule automation binding.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "CouncilResultId": {
+      "description": "Stable identity of one durable multi-model council outcome.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "InboxEntryId": {
+      "description": "Stable identity of one durable owner-scoped inbox entry.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "LearningId": {
+      "description": "A curated fact or reusable procedure in the governed learning ledger.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "ModelId": {
+      "description": "Model identifiers are provider strings such as `\"claude-sonnet-5\"` or\n`\"qwen2.5-coder:32b\"`, not UUIDs.",
+      "type": "string"
+    },
+    "UserId": {
+      "description": "User identifiers are strings in the personal product (OS user or configured\nidentity), not UUIDs.",
+      "type": "string"
+    }
+  },
   "properties": {
     "agent_id": {
       "format": "uuid",
@@ -14,8 +44,7 @@
       "type": "string"
     },
     "automation_binding_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/AutomationBindingId"
     },
     "branch_id": {
       "format": "uuid",
@@ -46,8 +75,7 @@
       "type": "string"
     },
     "council_result_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/CouncilResultId"
     },
     "daemon_instance_id": {
       "format": "uuid",
@@ -58,12 +86,10 @@
       "type": "string"
     },
     "inbox_entry_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/InboxEntryId"
     },
     "learning_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/LearningId"
     },
     "memory_id": {
       "format": "uuid",
@@ -74,7 +100,7 @@
       "type": "string"
     },
     "model_id": {
-      "type": "string"
+      "$ref": "#/definitions/ModelId"
     },
     "organization_id": {
       "format": "uuid",
@@ -125,7 +151,7 @@
       "type": "string"
     },
     "user_id": {
-      "type": "string"
+      "$ref": "#/definitions/UserId"
     },
     "workflow_id": {
       "format": "uuid",
@@ -137,40 +163,40 @@
     }
   },
   "required": [
+    "session_id",
+    "run_id",
+    "task_id",
     "agent_id",
-    "approval_id",
     "artifact_id",
-    "automation_binding_id",
-    "branch_id",
     "change_set_id",
-    "checkpoint_id",
+    "workflow_id",
+    "council_result_id",
+    "tool_id",
+    "skill_id",
+    "plugin_id",
+    "document_id",
+    "workspace_id",
     "client_id",
-    "code_node_id",
+    "message_id",
     "command_id",
     "correlation_id",
-    "council_result_id",
-    "daemon_instance_id",
-    "document_id",
-    "inbox_entry_id",
-    "learning_id",
-    "memory_id",
-    "message_id",
-    "model_id",
-    "organization_id",
-    "plugin_id",
-    "prompt_id",
+    "approval_id",
     "question_id",
+    "checkpoint_id",
+    "prompt_id",
+    "daemon_instance_id",
+    "inbox_entry_id",
+    "automation_binding_id",
     "registry_item_id",
+    "memory_id",
+    "learning_id",
+    "code_node_id",
     "repository_id",
-    "run_id",
-    "session_id",
-    "skill_id",
-    "task_id",
-    "timestamp",
-    "tool_id",
+    "branch_id",
+    "organization_id",
+    "model_id",
     "user_id",
-    "workflow_id",
-    "workspace_id"
+    "timestamp"
   ],
   "title": "IdCatalog",
   "type": "object"

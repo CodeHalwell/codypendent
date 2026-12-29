@@ -1,9 +1,13 @@
 {
   "id": "025-explain-crdt-sync",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Explain CRDT document synchronization protocol",
+  "repository_revision": "1ffa85447e85ad0e7f76845172366aded9e9859e67d99a84a8fbdfeaf475c4ea",
+  "prompt": "Explain CRDT document synchronization protocol. Describe the merge rule and the effect of receiving the same update twice. Give a read-only answer. Cite each decisive line as path:line. Explain the cause or rule.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "citation-correct",
+      "claim": "025-explain-crdt-sync"
+    },
     {
       "assert": "patch-scope-limit",
       "max_files": 0

@@ -76,6 +76,8 @@ describe("command palette ranking", () => {
 
     const filter = screen.getByLabelText("Command palette filter");
     fireEvent.change(filter, { target: { value: "kubernetes" } });
+    expect(screen.getByRole("option", { name: "Docker and SSH", selected: true })).toBeTruthy();
+    fireEvent.change(filter, { target: { value: "no-such-codypendent-command-745e" } });
     fireEvent.keyDown(filter, { key: "Enter" });
 
     // The palette is still open on its own no-match state; nothing navigated.

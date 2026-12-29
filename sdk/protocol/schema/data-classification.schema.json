@@ -1,13 +1,11 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "description": "How sensitive an artifact's contents are.\n\nOrdered least to most restrictive; higher classifications gate model routing, export, and display. A wire enum, so it is internally tagged and carries an [`DataClassification::Unknown`] fallback for forward compatibility.",
+  "description": "How sensitive an artifact's contents are.\n\nOrdered least to most restrictive; higher classifications gate model\nrouting, export, and display. A wire enum, so it is internally tagged and\ncarries an [`DataClassification::Unknown`] fallback for forward\ncompatibility.",
   "oneOf": [
     {
       "properties": {
         "type": {
-          "enum": [
-            "Public"
-          ],
+          "const": "Public",
           "type": "string"
         }
       },
@@ -19,9 +17,7 @@
     {
       "properties": {
         "type": {
-          "enum": [
-            "Internal"
-          ],
+          "const": "Internal",
           "type": "string"
         }
       },
@@ -33,9 +29,7 @@
     {
       "properties": {
         "type": {
-          "enum": [
-            "Confidential"
-          ],
+          "const": "Confidential",
           "type": "string"
         }
       },
@@ -47,9 +41,7 @@
     {
       "properties": {
         "type": {
-          "enum": [
-            "Secret"
-          ],
+          "const": "Secret",
           "type": "string"
         }
       },
@@ -59,12 +51,10 @@
       "type": "object"
     },
     {
-      "description": "A classification a newer peer defined that this build does not know. Treated as at least as restrictive as `Secret` by receivers.",
+      "description": "A classification a newer peer defined that this build does not know.\nTreated as at least as restrictive as `Secret` by receivers.",
       "properties": {
         "type": {
-          "enum": [
-            "Unknown"
-          ],
+          "const": "Unknown",
           "type": "string"
         }
       },

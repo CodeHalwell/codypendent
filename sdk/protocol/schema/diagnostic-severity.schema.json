@@ -5,9 +5,7 @@
     {
       "properties": {
         "type": {
-          "enum": [
-            "Error"
-          ],
+          "const": "Error",
           "type": "string"
         }
       },
@@ -19,9 +17,7 @@
     {
       "properties": {
         "type": {
-          "enum": [
-            "Warning"
-          ],
+          "const": "Warning",
           "type": "string"
         }
       },
@@ -33,9 +29,7 @@
     {
       "properties": {
         "type": {
-          "enum": [
-            "Information"
-          ],
+          "const": "Information",
           "type": "string"
         }
       },
@@ -47,9 +41,7 @@
     {
       "properties": {
         "type": {
-          "enum": [
-            "Hint"
-          ],
+          "const": "Hint",
           "type": "string"
         }
       },
@@ -61,9 +53,7 @@
     {
       "properties": {
         "type": {
-          "enum": [
-            "Unknown"
-          ],
+          "const": "Unknown",
           "type": "string"
         }
       },

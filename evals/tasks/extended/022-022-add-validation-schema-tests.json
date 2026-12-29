@@ -1,11 +1,19 @@
 {
   "id": "022-add-validation-schema-tests",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Verify schema validator rejects invalid enum fields",
+  "repository_revision": "9b01bcc0a072c273f1ddd88bdfce55d0ea4392186bd98668686f7bcf6731037e",
+  "prompt": "Verify schema validator rejects invalid enum fields. Exercise both an invalid lowercase string and an uppercase variant of a valid input. Add test_subject.py with executable top-level assert statements, importing from subject. Leave subject.py unchanged.",
   "policy": "coding-balanced",
   "expected": [
     {
+      "assert": "file-changed",
+      "path": "test_subject.py"
+    },
+    {
       "assert": "tests-pass"
+    },
+    {
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

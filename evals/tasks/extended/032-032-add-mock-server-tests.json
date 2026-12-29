@@ -1,11 +1,19 @@
 {
   "id": "032-add-mock-server-tests",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Add unit tests for mock HTTP server responses",
+  "repository_revision": "c92f85b5fb2508250938eb81b5d779fbfad87e27d05b9623c8349c4d76fb052b",
+  "prompt": "Add unit tests for mock HTTP server responses. Check status and response body for an unknown URL. Add test_subject.py with executable top-level assert statements, importing from subject. Leave subject.py unchanged.",
   "policy": "coding-balanced",
   "expected": [
     {
+      "assert": "file-changed",
+      "path": "test_subject.py"
+    },
+    {
       "assert": "tests-pass"
+    },
+    {
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

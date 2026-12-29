@@ -40,6 +40,11 @@ function friendlyModel(id: string): string {
   return modelLabel(id);
 }
 
+function keepRoute(id: string | null, catalog?: ModelsView): boolean {
+  return isHostedRunMode(id) || !!id?.startsWith("acp/") ||
+    !!catalog?.models.some((row) => row.id === id && row.provider === "acp");
+}
+
 /** One live user submission and at most two alternatives, never a history observer. */
 export class ModelRecovery {
   private chain: Chain | null = null;
@@ -58,7 +63,7 @@ export class ModelRecovery {
   async submit(objective: string): Promise<boolean> {
     this.stop();
     const scope = { ...this.options.snapshot() };
-    if (isHostedRunMode(scope.model)) return this.options.submit(objective);
+    if (keepRoute(scope.model)) return this.options.submit(objective);
     const chain: Chain = { objective, scope, session: scope.sessionId, run: null, accepted: null, failure: null,
       effects: false, recovering: false, attempts: 0, tried: new Set(scope.model ? [scope.model] : []), seen: new Set(), retriedRuns: new Set() };
     if (scope.connected && !scope.attaching && scope.view === "sessions") this.chain = chain;
@@ -144,16 +149,16 @@ export class ModelRecovery {
     if (chain.effects || chain.attempts >= 2 || !recoverableModelFailure(chain.failure) || !this.valid(chain)) { this.stop(); return; }
     chain.recovering = true;
     let finished = false;
-    this.options.status("Trying another available model…");
     try {
       const before = await this.options.models();
-      if (isHostedRunMode(before.pinned)) return;
+      if (this.protectedSelection(chain, before)) return;
       if (before.pinned) chain.tried.add(before.pinned);
       if (!this.valid(chain)) return;
+      this.options.status("Trying another available model…");
       const discovered = await this.options.discover();
       if (!this.valid(chain)) return;
       const current = await this.options.models();
-      if (!this.valid(chain, true) || chain.effects) return;
+      if (!this.valid(chain, true) || chain.effects || this.protectedSelection(chain, current)) return;
       const configured = new Set(current.models.map((model) => model.id));
       const candidate = discovered?.available_default_profiles?.find((id) => configured.has(id) && !chain.tried.has(id));
       if (!candidate) return;
@@ -180,6 +185,10 @@ export class ModelRecovery {
     } finally {
       if (this.chain === chain && !finished) this.stop();
     }
+  }
+
+  private protectedSelection(chain: Chain, catalog: ModelsView): boolean {
+    return [chain.scope.model, this.options.snapshot().model, catalog.pinned].some((id) => keepRoute(id, catalog));
   }
 }
 

@@ -385,7 +385,7 @@ impl DocumentStore {
         }
         sql.push_str(") ORDER BY created_at DESC, id DESC");
 
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
         for scope in scopes {
             q = q.bind(scope.tier());
             if let Some(key) = scope.key() {

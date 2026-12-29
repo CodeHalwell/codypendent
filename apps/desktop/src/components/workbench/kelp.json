@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "id": "kelp",
+  "title": "Kelp",
+  "description": "Sea green accents on seafoam by day and deep teal at night.",
+  "theme": {
+    "light": "#087162",
+    "dark": "#74e4c8",
+    "canvas": [
+      "#f4fbf8",
+      "#102422"
+    ]
+  },
+  "commands": []
+}

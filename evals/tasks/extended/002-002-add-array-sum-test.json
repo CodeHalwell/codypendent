@@ -1,15 +1,19 @@
 {
   "id": "002-add-array-sum-test",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Add unit test for array summation edge cases",
+  "repository_revision": "0acb749ae90bda4d35650d0dae8e9456fea0337adcc23df1e87c3900e56a01b5",
+  "prompt": "Add unit test for array summation edge cases. Cover empty arrays and negative totals. Add test_subject.py with executable top-level assert statements, importing from subject. Leave subject.py unchanged.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "test_subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
-      "assert": "file-changed",
-      "path": "src/lib.rs"
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

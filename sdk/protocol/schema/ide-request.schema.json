@@ -22,11 +22,11 @@
         }
       },
       "required": [
-        "left",
+        "title",
         "left_label",
-        "right",
         "right_label",
-        "title"
+        "left",
+        "right"
       ],
       "type": "object"
     },
@@ -57,18 +57,18 @@
       "properties": {
         "character": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "line": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "character",
-        "line"
+        "line",
+        "character"
       ],
       "type": "object"
     },
@@ -83,8 +83,8 @@
         }
       },
       "required": [
-        "end",
-        "start"
+        "start",
+        "end"
       ],
       "type": "object"
     },
@@ -102,14 +102,14 @@
         }
       },
       "required": [
-        "new_text",
         "path",
-        "range"
+        "range",
+        "new_text"
       ],
       "type": "object"
     },
     "WorkspaceEdit": {
-      "description": "A set of edits the daemon asks the IDE to apply. The IDE applies them semantically in the editor; it never executes tools itself (invariant 2).",
+      "description": "A set of edits the daemon asks the IDE to apply. The IDE applies them\nsemantically in the editor; it never executes tools itself (invariant 2).",
       "properties": {
         "edits": {
           "items": {
@@ -130,15 +130,13 @@
           "$ref": "#/definitions/WorkspaceEdit"
         },
         "type": {
-          "enum": [
-            "ApplyEdit"
-          ],
+          "const": "ApplyEdit",
           "type": "string"
         }
       },
       "required": [
-        "edit",
-        "type"
+        "type",
+        "edit"
       ],
       "type": "object"
     },
@@ -149,15 +147,13 @@
           "$ref": "#/definitions/Location"
         },
         "type": {
-          "enum": [
-            "RevealLocation"
-          ],
+          "const": "RevealLocation",
           "type": "string"
         }
       },
       "required": [
-        "location",
-        "type"
+        "type",
+        "location"
       ],
       "type": "object"
     },
@@ -168,24 +164,20 @@
           "$ref": "#/definitions/DiffRequest"
         },
         "type": {
-          "enum": [
-            "ShowDiff"
-          ],
+          "const": "ShowDiff",
           "type": "string"
         }
       },
       "required": [
-        "request",
-        "type"
+        "type",
+        "request"
       ],
       "type": "object"
     },
     {
       "properties": {
         "type": {
-          "enum": [
-            "Unknown"
-          ],
+          "const": "Unknown",
           "type": "string"
         }
       },

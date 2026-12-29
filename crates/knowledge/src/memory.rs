@@ -142,9 +142,9 @@ impl MemoryStore {
         pool: &SqlitePool,
         id: MemoryId,
     ) -> Result<Option<MemoryRecord>, MemoryError> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = ?"
-        ))
+        )))
         .bind(id.to_string())
         .fetch_optional(pool)
         .await?;
@@ -214,7 +214,7 @@ impl MemoryStore {
         }
         sql.push_str(" ORDER BY created_at ASC, id ASC");
 
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
         for scope in scopes {
             q = q.bind(scope.tier());
             if let Some(key) = scope.key() {
@@ -413,9 +413,9 @@ impl MemoryStore {
         // check and the revision it hands out have to see the same store, and
         // the write lock is taken up front rather than upgraded mid-transaction.
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = ?"
-        ))
+        )))
         .bind(id.to_string())
         .fetch_optional(&mut *tx)
         .await?;
@@ -1180,7 +1180,7 @@ async fn insert_row_claiming_revision(
     // `seq:` + the fixed-width digits; anything of another length, or with a
     // non-digit after the prefix, is not orderable.
     let revision_len = "seq:".len() + digits;
-    let claimed: String = sqlx::query_scalar(&format!(
+    let claimed: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO memories \
          (id, class, scope_json, scope_tier, scope_key, statement, structured_value_json, \
           provenance_json, confidence, observed_at, valid_from, valid_until, supersedes_json, \
@@ -1197,7 +1197,7 @@ async fn insert_row_claiming_revision(
                     AND substr(revision, 5) NOT GLOB '*[^0-9]*'), \
                 ?, ?, ?, ?, ?, ? \
          RETURNING valid_from"
-    ))
+    )))
     .bind(record.id.to_string())
     .bind(enum_as_db(&record.class)?)
     .bind(scope_to_db(&record.scope)?)

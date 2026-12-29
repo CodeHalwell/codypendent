@@ -30,6 +30,14 @@ use crate::session::{
 
 pub use crate::session::SessionSummary;
 
+/// An absent selection inherits the session pin, Automatic explicitly clears it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+pub enum QueuedModel {
+    Automatic,
+    Pinned(ModelId),
+}
+
 /// An idempotent, optionally revision-guarded request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -436,6 +444,9 @@ pub enum CommandBody {
     /// executes nothing. Requires the `Controller` role; a daemon assembled
     /// without a publisher rejects it `document.transport-unavailable`.
     PublishDocument {
+        /// The intended Git checkout, required when no attached session binds it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repository: Option<String>,
         document_id: DocumentId,
         target: PublishTarget,
     },
@@ -935,6 +946,8 @@ pub enum CommandBody {
         session_id: SessionId,
         text: String,
         mode: AgentMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<QueuedModel>,
         delivery: PromptDelivery,
     },
     /// Edit a queued prompt in place (Tab-edit in the queue UI). Absent
@@ -1852,6 +1865,7 @@ mod tests {
             lease_id: "lease-1".to_string(),
         });
         round_trip(CommandBody::PublishDocument {
+            repository: None,
             document_id: DocumentId::new(),
             target: crate::document::PublishTarget::RepositoryFile {
                 path: "docs/architecture.md".to_string(),
@@ -2226,11 +2240,24 @@ mod tests {
             session_id,
             text: "also add tests".to_string(),
             mode: AgentMode::Build,
+            model: None,
             delivery: PromptDelivery::Queue,
         };
         let json = serde_json::to_string(&queue_cmd).expect("serialize");
         let parsed: CommandBody = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed, queue_cmd);
+        assert!(!json.contains("model"));
+        for model in [
+            QueuedModel::Automatic,
+            QueuedModel::Pinned(ModelId("local".into())),
+        ] {
+            let mut value = serde_json::to_value(&queue_cmd).unwrap();
+            value["model"] = serde_json::to_value(&model).unwrap();
+            let decoded = serde_json::from_value::<CommandBody>(value).unwrap();
+            assert!(
+                matches!(decoded, CommandBody::QueuePrompt { model: Some(pin), .. } if pin == model)
+            );
+        }
         assert_eq!(
             queue_cmd.named_resources(),
             vec![NamedResource::Session(session_id)]

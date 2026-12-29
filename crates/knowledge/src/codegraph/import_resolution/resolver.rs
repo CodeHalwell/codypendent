@@ -13,36 +13,12 @@ pub(in crate::codegraph) async fn resolve(
     parser
         .set_language(&language.grammar())
         .map_err(|error| CodeGraphError::Parse(error.to_string()))?;
-    let Some(tree) = parser.parse(source, None) else {
+    let Some(tree) = parse_tree(&mut parser, language, source) else {
         return Ok(Resolution::default());
     };
     let root = tree.root_node();
-    let mut bindings = match language {
-        Language::Python => python_bindings(root, source),
-        Language::TypeScript | Language::Tsx | Language::JavaScript => ecma_bindings(root, source),
-        Language::Rust => {
-            let mut bindings = Vec::new();
-            for item in root
-                .named_children(&mut root.walk())
-                .filter(|node| node.kind() == "use_declaration")
-            {
-                if let Some(argument) = item.child_by_field_name("argument") {
-                    rust_use(argument, source, "", &mut bindings);
-                }
-            }
-            bindings
-        }
-    };
-    let shadowed = shadowed_names(root, source);
+    let bindings = explicit_bindings(root, source, language);
     let separator = language.separator();
-    let mut counts = HashMap::new();
-    for binding in &bindings {
-        *counts.entry(binding.local.clone()).or_insert(0) += 1;
-    }
-    bindings.retain(|binding| {
-        counts.get(&binding.local) == Some(&1)
-            && !shadowed.contains(binding.local.split(separator).next().unwrap_or(""))
-    });
     let mut requested: HashMap<(usize, usize), Vec<(String, String)>> = HashMap::new();
     let mut modules: HashMap<(usize, usize), Vec<HashSet<String>>> = HashMap::new();
     let mut imported = HashMap::new();
@@ -106,14 +82,14 @@ pub(in crate::codegraph) async fn resolve(
     }
     let mut pending = vec![(root, 0, false)];
     while let Some((node, depth, nested_module)) = pending.pop() {
-        if depth >= MAX_PARSE_DEPTH {
+        if depth >= MAX_PARSE_DEPTH || node.kind() == "type_query" {
             continue;
         }
         let nested_module =
             nested_module || language == Language::Rust && node.kind() == "mod_item";
         let mut expressions = Vec::new();
         if !nested_module && matches!(node.kind(), "call" | "call_expression") {
-            if let Some(function) = node.child_by_field_name("function") {
+            if let Some(function) = call_function(node) {
                 expressions.push(((node.start_byte(), node.end_byte()), function));
             }
         }

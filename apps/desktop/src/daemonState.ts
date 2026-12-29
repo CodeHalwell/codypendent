@@ -824,6 +824,15 @@ function replaceTranscriptItem(items: TranscriptItem[], index: number, item: Tra
   return next;
 }
 
+// The daemon emits these exact run-scoped System notes from
+// VerificationStatus::note. A successful model turn never implies a pass.
+const buildVerification = new Map<string, TranscriptItem["verification"]>([
+  ["Build checks passed on the final changes.", "verified"],
+  ["Build verification blocked. A check was declined or unavailable.", "blocked"],
+  ["Build unverified. No complete passing evidence for the final changes.", "unverified"],
+  ["Build verification failed. A check failed or timed out, or supplied tests changed.", "failed"],
+]);
+
 function applyEvent(state: DaemonState, event: SessionEvent, replay = false): DaemonState {
   const body = event.body;
   const at = event.occurred_at;
@@ -849,7 +858,7 @@ function applyEvent(state: DaemonState, event: SessionEvent, replay = false): Da
           ...state,
           objectivesByRun,
           transcript: appendTranscript(state.transcript,
-            { id: `user-${key}`, type: "user", text: objective, timestamp: at }, replay),
+            { id: `user-${key}`, type: "user", runId: startedRunId || undefined, text: objective, timestamp: at }, replay),
         };
       }
       return {
@@ -868,7 +877,7 @@ function applyEvent(state: DaemonState, event: SessionEvent, replay = false): Da
         objectivesByRun,
         usage: null,
         transcript: appendTranscript(state.transcript,
-          { id: `user-${key}`, type: "user", text: objective, timestamp: at }, replay),
+          { id: `user-${key}`, type: "user", runId: startedRunId || undefined, text: objective, timestamp: at }, replay),
       };
     }
 
@@ -1262,6 +1271,17 @@ function applyEvent(state: DaemonState, event: SessionEvent, replay = false): Da
       if (!text) {
         return state;
       }
+      const runId = asText(body.run_id);
+      const verification = event.actor?.type === "System" && runId ? buildVerification.get(text) : undefined;
+      if (verification) {
+        const item: TranscriptItem = {
+          id: `verification-${runId}`, runId, type: "system", text, verification, timestamp: at,
+        };
+        const index = state.transcript.findIndex(row => row.id === item.id);
+        return { ...state, transcript: index < 0
+          ? appendTranscript(state.transcript, item, replay)
+          : replaceTranscriptItem(state.transcript, index, item, replay) };
+      }
       // Backstage fold, ported from the TUI (`reduce.rs`, `TranscriptEntry::
       // Backstage`). The context manifest and curated-memory writes are real
       // but are NOT part of the visible conversation, and the daemon labels
@@ -1327,7 +1347,13 @@ function applyEvent(state: DaemonState, event: SessionEvent, replay = false): Da
       // the three.
       const completedRunId = asText(body.run_id);
       const completedForeign = isForeignRun(state, completedRunId);
-      const settled = settleRunTools(state.transcript, completedRunId, replay);
+      let settled = settleRunTools(state.transcript, completedRunId, replay);
+      if (completedRunId && body.chronicle?.id) {
+        const index = settled.findIndex(row => row.verification && row.runId === completedRunId);
+        if (index >= 0) settled = replaceTranscriptItem(settled, index, {
+          ...settled[index], verificationChronicle: body.chronicle,
+        }, replay);
+      }
       // A SUCCESSFUL run adds no row. The streamed model prose already ended
       // the turn, so "Run completed: <summary>" printed the same answer a
       // second time — visible in the transcript as the reply, then the same

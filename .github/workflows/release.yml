@@ -212,6 +212,7 @@ jobs:
         run: |
           python3 apps/desktop/scripts/prepare-monty-runtime.py
           python3 apps/desktop/scripts/prepare-embedding-runtime.py
+          python3 apps/desktop/scripts/prepare-language-servers.py --dev
       - name: Check native fixture isolation and cleanup
         run: npm --prefix apps/desktop run test:native-support
       - name: Check the complete Tauri bridge and application
@@ -414,8 +415,13 @@ jobs:
           echo "$node_sha256  $node_archive" | shasum -a 256 -c -
           mkdir -p "$dist/node-runtime"
           tar -xzf "$node_archive" --strip-components=1 -C "$dist/node-runtime"
-          mkdir -p "$dist/node-runtime/share/doc/codypendent"
-          cp third_party/tantivy-sstable/LICENSE "$dist/node-runtime/share/doc/codypendent/TANTIVY_SSTABLE_LICENSE"
+          notices="$dist/node-runtime/share/doc/codypendent"
+          mkdir -p "$notices"
+          cp third_party/tantivy-sstable/LICENSE "$notices/TANTIVY_SSTABLE_LICENSE"
+          cp third_party/libbz2-rs-sys/LICENSE "$notices/LIBBZ2_RS_SYS_LICENSE"
+          cp third_party/zstd-sys/LICENSE "$notices/ZSTD_SYS_LICENSE"
+          cp third_party/zstd-sys/LICENSE.BSD-2-Clause "$notices/ZSTD_SYS_LICENSE.BSD-2-Clause"
+          cp third_party/zstd-sys/LICENSE.BSD-3-Clause "$notices/ZSTD_SYS_LICENSE.BSD-3-Clause"
           python3 - "$dist/node-runtime" <<'PY'
           import hashlib, json, os, pathlib, sys
           root = pathlib.Path(sys.argv[1])

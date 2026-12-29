@@ -1,3 +1,5 @@
+import {ThreadStatus,groups} from "./ThreadStatus.js";
+import { AppMark } from "./AppIcon.js";
 import React from "react";
 import { ArrowUpRight, BookOpen, ChevronRight, CircleHelp, GitBranch, Inbox, Layers3, MessageSquare, Plus, Search, Settings2, UsersRound, X } from "lucide-react";
 import "./Navigation.css";
@@ -188,10 +190,15 @@ export const Navigation: React.FC<NavigationProps> = React.memo(function Navigat
   const filterToggleRef = React.useRef<HTMLButtonElement>(null);
   const activeGroup = PRIMARY_VIEWS.has(currentView) ? undefined
     : NAV_GROUPS.find(({ views }) => views.some(([view]) => view === currentView))?.group;
+  const threads=React.useContext(ThreadStatus);
+  const [group,chooseGroup]=React.useState("All");
+  const [editing,edit]=React.useState<string>();
   const visibleSessions = React.useMemo(() => {
     const query = filter.trim().toLocaleLowerCase();
-    return query ? sessions.filter((session) => (session.title || "Untitled Session").toLocaleLowerCase().includes(query)) : sessions;
-  }, [sessions, filter]);
+    return sessions.filter(s=>(!query || (s.title||"Untitled Session").toLocaleLowerCase().includes(query)) &&
+      (group==="All"||threads.group(s)===group||group==="folder:"+threads.marks[s.id]?.folder))
+      .sort((a,b)=>groups.indexOf(threads.group(a))-groups.indexOf(threads.group(b)));
+  }, [sessions, filter,threads,group]);
 
   const toggleGroup = (group: string) => setOpenGroups((open) => {
     const next = new Set(open);
@@ -230,7 +237,7 @@ export const Navigation: React.FC<NavigationProps> = React.memo(function Navigat
       role={modal ? "dialog" : undefined} aria-modal={modal ? true : undefined}
       style={{ display: hidden ? "none" : "flex" }}>
       <div className="cody-nav-brand">
-        <img src="/codypendent-mark.png" alt="" className="workspace-brand-mark" width="28" height="28" />
+        <AppMark size={28} className="workspace-brand-mark" />
         <span>Codypendent</span>
         <span className="cody-nav-status" data-status={connectionStatus} role="img"
           aria-label={`codypendentd ${connectionStatus}`} title={statusDetail ?? `codypendentd ${connectionStatus}`} />
@@ -284,6 +291,12 @@ export const Navigation: React.FC<NavigationProps> = React.memo(function Navigat
             }
           }} />}
         <div className="cody-nav-session-list">
+          <select aria-label="Session group" value={group} onChange={e=>chooseGroup(e.target.value)}>
+            <option value="All">All chats</option>
+            {groups.map(g=><option key={g}>{g}</option>)}
+            {Array.from(new Set(sessions.map(s=>threads.marks[s.id]?.folder).filter(Boolean))).map(f=><option key={f} value={"folder:"+f}>{f}</option>)}
+          </select>
+          {group==="Archived" && <button type="button" onClick={()=>onSelectView?.("library")}>Open archived chat library</button>}
           {searchAll && <button type="button" className="cody-nav-all" onClick={searchAll}>
             <Search size={13} aria-hidden="true" />Search all chats<kbd aria-hidden="true">↵</kbd>
           </button>}
@@ -292,14 +305,17 @@ export const Navigation: React.FC<NavigationProps> = React.memo(function Navigat
           </p> : visibleSessions.map((session) => {
             const active = session.id === activeSessionId && currentView === "sessions";
             const canResume = sessionResumable(session.state);
-            return <button key={session.id} type="button" className="workspace-session-item cody-nav-session"
+            return <div key={session.id} className="thread-row"><button type="button" className="workspace-session-item cody-nav-session"
               disabled={!canResume}
               onClick={() => choose(() => { onSelectView?.("sessions"); onSelectSession(session.id); })}
               aria-label={`Session ${session.title || "Untitled Session"}`} aria-current={active ? "true" : undefined}
               title={canResume ? session.title || "Untitled Session" : "Closed sessions cannot be resumed"}>
               <span className="cody-nav-session-title">{session.title || "Untitled Session"}</span>
-              <span className="cody-nav-session-meta"><span>{session.state}</span><span>{relativeTime(session.updated_at)}</span></span>
-            </button>;
+              <span className="cody-nav-session-meta"><span>{threads.group(session)==="Other"?session.state:threads.group(session)} {threads.marks[session.id]?.folder}</span><span>{relativeTime(session.updated_at)}</span></span>
+            </button><button type="button" aria-label={"Organise "+session.title} onClick={()=>edit(editing===session.id?undefined:session.id)}>⋯</button>
+              {editing===session.id && <div><input aria-label="Chat group" placeholder="Group name" maxLength={48} value={threads.marks[session.id]?.folder??""} onChange={e=>threads.update(session,{folder:e.target.value})}/>
+                <button type="button" onClick={()=>threads.update(session,{until:threads.group(session)==="Snoozed"?undefined:Date.now()+3600000})}>{threads.group(session)==="Snoozed"?"Wake":"Snooze 1h"}</button></div>}
+            </div>;
           })}
         </div>
       </section>

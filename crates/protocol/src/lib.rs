@@ -64,7 +64,7 @@ pub use codegraph::{
 };
 pub use command::{
     CanaryMetrics, Command, CommandBody, DaemonStore, FileMatchWire, NamedResource,
-    PromotionAction, UiPluginLifecycleStatus,
+    PromotionAction, QueuedModel, UiPluginLifecycleStatus,
 };
 pub use document::{
     DocumentEditLease, DocumentLeaseGrant, DocumentMutation, DocumentSync, PublishTarget,

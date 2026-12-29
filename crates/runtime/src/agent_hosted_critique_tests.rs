@@ -304,7 +304,7 @@ async fn run_critique(scenario: Scenario) -> (RunOutcome, Vec<SessionEvent>, Art
     )
 }
 
-async fn enable_approvals(
+pub(super) async fn enable_approvals(
     runtime: &mut FrameworkAgentRuntime,
     path: &Path,
     session: SessionId,
@@ -381,6 +381,7 @@ async fn hosted_critique_binds_final_patch_to_the_right_verification_phase() {
             "{:?}",
             outcome.disposition
         );
+        assert_eq!(outcome.verification, VerificationStatus::Verified);
         assert_eq!(outcome.usage.unwrap().prompt_tokens, Some(13));
         let chronicle = chronicle(&artifacts);
         let verified = &chronicle["changes"][0];
@@ -466,6 +467,7 @@ async fn hosted_critique_can_revise_a_draft_without_clean_tests() {
             "{:?}",
             outcome.disposition
         );
+        assert_eq!(outcome.verification, VerificationStatus::Verified);
         assert_eq!(
             chronicle(&artifacts)["changes"][0]["tests"][0]["exit_code"],
             0

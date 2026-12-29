@@ -154,14 +154,22 @@ fn known_directories() -> Vec<PathBuf> {
     directories
 }
 
-/// Finder supplies a minimal PATH. Keep the user's explicit order, then add
-/// installed tool locations without evaluating a shell profile (which can
-/// prompt, perform network work, or never finish).
+/// Prefer packaged tools to version-manager shims, then extend Finder's minimal PATH.
 fn daemon_path() -> Option<std::ffi::OsString> {
     let mut directories: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
         .unwrap_or_default();
     let mut candidates = known_directories();
+    #[cfg(target_os = "macos")]
+    if let Some(bin) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .filter(|p| p.ends_with("Contents/MacOS") && p.join("rust-analyzer").is_file())
+    {
+        directories.retain(|dir| dir != &bin);
+        directories.insert(0, bin);
+    }
+    candidates.push(PathBuf::from("/usr/local/go/bin"));
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         for relative in [
             ".local/share/mise/shims",
@@ -353,6 +361,36 @@ fn resolve() -> Result<(DaemonInvocation, InvocationSource), Vec<String>> {
     resolve_in(&Environment::from_process(), &is_executable)
 }
 
+fn runtime_command(program: &str, paths: &RuntimePaths) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    crate::runtime_paths::configure_command(&mut command, paths);
+    if let Some(path) = daemon_path() {
+        command.env("PATH", path);
+    }
+    command
+}
+
+#[cfg(feature = "app")]
+fn resolve_tui(
+    environment: &Environment,
+    executable: &dyn Fn(&Path) -> bool,
+) -> anyhow::Result<String> {
+    let (invocation, _) = resolve_in(environment, &|path| {
+        path.is_absolute() && path.file_name().is_some_and(|name| name == "codypendent")
+            && executable(path)
+    })
+    .map_err(|_| anyhow::anyhow!(
+        "Codypendent TUI needs the codypendent CLI. Install it or set {PROGRAM_OVERRIDE_ENV} to its absolute path."
+    ))?;
+    Ok(invocation.program)
+}
+
+#[cfg(feature = "app")]
+pub(crate) fn tui_command() -> anyhow::Result<std::process::Command> {
+    let program = resolve_tui(&Environment::from_process(), &is_executable)?;
+    Ok(runtime_command(&program, &crate::runtime_paths::resolve()?))
+}
+
 fn log_path(paths: &RuntimePaths) -> PathBuf {
     paths.log_dir.join("daemon.log")
 }
@@ -413,11 +451,7 @@ pub async fn start_daemon(paths: &RuntimePaths) -> anyhow::Result<StartOutcome> 
         .try_clone()
         .with_context(|| format!("opening {}", log.display()))?;
 
-    let mut command = std::process::Command::new(&invocation.program);
-    crate::runtime_paths::configure_command(&mut command, paths);
-    if let Some(path) = daemon_path() {
-        command.env("PATH", path);
-    }
+    let mut command = runtime_command(&invocation.program, paths);
     command
         .args(&invocation.args)
         .stdin(std::process::Stdio::null())
@@ -618,6 +652,30 @@ mod tests {
     fn present(paths: &[&str]) -> impl Fn(&Path) -> bool {
         let set: HashSet<PathBuf> = paths.iter().map(PathBuf::from).collect();
         move |path: &Path| set.contains(path)
+    }
+
+    #[cfg(feature = "app")]
+    #[test]
+    fn tui_uses_the_packaged_cli_and_never_a_relative_path_or_daemon() {
+        let mut env = environment(
+            Some("/other/codypendentd"),
+            &[".", "/bin"],
+            &[],
+            Some("/app"),
+        );
+        env.development_build = Some("/dev".into());
+        let cli = |paths: &[&str]| resolve_tui(&env, &present(paths));
+        assert_eq!(
+            cli(&["/bin/codypendent", "/app/codypendent"]).unwrap(),
+            "/app/codypendent"
+        );
+        assert_eq!(
+            cli(&["/bin/codypendent", "/dev/codypendent"]).unwrap(),
+            "/dev/codypendent"
+        );
+        assert!(cli(&["/other/codypendentd", "./codypendent", "/bin/codypendentd"]).is_err());
+        env.packaged_runtime = Some("/runtime".into());
+        assert!(resolve_tui(&env, &present(&["/bin/codypendent"])).is_err());
     }
 
     #[test]

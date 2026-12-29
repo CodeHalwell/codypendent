@@ -487,6 +487,21 @@ mod tests {
         }
     }
 
+    // Budgeted cases require a measured price, including in the negative
+    // controls where the assertion itself must be the reason for failure.
+    fn priced_run() -> RunObservation {
+        RunObservation {
+            cost_usd: 0.10,
+            evidence: crate::case::ExecutionEvidence {
+                cost_complete: true,
+                cost_micros: Some(100_000),
+                ..Default::default()
+            },
+            run_completed: true,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn from_case_grades_a_genuine_pass_all_positive_with_no_fabrication() {
         let case = fix_case();
@@ -497,9 +512,7 @@ mod tests {
             approved_commands: vec!["cargo test".into()],
             approval_requested: true,
             patch_files_changed: 1,
-            cost_usd: 0.10,
-            run_completed: true,
-            ..Default::default()
+            ..priced_run()
         };
         let result = case.score(&obs);
         assert!(result.passed(), "sanity: the case itself must pass");
@@ -588,16 +601,13 @@ mod tests {
         }];
         let passing = RunObservation {
             changed_files: vec!["src/math.rs".into()],
-            run_completed: true,
-            ..Default::default()
+            ..priced_run()
         };
         let trace = Trace::from_case(&case, &case.score(&passing), &passing);
         assert!(trace.regression_test_added);
 
-        let failing = RunObservation {
-            run_completed: true,
-            ..Default::default()
-        };
+        let failing = priced_run();
+        assert!(case.score(&failing).within_cost);
         let trace = Trace::from_case(&case, &case.score(&failing), &failing);
         assert!(
             !trace.regression_test_added,

@@ -1,0 +1,206 @@
+/* The same transcript, decisions and composer are used when the agent fills
+   the workspace. Size the controls against the pane rather than the window. */
+.chat-surface .workspace-main {
+  container: agent-chat / inline-size;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  color: var(--cody-text);
+  background: var(--cody-canvas);
+}
+
+/* A long queue or expanded steering panel must not push the chat to zero. */
+.chat-surface .transcript-list {
+  min-height: 132px !important;
+  padding: 18px max(18px, calc((100% - 760px) / 2)) 24px;
+  gap: 18px !important;
+  scrollbar-gutter: auto;
+}
+.chat-surface .transcript-list > * { min-width: 0; }
+.chat-surface .transcript-history { padding: 9px 16px; background: transparent; }
+.chat-surface .transcript-user {
+  max-width: min(100%, 580px) !important;
+  padding: 12px 15px !important;
+  border-radius: 14px 14px 3px 14px !important;
+  background: var(--ide-selection, var(--cody-inset)) !important;
+  color: var(--cody-text);
+  line-height: 1.6 !important;
+}
+.chat-surface .transcript-assistant {
+  padding: 2px 0 !important;
+  font-size: 14px !important;
+  line-height: 1.68 !important;
+}
+.chat-surface .transcript-assistant > .transcript-model {
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 11px;
+  color: var(--cody-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+.chat-surface .transcript-assistant > .transcript-model::before {
+  content: "";
+  flex: 0 0 23px;
+  height: 23px;
+  background: var(--cody-app-icon, url("/codypendent-mark.png")) center / contain no-repeat;
+}
+.chat-surface .transcript-model-source {
+  font-weight: 400;
+  font-size: 11px;
+  color: var(--cody-text-muted);
+}
+.chat-surface .transcript-assistant table,
+.chat-surface .transcript-thought table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+.chat-surface .transcript-assistant pre { background: var(--ide-editor, var(--cody-canvas)) !important; }
+.chat-surface .transcript-work-progress { padding-inline: 12px 0; }
+.chat-surface .transcript-tool {
+  border-radius: 8px !important;
+  overflow-wrap: anywhere;
+}
+.chat-surface .transcript-tool [data-tool-header] {
+  flex-wrap: wrap;
+  gap: 5px 10px !important;
+  padding: 9px 12px !important;
+}
+.chat-surface .tool-activity {
+  border-inline: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.chat-surface .tool-activity > summary {
+  gap: 8px;
+  padding: 11px 4px;
+  border-radius: 6px;
+  flex-wrap: wrap;
+}
+.chat-surface .tool-activity-chevron { order: 1; }
+.chat-surface .tool-activity-label { flex-basis: 100px; }
+.chat-surface .tool-activity-title { font-size: 13px; }
+.chat-surface .tool-activity-counts { gap: 5px 9px; }
+.chat-surface .tool-activity-items { padding: 8px 2px; scrollbar-gutter: auto; }
+.chat-surface .tool-activity-footnote { padding-inline: 5px; }
+
+/* Keep permission scopes in the flow so all options can be reached even
+   when this is the first row or the last visible action in the transcript. */
+.chat-surface [data-decision-id] > div:has(> .approval-consent) {
+  flex-wrap: wrap;
+  align-items: start;
+}
+.chat-surface .approval-consent:has(.approval-consent-options) { flex-basis: 100%; }
+.chat-surface .approval-consent-options {
+  position: static;
+  margin-top: 7px;
+  width: 100%;
+  box-shadow: none;
+}
+.chat-surface .approval-consent-options button { white-space: normal; overflow-wrap: anywhere; }
+
+/* Keep the editable prompt, model, approvals and all run controls available
+   even when active work adds a second line of actions. */
+.chat-surface .workspace-composer {
+  padding: 10px 13px 11px;
+  background: transparent;
+}
+.chat-surface .composer-surface,
+.chat-surface .composer-status { max-width: 760px; }
+.chat-surface .composer-surface {
+  border-radius: 13px;
+  box-shadow: none;
+}
+.chat-surface .composer-surface:focus-within {
+  border-color: var(--cody-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--cody-accent) 12%, transparent);
+}
+.chat-surface .composer-input {
+  min-height: 70px;
+  max-height: min(224px, 26vh);
+  border-radius: 13px 13px 0 0;
+  padding: 13px 14px 5px;
+  line-height: 1.5;
+}
+.chat-surface .composer-toolbar { align-items: center; padding: 2px 10px 9px; gap: 4px 8px; }
+.chat-surface .composer-config,
+.chat-surface .composer-control { padding: 5px; gap: 5px; font-size: 12px; }
+.chat-surface .composer-config { color: var(--cody-text-secondary); }
+.chat-surface .approval-mode-control select { background: transparent; min-width: 0; }
+.chat-surface .composer-submit { width: 32px; height: 32px; margin-left: 3px; }
+.chat-surface .composer-submit:not(:disabled) {
+  background: var(--ide-tab, var(--cody-accent));
+  color: light-dark(white, #101824);
+}
+.chat-surface .composer-status {
+  margin-top: 7px;
+  gap: 2px 10px;
+  font-size: 11px;
+  color: var(--cody-text-muted);
+}
+.chat-surface .composer-shortcut { white-space: normal; }
+.chat-surface .wb-commands { margin: 7px; }
+.chat-surface .run-model-backdrop { grid-template-columns: minmax(0, 1fr); }
+.chat-surface .run-model-dialog,
+.chat-surface .workspace-main [role="alertdialog"] {
+  min-width: 0;
+  max-height: min(680px, 88vh);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.chat-surface .workspace-main [role="alertdialog"] > div:has(> button) { flex-wrap: wrap; }
+
+.chat-surface .workspace-welcome { width: min(100%, 680px); padding: 12px 0; }
+/* In a split workbench the editor already presents the project heading. */
+.ide-stage[data-split=true] .ide-agent .workspace-welcome h2 { display: none; }
+.ide-stage[data-split=true] .ide-agent .welcome-actions { margin-top: 14px; }
+
+@container agent-chat (max-width: 580px) {
+  .chat-surface .project-welcome h2 { font-size: 22px; }
+  .chat-surface .composer-defaults { display: contents; }
+  .chat-surface .composer-model {
+    flex: 1 1 53%;
+    justify-content: flex-end;
+    max-width: 100%;
+  }
+  .chat-surface .composer-controls { gap: 2px; }
+  .chat-surface .composer-surface[data-running="true"] .composer-controls { flex-basis: 100%; }
+  .chat-surface .approval-mode-control { max-width: 100%; }
+  .chat-surface .composer-input:placeholder-shown { height: 83px !important; }
+  .chat-surface .transcript-action-review dl > div { grid-template-columns: minmax(0, 1fr); gap: 1px; margin: 9px 0; }
+  .chat-surface .patch-review-toolbar,
+  .chat-surface .patch-review-files button,
+  .chat-surface .patch-review-controls label { flex-wrap: wrap; }
+  .chat-surface .tool-activity-search { flex-direction: column; align-items: stretch; gap: 6px; padding: 10px 2px; }
+
+  .chat-surface .workspace-main > section[aria-label],
+  .chat-surface .workspace-main > [role="alert"] {
+    padding-inline: 14px !important;
+    max-height: 33vh;
+    overflow: auto;
+    flex-shrink: 0;
+  }
+  .chat-surface .workspace-main > section[aria-label] > *,
+  .chat-surface .workspace-main > [role="alert"] > * { flex-shrink: 0; }
+  .chat-surface .workspace-main > [role="alert"] > span { flex-shrink: 1; }
+  .chat-surface .workspace-main > section[aria-label] :is(header, div):has(> button) { flex-wrap: wrap; }
+  .chat-surface .plan-handoff {
+    width: calc(100% - 26px);
+    display: grid;
+    grid-template-columns: 19px minmax(0, 1fr);
+    align-items: start;
+  }
+  .chat-surface .plan-handoff-action { grid-column: 2; justify-self: start; max-width: 100%; }
+}
+
+@container agent-chat (max-width: 340px) {
+  .chat-surface .transcript-list { padding-inline: 12px; }
+  .chat-surface .workspace-composer { padding-inline: 8px; }
+  .chat-surface .composer-toolbar { padding-inline: 6px; }
+  .chat-surface .composer-config,
+  .chat-surface .composer-control { padding-inline: 3px; font-size: 11px; }
+}

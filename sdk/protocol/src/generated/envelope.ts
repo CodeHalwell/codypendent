@@ -18,31 +18,9 @@ type Payload =
   | {
       type: "DaemonStatusRequest";
     }
-  | {
-      /**
-       * Count of runs in a non-terminal state (`Queued`, `Preparing`, `Running`, `WaitingForApproval`, `WaitingForUserInput`, `Paused`, `Recovering` — every [`RunState`](crate::RunState) except `Completed`, `Failed`, and `Cancelled`). Used to gate an automatic daemon restart: only an idle daemon (`active_run_count == 0`) is safe to restart without losing in-flight work. Defaulted for wire compatibility with daemons predating this field.
-       */
-      active_run_count?: number;
-      boot_count: number;
-      /**
-       * The running daemon's per-build id ([`codypendent_protocol::BUILD_ID`](crate::BUILD_ID)). Defaulted for wire compatibility with daemons predating this field (mirrors [`ServerHello::build_id`](crate::ServerHello::build_id)).
-       */
-      build_id?: string;
-      daemon_version: string;
-      database_path: string;
-      instance_id: string;
-      /**
-       * Sanitized, de-duplicated optional-integration failures observed by the running daemon. Defaulted so older daemon/client pairs remain wire compatible. Secrets and raw extension output must never enter this list.
-       */
-      integration_issues?: string[];
-      pid: number;
-      protocol_version: ProtocolVersion;
-      session_count: number;
-      socket_path: string;
-      started_at: string;
+  | (DaemonStatus & {
       type: "DaemonStatusResponse";
-      uptime_seconds: number;
-    }
+    })
   | {
       type: "Shutdown";
     }
@@ -56,87 +34,33 @@ type Payload =
       active_run_count?: number;
       type: "ShutdownRefused";
     }
-  | {
-      code: string;
-      message: string;
-      retryable: boolean;
+  | (ProtocolError & {
       type: "Error";
-    }
-  | {
-      capabilities: ClientCapabilities;
-      client_name: string;
-      client_version: string;
-      /**
-       * Present when resuming a prior connection.
-       */
-      resume_token?: string | null;
-      /**
-       * Protocol versions the client can speak, best first.
-       */
-      supported_protocols: ProtocolVersion[];
+    })
+  | (ClientHello & {
       type: "ClientHello";
-    }
-  | {
-      /**
-       * The running daemon's per-build id ([`codypendent_protocol::BUILD_ID`](crate::BUILD_ID)), used by the client to detect that the connected daemon is a different build than the client binary (a stale in-memory daemon after a reinstall). Defaulted for wire compatibility with daemons predating this field — an empty string is treated by the client as "unknown build" (i.e. a mismatch).
-       */
-      build_id?: string;
-      daemon_instance: string;
-      daemon_version: string;
-      /**
-       * How often the client should expect (and send) heartbeats.
-       */
-      heartbeat_interval_ms: number;
-      /**
-       * A fresh [`ResumeToken`] for this connection's identity. The client stores it opaquely and presents it on its next `ClientHello`, so a reconnect resumes the same client identity even across a client-process restart. Optional and defaulted for wire compatibility with older daemons/clients.
-       */
-      resume_token?: string | null;
-      selected_protocol: ProtocolVersion;
+    })
+  | (ServerHello & {
       type: "ServerHello";
-    }
-  | {
-      body: CommandBody;
-      command_id: string;
-      /**
-       * Optimistic-concurrency guard: apply only if the session is still at this revision.
-       */
-      expected_revision?: number | null;
-      /**
-       * Client-chosen key; the same key must never apply twice.
-       */
-      idempotency_key: string;
+    })
+  | (Command & {
       type: "Command";
-    }
+    })
   | {
       command_id: string;
       /**
-       * The run a `StartRun` created, so the issuing client can bind to exactly that run (never a concurrent client's run that happened to start first). Absent on every other command; defaulted for wire compatibility with older daemons.
+       * The run a `StartRun` created, so the issuing client can bind to
+       * exactly that run (never a concurrent client's run that happened to
+       * start first). Absent on every other command; defaulted for wire
+       * compatibility with older daemons.
        */
       created_run?: string | null;
       sequence?: number | null;
       type: "CommandAccepted";
     }
-  | {
-      /**
-       * Stable machine-readable code. Never parse `message` to decide behaviour.
-       */
-      code: string;
-      correlation_id: string;
-      details?: JsonValue;
-      /**
-       * Human-readable explanation.
-       */
-      message: string;
-      /**
-       * Whether an identical retry could succeed.
-       */
-      retryable: boolean;
+  | (CodypendentError & {
       type: "CommandRejected";
-      /**
-       * A suggested next step the client can surface as an affordance.
-       */
-      user_action?: UserAction | null;
-    }
+    })
   | {
       command_id: string;
       grant: DocumentLeaseGrant;
@@ -220,7 +144,7 @@ type Payload =
       type: "AutomationBindingPage";
     }
   | {
-      binding_id: string;
+      binding_id: AutomationBindingId;
       command_id: string;
       type: "AutomationBindingDeleted";
     }
@@ -271,7 +195,8 @@ type Payload =
        */
       stale_findings: number;
       /**
-       * Maintain-mode suggestions filed from those findings (never direct edits; each still needs a human accept).
+       * Maintain-mode suggestions filed from those findings (never direct
+       * edits; each still needs a human accept).
        */
       suggestions_filed: number;
       type: "DocsCheckCompleted";
@@ -332,55 +257,9 @@ type Payload =
       items: BlackboardItemView[];
       type: "BlackboardItems";
     }
-  | {
-      /**
-       * Who the card is assigned to, if anyone.
-       */
-      assignee?: string | null;
-      author: JsonValue;
-      /**
-       * The repository this item's board serves, when the item lives on a repository task board rather than a real workflow run (its `workflow_run_id` is then the synthetic [`board_scope_id`]). Additive: an older daemon sends none and every field below parses back defaulted.
-       */
-      board_scope?: string | null;
-      /**
-       * The author's self-reported confidence in `[0, 1]`, if given.
-       */
-      confidence?: number | null;
-      /**
-       * Evidence references grounding the artifact (opaque JSON). Claim-like kinds require at least one; the store enforces it.
-       */
-      evidence?: JsonValue[];
-      /**
-       * The artifact's stable id (a UUIDv7 string).
-       */
-      id: string;
-      /**
-       * The typed artifact kind (`finding`, `decision`, `hypothesis`, …), as the manifest-facing string the `BlackboardStore` records.
-       */
-      kind: string;
-      /**
-       * The card's position within its column (lower sorts first).
-       */
-      ordinal?: number | null;
-      payload: JsonValue;
-      /**
-       * The artifact's revision within its supersession chain (1 for an original).
-       */
-      revision: number;
-      /**
-       * The board column (`todo` / `doing` / `review` / `done`, or a validated free string), when this item is a board card.
-       */
-      status?: string | null;
-      /**
-       * The id of the item that superseded this one, if any — a live item has `None`.
-       */
-      superseded_by?: string | null;
+  | (BlackboardItemView & {
       type: "BlackboardPosted";
-      /**
-       * The workflow run whose board holds it.
-       */
-      workflow_run_id: string;
-    }
+    })
   | {
       command_id: string;
       item: BlackboardItemView;
@@ -408,27 +287,12 @@ type Payload =
       event: WorkflowEvent;
       type: "WorkflowEvent";
     }
-  | {
-      actor: Actor;
-      body: EventBody;
-      causation_id?: string | null;
-      correlation_id?: string | null;
-      occurred_at: string;
-      sequence: number;
+  | (SessionEvent & {
       type: "Event";
-    }
-  | {
-      document_id: string;
-      /**
-       * The document revision this update advances to (for ordering/UX).
-       */
-      revision: number;
+    })
+  | (DocumentSync & {
       type: "DocumentSync";
-      /**
-       * Opaque CRDT bytes. Serialized on the wire as a JSON array of byte values (see the [`byte_vec`] module) — the framing layer emits plain `serde_json`, so there is no base64 step; a client sends the raw bytes and they round-trip as numbers. Every sync currently carries a **full CRDT snapshot** (`ExportMode::Snapshot`), not an incremental delta — the client replica relies on this (an empty or lagged replica converges on the next sync, and re-importing a snapshot is an idempotent no-op). If a future change sends deltas to stay under the frame-size bound, the client replica (`knowledge::docs::DocumentReplica`) must be updated in lockstep, or a replica missing a delta's causal dependencies would silently fail to converge.
-       */
-      update: Byte[];
-    }
+    })
   | {
       command_id: string;
       report: CodeGraphScanReport;
@@ -573,7 +437,17 @@ type KnowledgeSection =
       type: "Unknown";
     };
 /**
- * The specific change a command requests. A wire enum: internally tagged with an [`CommandBody::Unknown`] fallback so a command from a newer client deserializes and is rejected structurally rather than crashing the peer.
+ * An opaque, daemon-signed reconnection token (STEP 1.11).
+ *
+ * Clients treat it as an opaque blob: they store the token from a prior
+ * session and present it on the next `ClientHello`, never parsing or minting
+ * it themselves.
+ */
+type ResumeToken = string;
+/**
+ * The specific change a command requests. A wire enum: internally tagged with
+ * an [`CommandBody::Unknown`] fallback so a command from a newer client
+ * deserializes and is rejected structurally rather than crashing the peer.
  */
 type CommandBody =
   | {
@@ -643,7 +517,7 @@ type CommandBody =
       type: "SearchSessions";
     }
   | {
-      cursor?: string | null;
+      cursor?: PageCursor | null;
       limit?: number;
       session_id: string;
       type: "ReadSessionHistory";
@@ -656,7 +530,7 @@ type CommandBody =
   | {
       action: EditorNativeAction;
       context: EditorActionContext;
-      model?: string | null;
+      model?: ModelId | null;
       session_id: string;
       type: "RunEditorAction";
     }
@@ -703,7 +577,10 @@ type CommandBody =
       parent_run_id?: string | null;
       parent_session_id?: string | null;
       /**
-       * The canonical filesystem root of the repository this session operates on, so the daemon can build its code graph on open (not only on the first run). `#[serde(default)]` keeps older clients (which send none) working.
+       * The canonical filesystem root of the repository this session
+       * operates on, so the daemon can build its code graph on open (not
+       * only on the first run). `#[serde(default)]` keeps older clients
+       * (which send none) working.
        */
       repository?: string | null;
       title: string;
@@ -717,7 +594,10 @@ type CommandBody =
   | {
       last_seen_sequence?: number | null;
       /**
-       * The canonical filesystem root of the repository this session operates on, so the daemon can build its code graph on open (not only on the first run). `#[serde(default)]` keeps older clients (which send none) working.
+       * The canonical filesystem root of the repository this session
+       * operates on, so the daemon can build its code graph on open (not
+       * only on the first run). `#[serde(default)]` keeps older clients
+       * (which send none) working.
        */
       repository?: string | null;
       requested_role: ClientRole;
@@ -727,14 +607,37 @@ type CommandBody =
     }
   | {
       /**
-       * The full multimodal input this submission normalizes (voice v1, rubric 8): a typed [`InputEnvelope`] whose blocks may reference artifacts previously stored via [`PutArtifact`](CommandBody::PutArtifact) — e.g. an [`InputBlock::Audio`](crate::input::InputBlock::Audio) carrying a recorded voice note. When the envelope carries audio without a transcript, the daemon transcribes it (through its transcription seam, gated by the [`transcription_allowed`](crate::input::transcription_allowed) classification math) and the transcript text becomes the run input; the original audio stays linked to its transcript (the original-is-never-replaced invariant). Additive (`#[serde(default)]`): an older client omits it and `text` alone drives the run, exactly as before this field existed.
+       * The full multimodal input this submission normalizes (voice v1,
+       * rubric 8): a typed [`InputEnvelope`] whose blocks may reference
+       * artifacts previously stored via
+       * [`PutArtifact`](CommandBody::PutArtifact) — e.g. an
+       * [`InputBlock::Audio`](crate::input::InputBlock::Audio) carrying a
+       * recorded voice note. When the envelope carries audio without a
+       * transcript, the daemon transcribes it (through its transcription
+       * seam, gated by the [`transcription_allowed`](crate::input::transcription_allowed)
+       * classification math) and the transcript text becomes the run input;
+       * the original audio stays linked to its transcript (the
+       * original-is-never-replaced invariant). Additive
+       * (`#[serde(default)]`): an older client omits it and `text` alone
+       * drives the run, exactly as before this field existed.
        */
       envelope?: InputEnvelope | null;
       mode: AgentMode;
       /**
-       * The model to **pin** this continuation to (mid-conversation model switch). When the operator re-picks a model in the `/model` picker, the very next follow-up in the SAME session carries it here so the switch is instant — no restart, no new session. `Some(id)` runs this continuation on exactly that model AND makes it the session's current pin (a later follow-up that carries none inherits it via [`session_run_provenance`](crate) recovery). `None` is unchanged behavior: the continuation inherits the session's existing model from its originating `StartRun`. Mirrors [`StartRun.model`](CommandBody::StartRun::model): `#[serde(default)]` keeps an older client (which sends none) working — the daemon then resolves the model exactly as before this field existed.
+       * The model to **pin** this continuation to (mid-conversation model
+       * switch). When the operator re-picks a model in the `/model` picker,
+       * the very next follow-up in the SAME session carries it here so the
+       * switch is instant — no restart, no new session. `Some(id)` runs this
+       * continuation on exactly that model AND makes it the session's current
+       * pin (a later follow-up that carries none inherits it via
+       * [`session_run_provenance`](crate) recovery). `None` is unchanged
+       * behavior: the continuation inherits the session's existing model from
+       * its originating `StartRun`. Mirrors
+       * [`StartRun.model`](CommandBody::StartRun::model): `#[serde(default)]`
+       * keeps an older client (which sends none) working — the daemon then
+       * resolves the model exactly as before this field existed.
        */
-      model?: string | null;
+      model?: ModelId | null;
       session_id: string;
       text: string;
       type: "SubmitUserInput";
@@ -742,12 +645,26 @@ type CommandBody =
   | {
       mode: AgentMode;
       /**
-       * The model to **pin** this run to (STEP MP2): when the operator picks a model in the `/model` picker, the run executes on exactly that model instead of the router's/resolver's choice. A pin overrides the daemon's *quality* judgment, never its *security* constraint — a pinned hosted model for classified data is refused (fail-closed), never silently run off-device (enforced in the executor). Mirrors [`repository`](CommandBody::StartRun::repository): `#[serde(default)]` keeps an older client (which sends none) working — the daemon then resolves the model exactly as before this field existed.
+       * The model to **pin** this run to (STEP MP2): when the operator picks
+       * a model in the `/model` picker, the run executes on exactly that
+       * model instead of the router's/resolver's choice. A pin overrides the
+       * daemon's *quality* judgment, never its *security* constraint — a
+       * pinned hosted model for classified data is refused (fail-closed),
+       * never silently run off-device (enforced in the executor). Mirrors
+       * [`repository`](CommandBody::StartRun::repository): `#[serde(default)]`
+       * keeps an older client (which sends none) working — the daemon then
+       * resolves the model exactly as before this field existed.
        */
-      model?: string | null;
+      model?: ModelId | null;
       objective: string;
       /**
-       * The canonical filesystem root of the repository this run operates on. A per-user daemon can serve several checkouts over one socket, so the run — not the daemon's startup working directory — must decide which repository its context map and curated memories are attributed to (issue #6 item 1). `#[serde(default)]` keeps an older client (which sends none) working: the daemon then falls back to its own directory, exactly as before this field existed.
+       * The canonical filesystem root of the repository this run operates on.
+       * A per-user daemon can serve several checkouts over one socket, so the
+       * run — not the daemon's startup working directory — must decide which
+       * repository its context map and curated memories are attributed to
+       * (issue #6 item 1). `#[serde(default)]` keeps an older client (which
+       * sends none) working: the daemon then falls back to its own directory,
+       * exactly as before this field existed.
        */
       repository?: string | null;
       session_id: string;
@@ -788,15 +705,25 @@ type CommandBody =
     }
   | {
       /**
-       * Markdown to seed the document's blocks from (`docs new --from file.md`, the agent's `docs.create`). Imported lossily-but- reasonably at block granularity; absent creates an empty document.
+       * Markdown to seed the document's blocks from (`docs new --from
+       * file.md`, the agent's `docs.create`). Imported lossily-but-
+       * reasonably at block granularity; absent creates an empty document.
        */
       initial_markdown?: string | null;
       /**
-       * The canonical filesystem root of the repository a repository-scoped document belongs to. Mirrors [`StartRun.repository`](CommandBody::StartRun::repository): `#[serde(default)]` keeps an older client working — the daemon then falls back to its own startup root.
+       * The canonical filesystem root of the repository a
+       * repository-scoped document belongs to. Mirrors
+       * [`StartRun.repository`](CommandBody::StartRun::repository):
+       * `#[serde(default)]` keeps an older client working — the daemon then
+       * falls back to its own startup root.
        */
       repository?: string | null;
       /**
-       * The scope to create the document in: `"repository"` (the default when absent — the document lives with the checkout), `"system"`, or `"organization:<id>"` (organization docs default to suggest-only agent collaboration). An unrecognized value is rejected `document.invalid-scope`, never guessed at.
+       * The scope to create the document in: `"repository"` (the default
+       * when absent — the document lives with the checkout),
+       * `"system"`, or `"organization:<id>"` (organization docs default to
+       * suggest-only agent collaboration). An unrecognized value is
+       * rejected `document.invalid-scope`, never guessed at.
        */
       scope?: string | null;
       /**
@@ -807,11 +734,17 @@ type CommandBody =
     }
   | {
       /**
-       * The canonical filesystem root of the repository whose code graph the links resolve against. Mirrors [`StartRun.repository`](CommandBody::StartRun::repository); absent falls back to the daemon's startup root.
+       * The canonical filesystem root of the repository whose code graph
+       * the links resolve against. Mirrors
+       * [`StartRun.repository`](CommandBody::StartRun::repository); absent
+       * falls back to the daemon's startup root.
        */
       repository?: string | null;
       /**
-       * A session to surface the result into: when set and the sweep found anything stale, the daemon appends a `NoteAppended` to this session's ledger so the finding count reaches the active conversation. Absent, the counts ride only on the reply.
+       * A session to surface the result into: when set and the sweep found
+       * anything stale, the daemon appends a `NoteAppended` to this
+       * session's ledger so the finding count reaches the active
+       * conversation. Absent, the counts ride only on the reply.
        */
       session_id?: string | null;
       type: "CheckDocuments";
@@ -824,7 +757,8 @@ type CommandBody =
   | {
       lease: DocumentEditLease;
       /**
-       * How long the lease is valid, in seconds; the daemon applies a default when absent. A re-acquire by the same holder renews the expiry in place.
+       * How long the lease is valid, in seconds; the daemon applies a default
+       * when absent. A re-acquire by the same holder renews the expiry in place.
        */
       ttl_seconds?: number | null;
       type: "AcquireDocumentLease";
@@ -835,6 +769,10 @@ type CommandBody =
     }
   | {
       document_id: string;
+      /**
+       * The intended Git checkout, required when no attached session binds it.
+       */
+      repository?: string | null;
       target: PublishTarget;
       type: "PublishDocument";
     }
@@ -844,21 +782,38 @@ type CommandBody =
     }
   | {
       /**
-       * Optional precondition binding a new launcher to the selected parsed definition. A mismatch rejects before creating a run; legacy callers may omit it.
+       * Optional precondition binding a new launcher to the selected parsed definition.
+       * A mismatch rejects before creating a run; legacy callers may omit it.
        */
       expected_definition_digest?: string | null;
       inputs?: JsonValue;
       /**
-       * The workflow manifest YAML (the content of a `workflow.yaml`). Empty when [`workflow_id`](CommandBody::StartWorkflow::workflow_id) names a workflow the daemon resolves from its own sources instead.
+       * The workflow manifest YAML (the content of a `workflow.yaml`). Empty
+       * when [`workflow_id`](CommandBody::StartWorkflow::workflow_id) names a
+       * workflow the daemon resolves from its own sources instead.
        */
       manifest: string;
       /**
-       * The canonical filesystem root of the repository this workflow's agent nodes operate on. A per-user daemon can serve several checkouts over one socket, so the run — not the daemon's startup working directory — must decide which repository its agent nodes' isolated worktrees are carved from (Phase 5 T5, fixing P5-D1). Mirrors [`StartRun.repository`](CommandBody::StartRun): `#[serde(default)]` keeps an older client (which sends none) working — the daemon then falls back to its own startup repository root, never a wandering `current_dir()` at node-execution time.
+       * The canonical filesystem root of the repository this workflow's agent
+       * nodes operate on. A per-user daemon can serve several checkouts over
+       * one socket, so the run — not the daemon's startup working directory —
+       * must decide which repository its agent nodes' isolated worktrees are
+       * carved from (Phase 5 T5, fixing P5-D1). Mirrors
+       * [`StartRun.repository`](CommandBody::StartRun): `#[serde(default)]`
+       * keeps an older client (which sends none) working — the daemon then
+       * falls back to its own startup repository root, never a wandering
+       * `current_dir()` at node-execution time.
        */
       repository?: string | null;
       type: "StartWorkflow";
       /**
-       * A named workflow to resolve from the daemon's sources (embedded built-ins, the user config directory, and the run repository's `.codypendent/workflows`) rather than shipping the manifest inline — the path `/fix-ci` takes (`repair-github-check`). Additive (`#[serde(default)]`): an older client omits it and ships `manifest`. When set, `manifest` is ignored and the daemon enforces the workflow registry's version-stability + shadowing rules at resolution.
+       * A named workflow to resolve from the daemon's sources (embedded
+       * built-ins, the user config directory, and the run repository's
+       * `.codypendent/workflows`) rather than shipping the manifest inline —
+       * the path `/fix-ci` takes (`repair-github-check`). Additive
+       * (`#[serde(default)]`): an older client omits it and ships `manifest`.
+       * When set, `manifest` is ignored and the daemon enforces the workflow
+       * registry's version-stability + shadowing rules at resolution.
        */
       workflow_id?: string | null;
     }
@@ -908,15 +863,23 @@ type CommandBody =
     }
   | {
       /**
-       * Read a **repository task board** instead of a workflow run's board (Phase B kanban). When set, `workflow_run_id` is ignored: the daemon resolves the board to the synthetic run [`board_scope_id`](crate::blackboard::board_scope_id) names (an empty board for a repository never written to — a read creates nothing). Additive (`#[serde(default)]`): an older client omits it and reads a run board exactly as before.
+       * Read a **repository task board** instead of a workflow run's board
+       * (Phase B kanban). When set, `workflow_run_id` is ignored: the daemon
+       * resolves the board to the synthetic run
+       * [`board_scope_id`](crate::blackboard::board_scope_id) names (an empty
+       * board for a repository never written to — a read creates nothing).
+       * Additive (`#[serde(default)]`): an older client omits it and reads a
+       * run board exactly as before.
        */
       board_repository?: string | null;
       /**
-       * Include superseded revisions too; the default (`false`) returns only the live board (the "live-only" view the TUI shows).
+       * Include superseded revisions too; the default (`false`) returns only the
+       * live board (the "live-only" view the TUI shows).
        */
       include_superseded?: boolean;
       /**
-       * A blackboard artifact kind to filter by (`finding`, `decision`, …), or all kinds when absent.
+       * A blackboard artifact kind to filter by (`finding`, `decision`, …), or
+       * all kinds when absent.
        */
       kind?: string | null;
       type: "ReadBlackboard";
@@ -928,7 +891,8 @@ type CommandBody =
        */
       item: BlackboardItemDraft;
       /**
-       * The board to post onto: a workflow run's, or a repository's task board (created on first write).
+       * The board to post onto: a workflow run's, or a repository's task
+       * board (created on first write).
        */
       scope: BlackboardScope;
       type: "PostBlackboardItem";
@@ -939,11 +903,13 @@ type CommandBody =
        */
       assignee?: string | null;
       /**
-       * The live item to supersede. An already-superseded item is refused (`blackboard.already-superseded`), so concurrent moves never fork.
+       * The live item to supersede. An already-superseded item is refused
+       * (`blackboard.already-superseded`), so concurrent moves never fork.
        */
       item_id: string;
       /**
-       * The new within-column position, when re-ordering. When only `status` changes, the daemon appends to the end of the target column.
+       * The new within-column position, when re-ordering. When only `status`
+       * changes, the daemon appends to the end of the target column.
        */
       ordinal?: number | null;
       payload?: JsonValue;
@@ -963,7 +929,8 @@ type CommandBody =
        */
       after_sequence?: number;
       /**
-       * Maximum events in the page. 0 (or absent) asks for the server default; the server clamps any request to its own page ceiling.
+       * Maximum events in the page. 0 (or absent) asks for the server
+       * default; the server clamps any request to its own page ceiling.
        */
       limit?: number;
       session_id: string;
@@ -1001,7 +968,8 @@ type CommandBody =
   | {
       candidate_id: string;
       /**
-       * A serialized `codypendent_eval::SuiteReport`. Opaque here: protocol must not depend on `codypendent-eval`.
+       * A serialized `codypendent_eval::SuiteReport`. Opaque here: protocol
+       * must not depend on `codypendent-eval`.
        */
       report_json: string;
       /**
@@ -1049,13 +1017,18 @@ type CommandBody =
     }
   | {
       /**
-       * The `models.toml` id to probe, or every configured model when absent.
+       * The `models.toml` id to probe, or every configured model when
+       * absent.
        */
-      model?: string | null;
+      model?: ModelId | null;
       /**
        * Whether the daemon may reach the provider over the network.
        *
-       * `false` — the default, and what a page full of rows should ask for — resolves credentials only. `true` is the per-row "Test": it costs a request to the provider and proves the model is listed. Never implied, because a client refreshing a list must not be able to make the daemon spend a request per model without saying so.
+       * `false` — the default, and what a page full of rows should ask for
+       * — resolves credentials only. `true` is the per-row "Test": it costs
+       * a request to the provider and proves the model is listed. Never
+       * implied, because a client refreshing a list must not be able to
+       * make the daemon spend a request per model without saying so.
        */
       network?: boolean;
       type: "ProbeModel";
@@ -1073,7 +1046,8 @@ type CommandBody =
   | {
       checkpoint: string;
       /**
-       * The fork's title; absent derives `"<source title> (fork)"` with an opencode-style `#N` auto-increment on collision.
+       * The fork's title; absent derives `"<source title> (fork)"` with an
+       * opencode-style `#N` auto-increment on collision.
        */
       name?: string | null;
       session_id: string;
@@ -1082,6 +1056,7 @@ type CommandBody =
   | {
       delivery: PromptDelivery;
       mode: AgentMode;
+      model?: QueuedModel | null;
       session_id: string;
       text: string;
       type: "QueuePrompt";
@@ -1238,7 +1213,17 @@ type CommandBody =
       type: "Unknown";
     };
 /**
- * The lifecycle state of a run (Chapter 04). Transitions are persisted before they are exposed to clients.
+ * An opaque continuation token issued by the daemon.
+ */
+type PageCursor = string;
+/**
+ * Model identifiers are provider strings such as `"claude-sonnet-5"` or
+ * `"qwen2.5-coder:32b"`, not UUIDs.
+ */
+type ModelId = string;
+/**
+ * The lifecycle state of a run (Chapter 04). Transitions are persisted before
+ * they are exposed to clients.
  */
 type RunState =
   | {
@@ -1306,7 +1291,8 @@ type SessionLifecycleAction =
       type: "Unknown";
     };
 /**
- * Retention behavior requested by a session deletion. The daemon remains the policy authority and may reject a mode rather than weakening retention.
+ * Retention behavior requested by a session deletion. The daemon remains the
+ * policy authority and may reject a mode rather than weakening retention.
  */
 type SessionDeletionMode =
   | {
@@ -1428,16 +1414,20 @@ type InboxEntryState =
  */
 type InboxMutation =
   | {
-      entry_id: string;
+      entry_id: InboxEntryId;
       type: "Acknowledge";
     }
   | {
-      entry_id: string;
+      entry_id: InboxEntryId;
       type: "Dismiss";
     }
   | {
       type: "Unknown";
     };
+/**
+ * Stable identity of one durable owner-scoped inbox entry.
+ */
+type InboxEntryId = string;
 /**
  * Completion outcome used both as a filter and an aggregate dimension.
  */
@@ -1510,7 +1500,7 @@ type AutomationBindingRequest =
       type: "create";
     }
   | {
-      id: string;
+      id: AutomationBindingId;
       type: "get";
     }
   | {
@@ -1518,12 +1508,12 @@ type AutomationBindingRequest =
       type: "list";
     }
   | {
-      id: string;
+      id: AutomationBindingId;
       patch: AutomationBindingPatch;
       type: "update";
     }
   | {
-      id: string;
+      id: AutomationBindingId;
       type: "delete";
     }
   | {
@@ -1598,6 +1588,10 @@ type TriggerSource =
     };
 type WebhookSignatureScheme = "hmac_sha256" | "ed25519" | "unknown";
 /**
+ * Stable identity of one trigger or schedule automation binding.
+ */
+type AutomationBindingId = string;
+/**
  * Normalized budget CRUD. The containing command provides idempotency.
  */
 type AnalyticsBudgetRequest =
@@ -1628,7 +1622,11 @@ type AnalyticsBudgetRequest =
 /**
  * The measured dimension a budget threshold applies to.
  *
- * Deliberately a CLOSED set of *measured* dimensions, matching the migration's `CHECK (dimension IN (...))`. A budget over an unmeasured dimension would have to read `NULL` as `0` to decide anything, which is exactly the zero-coercion the measurement contract forbids — so those dimensions are not expressible here at all.
+ * Deliberately a CLOSED set of *measured* dimensions, matching the migration's
+ * `CHECK (dimension IN (...))`. A budget over an unmeasured dimension would
+ * have to read `NULL` as `0` to decide anything, which is exactly the
+ * zero-coercion the measurement contract forbids — so those dimensions are not
+ * expressible here at all.
  */
 type AnalyticsBudgetDimension =
   | {
@@ -1647,9 +1645,13 @@ type AnalyticsBudgetDimension =
       type: "unknown";
     };
 /**
- * What a budget is scoped to. `Owner` covers everything the principal runs; the others narrow to one repository, workflow, or model.
+ * What a budget is scoped to. `Owner` covers everything the principal runs;
+ * the others narrow to one repository, workflow, or model.
  *
- * The storage layer splits this into `(scope, scope_value)` because 0043 does — `scope_value` is `''` for `Owner` — but the wire contract keeps the value attached to the scope that gives it meaning, so a repository id can never be paired with `scope = 'model'`.
+ * The storage layer splits this into `(scope, scope_value)` because 0043 does
+ * — `scope_value` is `''` for `Owner` — but the wire contract keeps the value
+ * attached to the scope that gives it meaning, so a repository id can never be
+ * paired with `scope = 'model'`.
  */
 type AnalyticsBudgetScope =
   | {
@@ -1702,7 +1704,10 @@ type BundleRedactionPolicy =
 /**
  * How sensitive an artifact's contents are.
  *
- * Ordered least to most restrictive; higher classifications gate model routing, export, and display. A wire enum, so it is internally tagged and carries an [`DataClassification::Unknown`] fallback for forward compatibility.
+ * Ordered least to most restrictive; higher classifications gate model
+ * routing, export, and display. A wire enum, so it is internally tagged and
+ * carries an [`DataClassification::Unknown`] fallback for forward
+ * compatibility.
  */
 type DataClassification =
   | {
@@ -1737,7 +1742,8 @@ type BundleCollisionPolicy =
       type: "Unknown";
     };
 /**
- * A client's authority over a session it observes (Chapter 03). Exclusivity is attached to specific resources (leases), not to the whole session.
+ * A client's authority over a session it observes (Chapter 03). Exclusivity is
+ * attached to specific resources (leases), not to the whole session.
  */
 type ClientRole =
   | {
@@ -1756,7 +1762,9 @@ type ClientRole =
       type: "Unknown";
     };
 /**
- * A projection view a client subscribes to, rather than receiving every internal event (Chapter 03). This is the Phase 1 subset; document, workflow, and GitHub views arrive with their features.
+ * A projection view a client subscribes to, rather than receiving every
+ * internal event (Chapter 03). This is the Phase 1 subset; document, workflow,
+ * and GitHub views arrive with their features.
  */
 type Subscription =
   | {
@@ -1791,90 +1799,36 @@ type Subscription =
       type: "Unknown";
     };
 /**
- * One typed block within an [`InputEnvelope`]. Internally tagged on the wire with a `block` discriminant (`{"block": "...", …fields}`) so the media variants carry structured, artifact-linked payloads inline; an unrecognized block decodes to [`InputBlock::Unknown`] for forward compatibility. The discriminant is `block` (not `kind`) precisely because inner payloads such as [`SymbolRef`]/[`GitHubReference`] carry their own `kind` field.
+ * One typed block within an [`InputEnvelope`]. Internally tagged on the wire
+ * with a `block` discriminant (`{"block": "...", …fields}`) so the media
+ * variants carry structured, artifact-linked payloads inline; an unrecognized
+ * block decodes to [`InputBlock::Unknown`] for forward compatibility. The
+ * discriminant is `block` (not `kind`) precisely because inner payloads such as
+ * [`SymbolRef`]/[`GitHubReference`] carry their own `kind` field.
  */
 type InputBlock =
   | {
       block: "text";
       text: string;
     }
-  | {
+  | (AudioArtifact & {
       block: "audio";
-      duration_ms?: number | null;
-      /**
-       * The preserved original audio blob (kept where policy allows).
-       */
-      original: ArtifactRef;
-      sample_rate_hz?: number | null;
-      /**
-       * The transcript, once produced and (for submission) reviewed.
-       */
-      transcript?: Transcript | null;
-    }
-  | {
+    })
+  | (ImageArtifact & {
       block: "image";
-      /**
-       * (2) Extracted text (OCR), when produced. A separate artifact, not a substitute for the image.
-       */
-      extracted_text?: ArtifactRef | null;
-      height?: number | null;
-      /**
-       * (3) Model observations about the image.
-       */
-      observations?: ModelObservation[];
-      /**
-       * (1) The original image — never replaced by a summary.
-       */
-      original: ArtifactRef;
-      /**
-       * (4) Crop / coordinate references into the image.
-       */
-      regions?: ImageRegion[];
-      width?: number | null;
-    }
-  | {
+    })
+  | (ArtifactRef & {
       block: "file";
-      byte_length: number;
-      id: string;
-      /**
-       * IANA media type, e.g. `text/plain` or `application/json`.
-       */
-      media_type: string;
-      sensitivity: DataClassification;
-      /**
-       * Lowercase hex SHA-256 of the blob's bytes (the content address).
-       */
-      sha256: string;
-    }
-  | {
+    })
+  | (EditorSelection & {
       block: "editor-selection";
-      path: string;
-      range: Range;
-    }
-  | {
+    })
+  | (SymbolRef & {
       block: "code-symbol";
-      /**
-       * The symbol kind (`function`, `struct`, …), when known.
-       */
-      kind?: string | null;
-      line?: number | null;
-      path: string;
-      /**
-       * The symbol name (e.g. `WorkflowDriver::advance`).
-       */
-      symbol: string;
-    }
-  | {
+    })
+  | (GitHubReference & {
       block: "github-reference";
-      kind: GitHubRefKind;
-      /**
-       * The PR/issue number, or `None` for a commit/repo reference.
-       */
-      number?: number | null;
-      owner: string;
-      repo: string;
-      url?: string | null;
-    }
+    })
   | {
       block: "unknown";
     };
@@ -1911,7 +1865,8 @@ type GitHubRefKind =
       type: "unknown";
     };
 /**
- * The scope hierarchy an input applies at (README: `System → Organisation → User → Workspace → Repository → Branch → Session → Task`).
+ * The scope hierarchy an input applies at (README: `System → Organisation →
+ * User → Workspace → Repository → Branch → Session → Task`).
  */
 type ScopeLevel =
   | {
@@ -1964,7 +1919,9 @@ type InputSource =
       type: "unknown";
     };
 /**
- * A mode preset: a bundle of policy and interaction defaults, not merely a prompt (Chapter 20). Modes are enforced by the policy engine — an `Explore` run proposing a write is denied regardless of what the model says.
+ * A mode preset: a bundle of policy and interaction defaults, not merely a
+ * prompt (Chapter 20). Modes are enforced by the policy engine — an `Explore`
+ * run proposing a write is denied regardless of what the model says.
  */
 type AgentMode =
   | {
@@ -2033,7 +1990,9 @@ type QuestionOutcome =
       type: "Unknown";
     };
 /**
- * A semantic mutation on a collaborative document. Internally tagged with an [`DocumentMutation::Unknown`] fallback so a newer client's mutation deserializes and is rejected structurally rather than crashing the peer.
+ * A semantic mutation on a collaborative document. Internally tagged with an
+ * [`DocumentMutation::Unknown`] fallback so a newer client's mutation
+ * deserializes and is rejected structurally rather than crashing the peer.
  */
 type DocumentMutation =
   | {
@@ -2069,7 +2028,13 @@ type DocumentMutation =
       op: "unknown";
     };
 /**
- * Where a document publish writes (Phase 4 STEP 4.4). Wire mirror of `codypendent-knowledge`'s `PublishTarget` domain type — the protocol crate cannot name the knowledge crate, so this carries the same three targets across the wire and the `codypendentd` assembly converts one into the other before computing the plan. Internally tagged with a [`PublishTarget::Unknown`] fallback so a target a newer peer added deserializes and is rejected structurally rather than crashing the peer.
+ * Where a document publish writes (Phase 4 STEP 4.4). Wire mirror of
+ * `codypendent-knowledge`'s `PublishTarget` domain type — the protocol crate
+ * cannot name the knowledge crate, so this carries the same three targets
+ * across the wire and the `codypendentd` assembly converts one into the
+ * other before computing the plan. Internally tagged with a
+ * [`PublishTarget::Unknown`] fallback so a target a newer peer added
+ * deserializes and is rejected structurally rather than crashing the peer.
  */
 type PublishTarget =
   | {
@@ -2091,7 +2056,10 @@ type PublishTarget =
       kind: "unknown";
     };
 /**
- * One legal state-machine transition to attempt via `AdvancePromotion` (Phase 7 STEP 7.5). Mirrors `codypendent_eval::promote::Candidate`'s methods exactly. Regression and canary verdicts are computed from durable evidence by the daemon, never supplied as client booleans.
+ * One legal state-machine transition to attempt via `AdvancePromotion`
+ * (Phase 7 STEP 7.5). Mirrors `codypendent_eval::promote::Candidate`'s
+ * methods exactly. Regression and canary verdicts are computed from durable
+ * evidence by the daemon, never supplied as client booleans.
  */
 type PromotionAction =
   | {
@@ -2116,7 +2084,10 @@ type PromotionAction =
       type: "Unknown";
     };
 /**
- * Which durable board a client-side blackboard write targets: a workflow run's board, or a repository's task board (the kanban surface). A wire enum with an [`Unknown`](BlackboardScope::Unknown) fallback so a scope from a newer client is rejected structurally rather than failing the frame.
+ * Which durable board a client-side blackboard write targets: a workflow run's
+ * board, or a repository's task board (the kanban surface). A wire enum with an
+ * [`Unknown`](BlackboardScope::Unknown) fallback so a scope from a newer client
+ * is rejected structurally rather than failing the frame.
  */
 type BlackboardScope =
   | {
@@ -2131,7 +2102,8 @@ type BlackboardScope =
       type: "Unknown";
     };
 /**
- * Which of the caller's *visible* scopes a bulk forget targets. Deliberately not a scope key: see the module doc.
+ * Which of the caller's *visible* scopes a bulk forget targets. Deliberately
+ * not a scope key: see the module doc.
  */
 type MemoryScopeTier =
   | {
@@ -2147,7 +2119,10 @@ type MemoryScopeTier =
       type: "Unknown";
     };
 /**
- * How a pending prompt is delivered (Adoption 06, cline's `PendingPromptDelivery`). `Steer` feeds the live run's steering channel at its next safe point; `Queue` waits for the session to go idle and launches a continuation run.
+ * How a pending prompt is delivered (Adoption 06, cline's
+ * `PendingPromptDelivery`). `Steer` feeds the live run's steering channel at
+ * its next safe point; `Queue` waits for the session to go idle and launches
+ * a continuation run.
  */
 type PromptDelivery =
   | {
@@ -2158,6 +2133,14 @@ type PromptDelivery =
     }
   | {
       type: "Unknown";
+    };
+/**
+ * An absent selection inherits the session pin, Automatic explicitly clears it.
+ */
+type QueuedModel =
+  | "Automatic"
+  | {
+      Pinned: ModelId;
     };
 /**
  * Audience breadth of a published fact or repository policy ceiling.
@@ -2178,7 +2161,8 @@ type CampaignApprovalMode = "per-effect" | "per-run" | "unknown";
  */
 type CampaignState = "planning" | "running" | "partially-failed" | "completed" | "cancelled" | "unknown";
 /**
- * A machine-readable hint about how the user could resolve an error, so the client can render the right affordance instead of parsing `message`.
+ * A machine-readable hint about how the user could resolve an error, so the
+ * client can render the right affordance instead of parsing `message`.
  */
 type UserAction =
   | {
@@ -2291,11 +2275,11 @@ type SessionSearchSource =
 type Actor =
   | {
       type: "Human";
-      user_id: string;
+      user_id: UserId;
     }
   | {
       agent_id: string;
-      model: string;
+      model: ModelId;
       run_id: string;
       type: "Agent";
     }
@@ -2314,9 +2298,18 @@ type Actor =
       type: "Unknown";
     };
 /**
+ * User identifiers are strings in the personal product (OS user or configured
+ * identity), not UUIDs.
+ */
+type UserId = string;
+/**
  * The body of a persisted event.
  *
- * Internally tagged with a `#[serde(other)] Unknown` fallback (RULE 1): an event type produced by a newer daemon deserializes to `Unknown` in an older client instead of failing the whole frame, and the client renders an "unsupported item" placeholder. Phase 0 variants are preserved so old ledger bytes parse forever.
+ * Internally tagged with a `#[serde(other)] Unknown` fallback (RULE 1): an
+ * event type produced by a newer daemon deserializes to `Unknown` in an older
+ * client instead of failing the whole frame, and the client renders an
+ * "unsupported item" placeholder. Phase 0 variants are preserved so old ledger
+ * bytes parse forever.
  */
 type EventBody =
   | {
@@ -2325,7 +2318,13 @@ type EventBody =
     }
   | {
       /**
-       * The run this note belongs to, when it is run-scoped (a run's context manifest or a curated-memory note). `None` for a session-level note (e.g. user input, an effect-reconciliation record), which a client attaches to whatever run is in focus. Without this, a run's note could land on the wrong transcript when runs interleave (issue #6 item 3). `#[serde(default)]` keeps old ledger bytes (which have no `run_id`) parsing to `None`.
+       * The run this note belongs to, when it is run-scoped (a run's context
+       * manifest or a curated-memory note). `None` for a session-level note
+       * (e.g. user input, an effect-reconciliation record), which a client
+       * attaches to whatever run is in focus. Without this, a run's note could
+       * land on the wrong transcript when runs interleave (issue #6 item 3).
+       * `#[serde(default)]` keeps old ledger bytes (which have no `run_id`)
+       * parsing to `None`.
        */
       run_id?: string | null;
       text: string;
@@ -2349,7 +2348,8 @@ type EventBody =
       run_id: string;
       text: string;
       /**
-       * `true` when this chunk is reasoning, not reply. Defaults to `false` so a payload written before this field existed still parses.
+       * `true` when this chunk is reasoning, not reply. Defaults to `false`
+       * so a payload written before this field existed still parses.
        */
       thought?: boolean;
       type: "ModelStreamDelta";
@@ -2386,7 +2386,16 @@ type EventBody =
        */
       args_digest: string;
       /**
-       * A short, human-readable display label for the call — e.g. the file path a `workspace.read_file` targets, or the command a `shell.run` executes — so a client can render `workspace.read_file · services/main.py` instead of the bare tool name. Derived by the emitter (`codypendent_runtime::tools::tool_label`) from the same arguments `args_digest` hashes, BEFORE they are discarded: bounded, single-line, and never the full arguments or file contents. `#[serde(default)]` keeps old ledger bytes and an older daemon's events (neither carries this field) deserializing to `None` — additive and back-compatible.
+       * A short, human-readable display label for the call — e.g. the file
+       * path a `workspace.read_file` targets, or the command a `shell.run`
+       * executes — so a client can render `workspace.read_file ·
+       * services/main.py` instead of the bare tool name. Derived by the
+       * emitter (`codypendent_runtime::tools::tool_label`) from the same
+       * arguments `args_digest` hashes, BEFORE they are discarded: bounded,
+       * single-line, and never the full arguments or file contents.
+       * `#[serde(default)]` keeps old ledger bytes and an older daemon's
+       * events (neither carries this field) deserializing to `None` —
+       * additive and back-compatible.
        */
       label?: string | null;
       run_id: string;
@@ -2458,7 +2467,9 @@ type EventBody =
       type: "SteeringQueued";
     }
   | {
+      prompt_id?: string | null;
       run_id: string;
+      text?: string | null;
       type: "SteeringApplied";
     }
   | {
@@ -2496,9 +2507,9 @@ type EventBody =
     }
   | {
       activated_count: number;
-      activated_ids?: string[];
+      activated_ids?: LearningId[];
       proposed_count: number;
-      proposed_ids?: string[];
+      proposed_ids?: LearningId[];
       run_id: string;
       type: "LearningsCaptured";
     }
@@ -2524,7 +2535,8 @@ type EventBody =
     }
   | {
       /**
-       * The commit the run's worktree was carved from — the "state before this turn" restore/fork target for a `commit`-kind checkpoint.
+       * The commit the run's worktree was carved from — the "state before
+       * this turn" restore/fork target for a `commit`-kind checkpoint.
        */
       base_commit: string;
       checkpoint_id: string;
@@ -2553,9 +2565,13 @@ type EventBody =
       type: "Unknown";
     };
 /**
- * A side-effecting action an agent proposes, pending policy evaluation and possibly approval.
+ * A side-effecting action an agent proposes, pending policy evaluation and
+ * possibly approval.
  *
- * This started as the Phase 1 minimal subset of the Chapter 14 shape; Phase 3 adds `GitHubMutation` for remote GitHub writes. Further variants (`InstallPlugin`, structured `CommandRequest` / `NetworkDestination`) arrive in later phases. Paths and destinations are carried as strings on the wire.
+ * This started as the Phase 1 minimal subset of the Chapter 14 shape; Phase 3
+ * adds `GitHubMutation` for remote GitHub writes. Further variants
+ * (`InstallPlugin`, structured `CommandRequest` / `NetworkDestination`) arrive
+ * in later phases. Paths and destinations are carried as strings on the wire.
  */
 type ProposedAction =
   | {
@@ -2573,7 +2589,13 @@ type ProposedAction =
        */
       cwd?: string | null;
       /**
-       * The child's *complete* environment as name/value pairs (empty means it inherits nothing). Carried on the action so the approver and the audit ledger see exactly what the command runs with: an unshown, model-controlled environment could otherwise smuggle execution-hijacking variables (`LD_PRELOAD`, `RUSTC_WRAPPER`, a shadowed `PATH`, …) past a benign-looking `run cargo test` approval. Defaulted so an older client that sends none still parses.
+       * The child's *complete* environment as name/value pairs (empty means it
+       * inherits nothing). Carried on the action so the approver and the audit
+       * ledger see exactly what the command runs with: an unshown,
+       * model-controlled environment could otherwise smuggle
+       * execution-hijacking variables (`LD_PRELOAD`, `RUSTC_WRAPPER`, a shadowed
+       * `PATH`, …) past a benign-looking `run cargo test` approval. Defaulted so
+       * an older client that sends none still parses.
        */
       environment?: [string, string][];
       program: string;
@@ -2598,7 +2620,8 @@ type ProposedAction =
        */
       repository: string;
       /**
-       * A short human-readable description of the write, rendered on the approval card (e.g. `create draft PR on owner/repo`).
+       * A short human-readable description of the write, rendered on the
+       * approval card (e.g. `create draft PR on owner/repo`).
        */
       summary: string;
       type: "GitHubMutation";
@@ -2610,11 +2633,13 @@ type ProposedAction =
       changed_files: string[];
       document_id: string;
       /**
-       * The resulting Git action (e.g. `commit docs/x.md on branch docs/publish`).
+       * The resulting Git action (e.g. `commit docs/x.md on branch
+       * docs/publish`).
        */
       git_action: string;
       /**
-       * A short human description of the target (e.g. `repository file docs/architecture.md`).
+       * A short human description of the target (e.g. `repository file
+       * docs/architecture.md`).
        */
       target: string;
       type: "PublishDocument";
@@ -2626,7 +2651,8 @@ type ProposedAction =
       kind: string;
       type: "BlackboardPost";
       /**
-       * The workflow run whose board is written (server-derived from the run context, never model-supplied).
+       * The workflow run whose board is written (server-derived from the run
+       * context, never model-supplied).
        */
       workflow_run_id: string;
     }
@@ -2639,15 +2665,18 @@ type ProposedAction =
     }
   | {
       /**
-       * The model-supplied arguments as canonical JSON text (a `String`, not a `Value`, so the enum stays `Eq` and the digest is stable).
+       * The model-supplied arguments as canonical JSON text (a `String`, not
+       * a `Value`, so the enum stays `Eq` and the digest is stable).
        */
       args: string;
       /**
-       * The server name from `mcp.toml` (server-derived from the tool name's `mcp.<server>.<tool>` prefix, never free-form model text).
+       * The server name from `mcp.toml` (server-derived from the tool name's
+       * `mcp.<server>.<tool>` prefix, never free-form model text).
        */
       server: string;
       /**
-       * A short human-readable description of the call, rendered on the approval card (e.g. `github.create_issue("…")`).
+       * A short human-readable description of the call, rendered on the
+       * approval card (e.g. `github.create_issue("…")`).
        */
       summary: string;
       /**
@@ -2679,11 +2708,13 @@ type ProposedAction =
     }
   | {
       /**
-       * The document the tool call targets; empty for `docs.create` (the document does not exist yet) and `docs.read` listings.
+       * The document the tool call targets; empty for `docs.create` (the
+       * document does not exist yet) and `docs.read` listings.
        */
       document_id: string;
       /**
-       * A short human description of the access (e.g. `docs.edit block p`), for the trace.
+       * A short human description of the access (e.g. `docs.edit block p`),
+       * for the trace.
        */
       summary: string;
       type: "DocumentEdit";
@@ -2691,7 +2722,8 @@ type ProposedAction =
   | {
       type: "WorkflowQuery";
       /**
-       * The workflow run being read, or empty when listing the repository's runs (server-derived from the run context / validated args).
+       * The workflow run being read, or empty when listing the repository's
+       * runs (server-derived from the run context / validated args).
        */
       workflow_run_id: string;
     }
@@ -2702,7 +2734,8 @@ type ProposedAction =
     }
   | {
       /**
-       * `named` or `inline`, so approval surfaces distinguish persistence from an ephemeral manifest without decoding tool arguments.
+       * `named` or `inline`, so approval surfaces distinguish persistence
+       * from an ephemeral manifest without decoding tool arguments.
        */
       kind: string;
       summary: string;
@@ -2711,7 +2744,8 @@ type ProposedAction =
     }
   | {
       /**
-       * The canonical repository whose board is written (server-derived from the run context, never model-supplied).
+       * The canonical repository whose board is written (server-derived from
+       * the run context, never model-supplied).
        */
       repository: string;
       /**
@@ -2743,22 +2777,26 @@ type ProposedAction =
     }
   | {
       /**
-       * The canonical repository whose graph is read (server-derived from the run context, never model-supplied).
+       * The canonical repository whose graph is read (server-derived from the
+       * run context, never model-supplied).
        */
       repository: string;
       /**
-       * A short human rendering of the question (e.g. `callers of Router::decide`), for the trace.
+       * A short human rendering of the question (e.g. `callers of
+       * Router::decide`), for the trace.
        */
       summary: string;
       type: "CodeGraphQuery";
     }
   | {
       /**
-       * The canonical repository whose graph is written (server-derived from the run context, never model-supplied).
+       * The canonical repository whose graph is written (server-derived from
+       * the run context, never model-supplied).
        */
       repository: string;
       /**
-       * A short human rendering of the assertion (e.g. `assert handle_charge calls ChargeService::run`), for the trace.
+       * A short human rendering of the assertion (e.g. `assert handle_charge
+       * calls ChargeService::run`), for the trace.
        */
       summary: string;
       type: "CodeGraphAssert";
@@ -2795,18 +2833,22 @@ type ProposedAction =
     }
   | {
       /**
-       * The number of stdin bytes written (the payload itself is never carried, so no echoed secret reaches the ledger).
+       * The number of stdin bytes written (the payload itself is never carried,
+       * so no echoed secret reaches the ledger).
        */
       byte_len: number;
       /**
-       * The id of the already-running process whose stdin is written (server-tracked; the model names an existing process, never spawns one here).
+       * The id of the already-running process whose stdin is written
+       * (server-tracked; the model names an existing process, never spawns one
+       * here).
        */
       process_id: number;
       type: "WriteProcessStdin";
     }
   | {
       /**
-       * The mode the accepted continuation runs in (`Plan` from `plan_enter`, `Build` from `plan_exit`).
+       * The mode the accepted continuation runs in (`Plan` from
+       * `plan_enter`, `Build` from `plan_exit`).
        */
       target: AgentMode;
       type: "PlanTransition";
@@ -2821,7 +2863,9 @@ type ProposedAction =
 /**
  * The outcome of a completed tool call, carried by `ToolCompleted`.
  *
- * Chapter 03 lists tool-completed as an event category without fixing its payload; this is the minimal reasonable shape — success, or failure with a short message. Bulk output travels as an `ArtifactRef`, never here.
+ * Chapter 03 lists tool-completed as an event category without fixing its
+ * payload; this is the minimal reasonable shape — success, or failure with a
+ * short message. Bulk output travels as an `ArtifactRef`, never here.
  */
 type ToolOutcome =
   | {
@@ -2854,7 +2898,9 @@ type RiskLevel =
       type: "Unknown";
     };
 /**
- * Which budget a `BudgetWarning` is about. The unit of the reported `used`/`limit` is implied by the dimension (tokens, minor currency units, seconds, or a count of calls).
+ * Which budget a `BudgetWarning` is about. The unit of the reported
+ * `used`/`limit` is implied by the dimension (tokens, minor currency units,
+ * seconds, or a count of calls).
  */
 type BudgetDimension =
   | {
@@ -2875,7 +2921,9 @@ type BudgetDimension =
 /**
  * The terminal outcome of a run, carried by `RunCompleted`.
  *
- * Chapter 04 names the terminal `RunState`s but leaves the disposition detail open at Phase 1; this is the minimal reasonable shape — the terminal kind plus a short human-readable summary or reason.
+ * Chapter 04 names the terminal `RunState`s but leaves the disposition detail
+ * open at Phase 1; this is the minimal reasonable shape — the terminal kind
+ * plus a short human-readable summary or reason.
  */
 type RunDisposition =
   | {
@@ -2884,7 +2932,11 @@ type RunDisposition =
     }
   | {
       /**
-       * The structured half of the failure: a stable code, whether a retry could succeed, and the affordance a client should offer — derived from the typed error where one exists, never from `reason`'s text. Absent from older daemons and from failures nothing has classified; a client reads it first and falls back to `reason`.
+       * The structured half of the failure: a stable code, whether a retry
+       * could succeed, and the affordance a client should offer — derived
+       * from the typed error where one exists, never from `reason`'s
+       * text. Absent from older daemons and from failures nothing has
+       * classified; a client reads it first and falls back to `reason`.
        */
       error?: CodypendentError | null;
       reason: string;
@@ -2897,6 +2949,10 @@ type RunDisposition =
   | {
       type: "Unknown";
     };
+/**
+ * A curated fact or reusable procedure in the governed learning ledger.
+ */
+type LearningId = string;
 /**
  * How a filesystem checkpoint is materialized (Adoption 04).
  */
@@ -3029,7 +3085,8 @@ type BundleIdentityKind =
       type: "Unknown";
     };
 /**
- * The content behind one of a memory's evidence refs — Chapter 06's "every retrieved memory opens its source", fetched rather than merely named.
+ * The content behind one of a memory's evidence refs — Chapter 06's "every
+ * retrieved memory opens its source", fetched rather than merely named.
  */
 type MemoryEvidence =
   | {
@@ -3058,7 +3115,10 @@ type WorkflowCatalogSource =
       type: "Unknown";
     };
 /**
- * The lifecycle state of one workflow node, projected for a client. Mirrors `codypendent_workflow`'s `NodeState` across the wire; a value from a newer peer deserializes to [`Unknown`](WorkflowNodeState::Unknown) rather than failing the frame.
+ * The lifecycle state of one workflow node, projected for a client. Mirrors
+ * `codypendent_workflow`'s `NodeState` across the wire; a value from a newer peer
+ * deserializes to [`Unknown`](WorkflowNodeState::Unknown) rather than failing the
+ * frame.
  */
 type WorkflowNodeState =
   | {
@@ -3086,7 +3146,10 @@ type WorkflowNodeState =
       type: "Unknown";
     };
 /**
- * The lifecycle state of a workflow **run**, projected for a client. Mirrors `codypendent_workflow`'s `WorkflowRunState`; distinct from the agent-run [`RunState`](crate::run::RunState), which describes a single agent run rather than a durable multi-node workflow.
+ * The lifecycle state of a workflow **run**, projected for a client. Mirrors
+ * `codypendent_workflow`'s `WorkflowRunState`; distinct from the agent-run
+ * [`RunState`](crate::run::RunState), which describes a single agent run rather
+ * than a durable multi-node workflow.
  */
 type WorkflowRunPhase =
   | {
@@ -3111,43 +3174,17 @@ type WorkflowRunPhase =
       type: "Unknown";
     };
 /**
- * One live event on a workflow run's observability stream ([`Subscription::Workflow`](crate::handshake::Subscription::Workflow)), delivered as [`Payload::WorkflowEvent`](crate::envelope::Payload::WorkflowEvent).
+ * One live event on a workflow run's observability stream
+ * ([`Subscription::Workflow`](crate::handshake::Subscription::Workflow)), delivered
+ * as [`Payload::WorkflowEvent`](crate::envelope::Payload::WorkflowEvent).
  *
- * A newer peer's variant deserializes to [`Unknown`](WorkflowEvent::Unknown) so an additive event never breaks an older client.
+ * A newer peer's variant deserializes to [`Unknown`](WorkflowEvent::Unknown) so an
+ * additive event never breaks an older client.
  */
 type WorkflowEvent =
-  | {
-      /**
-       * The 1-based attempt number (0 before the node has ever run).
-       */
-      attempt: number;
-      cost?: JsonValue;
-      /**
-       * The node ids this node depends on — the graph's **edges**, so a client can draw the DAG rather than a flat list (rubric 5). Carried on snapshot reads (the daemon recompiles the run's stored manifest to recover them); a live [`WorkflowEvent::NodeTransitioned`] omits them (the graph shape is static per run), so a client merging live deliveries must preserve the edges it learned from the snapshot rather than overwriting them with an empty list. Additive (`#[serde(default)]`): an older daemon sends none and the field parses back empty.
-       */
-      depends_on?: string[];
-      /**
-       * The node's latest failure or budget-block reason, when its latest state is `Failed`/`Blocked` (a `Completed` transition clears it). `None` otherwise.
-       */
-      error?: string | null;
-      /**
-       * The node (step) id, unique within its workflow.
-       */
-      node_id: string;
-      /**
-       * The node's lifecycle state.
-       */
-      state: WorkflowNodeState;
+  | (WorkflowNodeView & {
       type: "NodeTransitioned";
-      /**
-       * Budget-dimension warnings raised while charging this node (each crossed 80% of a limit but stayed within it), pre-rendered. Empty when none.
-       */
-      warnings?: string[];
-      /**
-       * The workflow run this node belongs to.
-       */
-      workflow_run_id: string;
-    }
+    })
   | {
       phase: WorkflowRunPhase;
       type: "RunPhaseChanged";
@@ -3160,7 +3197,9 @@ type Byte = number;
 /**
  * What the daemon can say about a model without running it.
  *
- * `#[serde(other)] Unknown` so a client built against an older protocol folds a verdict it has never heard of into something it can still render, rather than failing to parse the whole reply.
+ * `#[serde(other)] Unknown` so a client built against an older protocol folds
+ * a verdict it has never heard of into something it can still render, rather
+ * than failing to parse the whole reply.
  */
 type ModelReadiness =
   | {
@@ -3174,7 +3213,9 @@ type ModelReadiness =
   | {
       detail: string;
       /**
-       * The classified cause, when the daemon has one: a stable code, retryability and the `user_action` a client turns into an affordance. Absent for a verdict with no typed cause behind it.
+       * The classified cause, when the daemon has one: a stable code,
+       * retryability and the `user_action` a client turns into an
+       * affordance. Absent for a verdict with no typed cause behind it.
        */
       error?: CodypendentError | null;
       state: "unavailable";
@@ -3200,8 +3241,77 @@ type Catchup =
   | {
       type: "Unknown";
     };
-type UiPrimitivesSchema = UiWildcardSchema | string[];
+/**
+ * Stable identifier of an action declared by a component.
+ */
+type UiActionId = string;
+/**
+ * Stable identifier of a remote UI document.
+ */
+type UiDocumentId = string;
+/**
+ * Open-ended semantic event name.
+ */
+type UiEventType = string;
+/**
+ * Idempotency identifier of a UI event or action invocation.
+ */
+type UiEventId = string;
+/**
+ * Monotonically increasing document revision. Snapshots may begin at any
+ * revision; every patch batch advances exactly one revision.
+ */
+type UiRevision = number;
+/**
+ * Stable identifier of a node within one document revision stream.
+ */
+type UiNodeId = string;
+/**
+ * Open-ended semantic node category (`text`, `element`, or a future kind).
+ */
+type UiNodeKind = string;
+/**
+ * Open-ended semantic role name.
+ */
+type UiSemanticRole = string;
+/**
+ * Open-ended remote UI capability name.
+ */
+type UiCapability = string;
+/**
+ * Open-ended primitive or namespaced custom component name.
+ */
+type UiPrimitive = string;
+/**
+ * Rendering client kind (`terminal`, `web`, `vscode`, desktop, test, ...).
+ */
+type UiClientKind = string;
+/**
+ * Color model (`monochrome`, `ansi16`, `ansi256`, `trueColor`, ...).
+ */
+type UiColorDepth = string;
+/**
+ * Open-ended contribution point name.
+ */
+type UiContributionPoint = string;
+/**
+ * Media presentation capability (`image`, `audio`, `video`, ...).
+ */
+type UiMediaCapability = string;
+type UiPrimitivesSchema = UiWildcardSchema | UiPrimitive[];
 type UiWildcardSchema = "*";
+/**
+ * Package or built-in producer identifier.
+ */
+type UiExtensionId = string;
+/**
+ * Stable identifier of a contributed surface.
+ */
+type UiContributionId = string;
+/**
+ * Named, host-owned contribution slot.
+ */
+type UiSlotId = string;
 type UiPatch =
   | {
       node: UiNode;
@@ -3211,19 +3321,19 @@ type UiPatch =
       index: number;
       node: UiNode;
       op: "insert";
-      parentId: string;
+      parentId: UiNodeId;
     }
   | {
-      nodeId: string;
+      nodeId: UiNodeId;
       op: "remove";
     }
   | {
       node: UiNode;
-      nodeId: string;
+      nodeId: UiNodeId;
       op: "replace";
     }
   | {
-      nodeId: string;
+      nodeId: UiNodeId;
       op: "updateProps";
       set?: {
         [k: string]: JsonValue | undefined;
@@ -3231,15 +3341,15 @@ type UiPatch =
       unset?: string[];
     }
   | {
-      nodeId: string;
+      nodeId: UiNodeId;
       op: "setText";
       text: string;
     }
   | {
       index: number;
-      nodeId: string;
+      nodeId: UiNodeId;
       op: "move";
-      parentId: string;
+      parentId: UiNodeId;
     };
 /**
  * State of a repository within a campaign.
@@ -3288,7 +3398,8 @@ interface DocCard {
  */
 interface DocBlockView {
   /**
-   * The block's primary text verbatim, or `None` for a structured block with no single editable container.
+   * The block's primary text verbatim, or `None` for a structured block
+   * with no single editable container.
    */
   editable?: string | null;
   id: string;
@@ -3327,7 +3438,8 @@ interface LearningCard {
   statement: string;
 }
 /**
- * `crates/tui/src/state.rs` `MemoryCard`, plus the memory's id so the desktop can address `CorrectMemory`/`ForgetMemory` at it.
+ * `crates/tui/src/state.rs` `MemoryCard`, plus the memory's id so the
+ * desktop can address `CorrectMemory`/`ForgetMemory` at it.
  */
 interface MemoryCard {
   class: string;
@@ -3358,14 +3470,72 @@ interface SkillCard {
   status: string;
   trust: string;
 }
+interface DaemonStatus {
+  /**
+   * Count of runs in a non-terminal state (`Queued`, `Preparing`,
+   * `Running`, `WaitingForApproval`, `WaitingForUserInput`, `Paused`,
+   * `Recovering` — every [`RunState`](crate::RunState) except `Completed`,
+   * `Failed`, and `Cancelled`). Used to gate an automatic daemon restart:
+   * only an idle daemon (`active_run_count == 0`) is safe to restart
+   * without losing in-flight work. Defaulted for wire compatibility with
+   * daemons predating this field.
+   */
+  active_run_count?: number;
+  boot_count: number;
+  /**
+   * The running daemon's per-build id
+   * ([`codypendent_protocol::BUILD_ID`](crate::BUILD_ID)). Defaulted for
+   * wire compatibility with daemons predating this field (mirrors
+   * [`ServerHello::build_id`](crate::ServerHello::build_id)).
+   */
+  build_id?: string;
+  daemon_version: string;
+  database_path: string;
+  instance_id: string;
+  /**
+   * Sanitized, de-duplicated optional-integration failures observed by the
+   * running daemon. Defaulted so older daemon/client pairs remain wire
+   * compatible. Secrets and raw extension output must never enter this list.
+   */
+  integration_issues?: string[];
+  pid: number;
+  protocol_version: ProtocolVersion;
+  session_count: number;
+  socket_path: string;
+  started_at: string;
+  uptime_seconds: number;
+}
 interface ProtocolVersion {
   major: number;
   minor: number;
 }
+interface ProtocolError {
+  code: string;
+  message: string;
+  retryable: boolean;
+}
+/**
+ * The client's opening message: who it is, what it speaks, and what it can do.
+ */
+interface ClientHello {
+  capabilities: ClientCapabilities;
+  client_name: string;
+  client_version: string;
+  /**
+   * Present when resuming a prior connection.
+   */
+  resume_token?: ResumeToken | null;
+  /**
+   * Protocol versions the client can speak, best first.
+   */
+  supported_protocols: ProtocolVersion[];
+}
 /**
  * What a connected client can render and accept.
  *
- * All flags default to `false`: a client only gets richer projections after it explicitly opts in, so an unknown or minimal client is always served the safe, plain-text baseline.
+ * All flags default to `false`: a client only gets richer projections after it
+ * explicitly opts in, so an unknown or minimal client is always served the
+ * safe, plain-text baseline.
  */
 interface ClientCapabilities {
   /**
@@ -3434,10 +3604,60 @@ interface ClientCapabilities {
   unicode?: boolean;
 }
 /**
+ * The daemon's reply: the negotiated protocol plus liveness parameters.
+ *
+ * The Chapter 03 sketch also carries an `authentication` result; local
+ * authentication in Phase 1 is enforced by socket permissions and OS peer
+ * identity, so this Phase 1 shape omits that field (it can be added additively
+ * when remote transports arrive).
+ */
+interface ServerHello {
+  /**
+   * The running daemon's per-build id
+   * ([`codypendent_protocol::BUILD_ID`](crate::BUILD_ID)), used by the
+   * client to detect that the connected daemon is a different build than
+   * the client binary (a stale in-memory daemon after a reinstall).
+   * Defaulted for wire compatibility with daemons predating this field —
+   * an empty string is treated by the client as "unknown build" (i.e. a
+   * mismatch).
+   */
+  build_id?: string;
+  daemon_instance: string;
+  daemon_version: string;
+  /**
+   * How often the client should expect (and send) heartbeats.
+   */
+  heartbeat_interval_ms: number;
+  /**
+   * A fresh [`ResumeToken`] for this connection's identity. The client stores
+   * it opaquely and presents it on its next `ClientHello`, so a reconnect
+   * resumes the same client identity even across a client-process restart.
+   * Optional and defaulted for wire compatibility with older daemons/clients.
+   */
+  resume_token?: ResumeToken | null;
+  selected_protocol: ProtocolVersion;
+}
+/**
+ * An idempotent, optionally revision-guarded request.
+ */
+interface Command {
+  body: CommandBody;
+  command_id: string;
+  /**
+   * Optimistic-concurrency guard: apply only if the session is still at this
+   * revision.
+   */
+  expected_revision?: number | null;
+  /**
+   * Client-chosen key; the same key must never apply twice.
+   */
+  idempotency_key: string;
+}
+/**
  * Request for ranked session search.
  */
 interface SessionSearchQuery {
-  cursor?: string | null;
+  cursor?: PageCursor | null;
   filters?: SessionSearchFilters;
   limit?: number;
   query: string;
@@ -3448,7 +3668,7 @@ interface SessionSearchQuery {
 interface SessionSearchFilters {
   created_after?: string | null;
   created_before?: string | null;
-  model_ids?: string[];
+  model_ids?: ModelId[];
   repository_ids?: string[];
   run_states?: RunState[];
   workflow_ids?: string[];
@@ -3490,11 +3710,15 @@ interface Position {
  */
 interface EditorActionContext {
   diagnostics?: Diagnostic[] | null;
+  document_sha256?: string | null;
+  document_version?: number | null;
   ide: IdeContextUpdate;
   repository_id?: string | null;
+  repository_path?: string | null;
 }
 /**
- * A debounced snapshot of the IDE's context, pushed client→daemon. Clients debounce these (≥ 300 ms) so a burst of keystrokes collapses to one update.
+ * A debounced snapshot of the IDE's context, pushed client→daemon. Clients
+ * debounce these (≥ 300 ms) so a burst of keystrokes collapses to one update.
  */
 interface IdeContextUpdate {
   /**
@@ -3502,7 +3726,8 @@ interface IdeContextUpdate {
    */
   active_file?: string | null;
   /**
-   * A monotonically increasing revision for the diagnostics set, so the daemon can tell whether it holds the latest without transferring them.
+   * A monotonically increasing revision for the diagnostics set, so the
+   * daemon can tell whether it holds the latest without transferring them.
    */
   diagnostics_revision?: number;
   /**
@@ -3519,7 +3744,10 @@ interface IdeContextUpdate {
   selection?: EditorSelection | null;
 }
 /**
- * A content digest for one unsaved ("dirty") editor buffer. The filesystem is not always the user's current truth; the IDE sends digests so the daemon can detect divergence and request the full contents only when required and authorized (Chapter 10, "Unsaved buffers").
+ * A content digest for one unsaved ("dirty") editor buffer. The filesystem is
+ * not always the user's current truth; the IDE sends digests so the daemon can
+ * detect divergence and request the full contents only when required and
+ * authorized (Chapter 10, "Unsaved buffers").
  */
 interface DirtyBufferDigest {
   byte_length: number;
@@ -3540,7 +3768,7 @@ interface EditorSelection {
  * Cursor-based inbox list request.
  */
 interface InboxListQuery {
-  cursor?: string | null;
+  cursor?: PageCursor | null;
   filters?: InboxListFilters;
   limit?: number | null;
 }
@@ -3556,11 +3784,12 @@ interface InboxListFilters {
  * A bounded, cursor-paged aggregate query.
  */
 interface AnalyticsQuery {
-  cursor?: string | null;
+  cursor?: PageCursor | null;
   filters?: AnalyticsFilters;
   group_by?: AnalyticsGrouping[];
   /**
-   * Requested page size. The server applies its own upper bound; zero means the server default.
+   * Requested page size. The server applies its own upper bound; zero means
+   * the server default.
    */
   limit?: number;
 }
@@ -3590,7 +3819,8 @@ interface AnalyticsTimeRange {
 interface AnalyticsExportRequest {
   format: AnalyticsExportFormat;
   /**
-   * Requested row ceiling. The server may impose a smaller ceiling; zero selects the server default.
+   * Requested row ceiling. The server may impose a smaller ceiling; zero
+   * selects the server default.
    */
   max_rows?: number;
   query: AnalyticsQuery;
@@ -3648,7 +3878,7 @@ interface TriggerRetryPolicy {
   max_delay_seconds?: number | null;
 }
 interface AutomationBindingQuery {
-  cursor?: string | null;
+  cursor?: PageCursor | null;
   enabled?: boolean | null;
   limit?: number | null;
   repository_id?: string | null;
@@ -3668,30 +3898,39 @@ interface AutomationBindingPatch {
   workflow_version?: string | null;
 }
 /**
- * A budget as a client asks for it. The owner is never on the wire: it is the connection's kernel-derived principal, exactly like every other owner-scoped store.
+ * A budget as a client asks for it. The owner is never on the wire: it is the
+ * connection's kernel-derived principal, exactly like every other owner-scoped
+ * store.
  */
 interface AnalyticsBudgetDraft {
   dimension: AnalyticsBudgetDimension;
   enabled?: boolean;
   scope: AnalyticsBudgetScope;
   /**
-   * Strictly positive (0043 `CHECK (threshold > 0)`): a zero threshold would alert on the first measured observation forever.
+   * Strictly positive (0043 `CHECK (threshold > 0)`): a zero threshold would
+   * alert on the first measured observation forever.
    */
   threshold: number;
   window: AnalyticsBudgetWindow;
 }
 /**
- * Optional narrowing of a budget listing. There is no cursor and no total: budgets are bounded per owner by 0043's UNIQUE constraint, and a count is the kind of aggregate that leaks volume, so the server caps the page and says so with `truncated` instead.
+ * Optional narrowing of a budget listing. There is no cursor and no total:
+ * budgets are bounded per owner by 0043's UNIQUE constraint, and a count is
+ * the kind of aggregate that leaks volume, so the server caps the page and
+ * says so with `truncated` instead.
  */
 interface AnalyticsBudgetQuery {
   enabled?: boolean | null;
   /**
-   * Requested row ceiling; zero selects the server default. The server may impose a smaller ceiling.
+   * Requested row ceiling; zero selects the server default. The server may
+   * impose a smaller ceiling.
    */
   limit?: number;
 }
 /**
- * A sparse update. An absent field is unchanged; scope, dimension and window are immutable because they are the row's UNIQUE identity — changing one is a delete plus a create, and pretending otherwise would silently collide.
+ * A sparse update. An absent field is unchanged; scope, dimension and window
+ * are immutable because they are the row's UNIQUE identity — changing one is a
+ * delete plus a create, and pretending otherwise would silently collide.
  */
 interface AnalyticsBudgetPatch {
   enabled?: boolean | null;
@@ -3708,7 +3947,8 @@ interface BundleExportRequest {
 /**
  * Exact categories the caller permits an exporter to include.
  *
- * Every switch defaults to `false`; omission therefore cannot accidentally broaden an export when a newer exporter adds another category.
+ * Every switch defaults to `false`; omission therefore cannot accidentally
+ * broaden an export when a newer exporter adds another category.
  */
 interface BundleInclusionPolicy {
   approvals?: boolean;
@@ -3728,7 +3968,10 @@ interface BundleImportRequest {
 /**
  * A pointer to a stored artifact plus the metadata needed to handle it safely.
  *
- * `id` and `sha256` are deliberately independent: identical bytes dedup to one blob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with its own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks always read the ref in hand, never a row looked up by hash.
+ * `id` and `sha256` are deliberately independent: identical bytes dedup to one
+ * blob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with
+ * its own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks
+ * always read the ref in hand, never a row looked up by hash.
  */
 interface ArtifactRef {
   byte_length: number;
@@ -3744,7 +3987,8 @@ interface ArtifactRef {
   sha256: string;
 }
 /**
- * A normalized unit of user input: where it came from, the typed blocks it carries, the scope it applies at, and any bulk attachments.
+ * A normalized unit of user input: where it came from, the typed blocks it
+ * carries, the scope it applies at, and any bulk attachments.
  */
 interface InputEnvelope {
   /**
@@ -3754,6 +3998,23 @@ interface InputEnvelope {
   blocks: InputBlock[];
   scope: ScopeLevel;
   source: InputSource;
+}
+/**
+ * Captured audio with the **original preserved** and linked to its transcript.
+ * The original artifact is never dropped in favor of the transcript (exit
+ * criterion 3): the transcript is an added, attributed interpretation.
+ */
+interface AudioArtifact {
+  duration_ms?: number | null;
+  /**
+   * The preserved original audio blob (kept where policy allows).
+   */
+  original: ArtifactRef;
+  sample_rate_hz?: number | null;
+  /**
+   * The transcript, once produced and (for submission) reviewed.
+   */
+  transcript?: Transcript | null;
 }
 /**
  * A transcript of an [`AudioArtifact`], linked back to its source audio.
@@ -3766,22 +4027,49 @@ interface Transcript {
   /**
    * The transcription model, if a hosted/known one produced it.
    */
-  model?: string | null;
+  model?: ModelId | null;
   /**
-   * Whether the user reviewed/edited the transcript before submission (Chapter 10: "transcript review before submission").
+   * Whether the user reviewed/edited the transcript before submission
+   * (Chapter 10: "transcript review before submission").
    */
   reviewed?: boolean;
   /**
-   * The audio artifact this transcript was produced from — the link that keeps the original reachable from the interpretation.
+   * The audio artifact this transcript was produced from — the link that keeps
+   * the original reachable from the interpretation.
    */
   source_audio: string;
   text: string;
 }
 /**
+ * A pasted/attached image with all four Chapter 10 artifacts preserved: the
+ * original, extracted text, model observations, and crop/coordinate references.
+ */
+interface ImageArtifact {
+  /**
+   * (2) Extracted text (OCR), when produced. A separate artifact, not a
+   * substitute for the image.
+   */
+  extracted_text?: ArtifactRef | null;
+  height?: number | null;
+  /**
+   * (3) Model observations about the image.
+   */
+  observations?: ModelObservation[];
+  /**
+   * (1) The original image — never replaced by a summary.
+   */
+  original: ArtifactRef;
+  /**
+   * (4) Crop / coordinate references into the image.
+   */
+  regions?: ImageRegion[];
+  width?: number | null;
+}
+/**
  * A model's textual observation about an image.
  */
 interface ModelObservation {
-  model?: string | null;
+  model?: ModelId | null;
   text: string;
 }
 /**
@@ -3795,6 +4083,34 @@ interface ImageRegion {
   y: number;
 }
 /**
+ * A reference to a code symbol in the workspace.
+ */
+interface SymbolRef {
+  /**
+   * The symbol kind (`function`, `struct`, …), when known.
+   */
+  kind?: string | null;
+  line?: number | null;
+  path: string;
+  /**
+   * The symbol name (e.g. `WorkflowDriver::advance`).
+   */
+  symbol: string;
+}
+/**
+ * A reference to a GitHub entity.
+ */
+interface GitHubReference {
+  kind: GitHubRefKind;
+  /**
+   * The PR/issue number, or `None` for a commit/repo reference.
+   */
+  number?: number | null;
+  owner: string;
+  repo: string;
+  url?: string | null;
+}
+/**
  * A proposed replacement over `[range_start, range_end)` of a block's text.
  */
 interface SuggestionInput {
@@ -3805,17 +4121,24 @@ interface SuggestionInput {
   replacement: string;
 }
 /**
- * A request to lease a block range for exclusive writing (Chapter 03 / STEP 4.3). One writer per block-range; readers are unlimited. Reuses the Phase-1 lease machinery in the daemon; this is only the wire request shape.
+ * A request to lease a block range for exclusive writing (Chapter 03 / STEP
+ * 4.3). One writer per block-range; readers are unlimited. Reuses the Phase-1
+ * lease machinery in the daemon; this is only the wire request shape.
  */
 interface DocumentEditLease {
   /**
-   * The block the writer intends to edit; `None` leases the whole document structure (block insert/delete/reorder).
+   * The block the writer intends to edit; `None` leases the whole document
+   * structure (block insert/delete/reorder).
    */
   block_id?: string | null;
   document_id: string;
 }
 /**
- * A client-authored blackboard artifact before it is stored (Phase B kanban — the write half `PostBlackboardItem` carries). The author is **not** here: the daemon builds it server-side from the issuing connection, exactly as the workflow executor builds an agent's author — a client never supplies its own attribution.
+ * A client-authored blackboard artifact before it is stored (Phase B kanban —
+ * the write half `PostBlackboardItem` carries). The author is **not** here: the
+ * daemon builds it server-side from the issuing connection, exactly as the
+ * workflow executor builds an agent's author — a client never supplies its own
+ * attribution.
  */
 interface BlackboardItemDraft {
   /**
@@ -3827,7 +4150,8 @@ interface BlackboardItemDraft {
    */
   confidence?: number | null;
   /**
-   * Evidence references grounding the artifact. Claim-like kinds require at least one (the store enforces it); a `task` needs none.
+   * Evidence references grounding the artifact. Claim-like kinds require at
+   * least one (the store enforces it); a `task` needs none.
    */
   evidence?: JsonValue[];
   /**
@@ -3835,19 +4159,25 @@ interface BlackboardItemDraft {
    */
   kind: string;
   /**
-   * The card's position within its column (lower sorts first). Appended to the end of the column when absent.
+   * The card's position within its column (lower sorts first). Appended to
+   * the end of the column when absent.
    */
   ordinal?: number | null;
   payload: JsonValue;
   /**
-   * The board column (`todo` / `doing` / `review` / `done`, or a validated free string). Defaults server-side to `todo` for a `task`.
+   * The board column (`todo` / `doing` / `review` / `done`, or a validated
+   * free string). Defaults server-side to `todo` for a `task`.
    */
   status?: string | null;
 }
 /**
  * The filter `graph show` applies. Every field narrows; absent fields do not.
  *
- * **Scoping is not one of these fields.** The repository is carried by the command, resolved by the daemon from a filesystem path with its own single source of truth, and applied to every branch of this query — including [`node_id`](Self::node_id). There is no way to spell "some other checkout" here.
+ * **Scoping is not one of these fields.** The repository is carried by the
+ * command, resolved by the daemon from a filesystem path with its own single
+ * source of truth, and applied to every branch of this query — including
+ * [`node_id`](Self::node_id). There is no way to spell "some other checkout"
+ * here.
  */
 interface CodeGraphQuery {
   /**
@@ -3855,15 +4185,24 @@ interface CodeGraphQuery {
    */
   connected_view?: boolean;
   /**
-   * Include the edges incident to the selected nodes — **every** node the filter selects, not only the ones this page of nodes happens to show. The two row kinds are paged independently (see [`limit`](Self::limit)), so an edge between two nodes that both fall past the node page is still returned and still counted.
+   * Include the edges incident to the selected nodes — **every** node the
+   * filter selects, not only the ones this page of nodes happens to show.
+   * The two row kinds are paged independently (see [`limit`](Self::limit)),
+   * so an edge between two nodes that both fall past the node page is still
+   * returned and still counted.
    */
   include_edges?: boolean;
   /**
-   * Return metadata for endpoints of the returned edges in `related_nodes`, separately from the matching node page and its total. At most twice the edge limit can be returned; other query filters still select the main page.
+   * Return metadata for endpoints of the returned edges in `related_nodes`,
+   * separately from the matching node page and its total. At most twice the
+   * edge limit can be returned; other query filters still select the main page.
    */
   include_neighbors?: boolean;
   /**
-   * Include the nodes themselves. Both false is treated as both true — a query that selects nothing is a client bug, not a legal request. Both flags default to `false`, so this is exactly what the default `{}` query asks for: everything.
+   * Include the nodes themselves. Both false is treated as both true — a
+   * query that selects nothing is a client bug, not a legal request. Both
+   * flags default to `false`, so this is exactly what the default `{}` query
+   * asks for: everything.
    */
   include_nodes?: boolean;
   /**
@@ -3875,7 +4214,9 @@ interface CodeGraphQuery {
    */
   language?: string | null;
   /**
-   * Maximum rows of each kind — nodes and edges get a page each, not one shared budget. 0 asks for the server default; the server clamps any request to its own ceiling.
+   * Maximum rows of each kind — nodes and edges get a page each, not one
+   * shared budget. 0 asks for the server default; the server clamps any
+   * request to its own ceiling.
    */
   limit?: number;
   /**
@@ -3885,11 +4226,17 @@ interface CodeGraphQuery {
   /**
    * Exactly one node, by its stored id.
    *
-   * This is the direct-by-id path, and it carries the **same** repository gate the list path does. A node id belonging to another checkout is answered identically to an id that does not exist anywhere (`graph.node-not-found`), so naming an id can never confirm that it exists elsewhere. A filter that is enforced only where a list is built is not a filter; it is an enumeration oracle with extra steps.
+   * This is the direct-by-id path, and it carries the **same** repository
+   * gate the list path does. A node id belonging to another checkout is
+   * answered identically to an id that does not exist anywhere
+   * (`graph.node-not-found`), so naming an id can never confirm that it
+   * exists elsewhere. A filter that is enforced only where a list is built
+   * is not a filter; it is an enumeration oracle with extra steps.
    */
   node_id?: string | null;
   /**
-   * Repo-relative path prefix (`crates/cli/`), matched against `code_nodes.source_path`.
+   * Repo-relative path prefix (`crates/cli/`), matched against
+   * `code_nodes.source_path`.
    */
   path?: string | null;
 }
@@ -3909,7 +4256,7 @@ interface UpdatePublicationPolicyRequest {
  */
 interface FederatedGraphQuery {
   class_ceiling?: PublicationClass | null;
-  cursor?: string | null;
+  cursor?: PageCursor | null;
   kind?: string | null;
   language?: string | null;
   limit?: number | null;
@@ -3921,7 +4268,7 @@ interface FederatedGraphQuery {
  * Query for cross-repository blast radius analysis.
  */
 interface BlastRadiusQuery {
-  cursor?: string | null;
+  cursor?: PageCursor | null;
   limit?: number | null;
   max_depth?: number | null;
   node_id?: string | null;
@@ -3975,7 +4322,38 @@ interface ExecuteCampaignRequest {
   retry_failed_only?: boolean;
 }
 /**
- * A granted document lease — the daemon's reply to an accepted `AcquireDocumentLease` (STEP 4.3 client transport). The client holds the `lease_id` as the capability to renew (a re-acquire of the same range) and to `ReleaseDocumentLease` when it stops editing; `expires_at` is when the lease lapses if neither happens, so a crashed holder never blocks the range forever.
+ * A machine-readable, correlated error.
+ *
+ * `code` is a stable dotted identifier (for example
+ * `protocol.unsupported-payload` or `policy.write-denied`) that receivers
+ * branch on; `message` is for humans only.
+ */
+interface CodypendentError {
+  /**
+   * Stable machine-readable code. Never parse `message` to decide behaviour.
+   */
+  code: string;
+  correlation_id: string;
+  details?: JsonValue;
+  /**
+   * Human-readable explanation.
+   */
+  message: string;
+  /**
+   * Whether an identical retry could succeed.
+   */
+  retryable: boolean;
+  /**
+   * A suggested next step the client can surface as an affordance.
+   */
+  user_action?: UserAction | null;
+}
+/**
+ * A granted document lease — the daemon's reply to an accepted
+ * `AcquireDocumentLease` (STEP 4.3 client transport). The client holds the
+ * `lease_id` as the capability to renew (a re-acquire of the same range) and to
+ * `ReleaseDocumentLease` when it stops editing; `expires_at` is when the lease
+ * lapses if neither happens, so a crashed holder never blocks the range forever.
  */
 interface DocumentLeaseGrant {
   /**
@@ -3995,7 +4373,8 @@ interface DocumentLeaseGrant {
 /**
  * Summary shown by session pickers and the Session Library.
  *
- * The first six fields are the original v0.9 contract. Everything after them is additive so historical payloads remain valid.
+ * The first six fields are the original v0.9 contract. Everything after them
+ * is additive so historical payloads remain valid.
  */
 interface SessionSummary {
   archived_at?: string | null;
@@ -4021,7 +4400,7 @@ interface SessionSummary {
  */
 interface SessionSearchPage {
   items: SessionSearchResult[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
 }
 /**
  * A ranked search hit with a durable identity and navigable target.
@@ -4040,7 +4419,7 @@ interface SessionSearchResult {
  */
 interface SessionHistoryPage {
   items: SessionEvent[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
 }
 interface SessionEvent {
   actor: Actor;
@@ -4051,39 +4430,20 @@ interface SessionEvent {
   sequence: number;
 }
 /**
- * A structured risk assessment attached to a proposed action or approval request. Chapter 14 leaves the exact shape open at Phase 1; this is the minimal reasonable form — a severity level plus human-readable reasons.
+ * A structured risk assessment attached to a proposed action or approval
+ * request. Chapter 14 leaves the exact shape open at Phase 1; this is the
+ * minimal reasonable form — a severity level plus human-readable reasons.
  */
 interface Risk {
   level: RiskLevel;
   reasons?: string[];
 }
 /**
- * A machine-readable, correlated error.
- *
- * `code` is a stable dotted identifier (for example `protocol.unsupported-payload` or `policy.write-denied`) that receivers branch on; `message` is for humans only.
- */
-interface CodypendentError {
-  /**
-   * Stable machine-readable code. Never parse `message` to decide behaviour.
-   */
-  code: string;
-  correlation_id: string;
-  details?: JsonValue;
-  /**
-   * Human-readable explanation.
-   */
-  message: string;
-  /**
-   * Whether an identical retry could succeed.
-   */
-  retryable: boolean;
-  /**
-   * A suggested next step the client can surface as an affordance.
-   */
-  user_action?: UserAction | null;
-}
-/**
- * Completeness of the measured subtotal. Requests count calls to the model driver, including failed/cancelled calls; each measured dimension counts the calls that reported it. Retries without their own usage leave the subtotal partial even when the final attempt reports a measurement. Absent metadata on older events means coverage is unknown.
+ * Completeness of the measured subtotal. Requests count calls to the model
+ * driver, including failed/cancelled calls; each measured dimension counts
+ * the calls that reported it. Retries without their own usage leave the
+ * subtotal partial even when the final attempt reports a measurement.
+ * Absent metadata on older events means coverage is unknown.
  */
 interface UsageCoverage {
   completion_requests: number;
@@ -4093,7 +4453,9 @@ interface UsageCoverage {
   unmeasured_retries?: number;
 }
 /**
- * One question as asked. `custom` is carried on the wire but deliberately NOT advertised in the tool schema — the model can never disable free-text answers (opencode's Prompt/Info split).
+ * One question as asked. `custom` is carried on the wire but deliberately NOT
+ * advertised in the tool schema — the model can never disable free-text
+ * answers (opencode's Prompt/Info split).
  */
 interface QuestionPrompt {
   /**
@@ -4144,23 +4506,25 @@ interface PendingPromptView {
  */
 interface InboxPage {
   items: InboxEntry[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
 }
 /**
  * Repository-authorized client projection of an inbox row.
  *
- * There is intentionally no `owner_id`: authorization and owner scoping are repository concerns and cannot be selected or asserted by a client.
+ * There is intentionally no `owner_id`: authorization and owner scoping are
+ * repository concerns and cannot be selected or asserted by a client.
  */
 interface InboxEntry {
   acknowledged_at?: string | null;
   created_at: string;
   deep_link: InboxDeepLink;
   dismissed_at?: string | null;
-  id: string;
+  id: InboxEntryId;
   kind: InboxEntryKind;
   repository_id: string;
   /**
-   * Set only when the authoritative source operation resolves. Inbox acknowledgement and dismissal never decide an approval or question.
+   * Set only when the authoritative source operation resolves. Inbox
+   * acknowledgement and dismissal never decide an approval or question.
    */
   resolved_at?: string | null;
   source: InboxSource;
@@ -4183,7 +4547,7 @@ interface InboxSource {
 }
 interface AnalyticsPage {
   items: AnalyticsBucket[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
 }
 /**
  * A result bucket. Dimension keys correspond in order to `query.group_by`.
@@ -4249,7 +4613,7 @@ interface AutomationBinding {
   created_at: string;
   enabled?: boolean;
   filters?: TriggerFilters;
-  id: string;
+  id: AutomationBindingId;
   invocation?: InvocationPolicy;
   name: string;
   repository_id: string;
@@ -4260,7 +4624,7 @@ interface AutomationBinding {
 }
 interface AutomationBindingPage {
   items: AutomationBinding[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
 }
 /**
  * A stored budget with its server-assigned identity and timestamps.
@@ -4270,12 +4634,15 @@ interface AnalyticsBudget {
   dimension: AnalyticsBudgetDimension;
   enabled?: boolean;
   /**
-   * Opaque server-minted id. A plain `String` rather than a UUID newtype because 0043 declares `id TEXT PRIMARY KEY` with no format constraint and rows predating this command may carry any text.
+   * Opaque server-minted id. A plain `String` rather than a UUID newtype
+   * because 0043 declares `id TEXT PRIMARY KEY` with no format constraint
+   * and rows predating this command may carry any text.
    */
   id: string;
   scope: AnalyticsBudgetScope;
   /**
-   * Strictly positive (0043 `CHECK (threshold > 0)`): a zero threshold would alert on the first measured observation forever.
+   * Strictly positive (0043 `CHECK (threshold > 0)`): a zero threshold would
+   * alert on the first measured observation forever.
    */
   threshold: number;
   updated_at: string;
@@ -4287,7 +4654,8 @@ interface AnalyticsBudget {
 interface AnalyticsBudgetPage {
   items: AnalyticsBudget[];
   /**
-   * The server's ceiling cut the listing short. Honest truncation rather than a total the caller could not otherwise see.
+   * The server's ceiling cut the listing short. Honest truncation rather
+   * than a total the caller could not otherwise see.
    */
   truncated?: boolean;
 }
@@ -4389,7 +4757,9 @@ interface FileMatchWire {
   score: number;
 }
 /**
- * Durable Remote UI plugin lifecycle status returned by daemon management commands. Trust and execution authority remain daemon-owned; this is a display-only projection.
+ * Durable Remote UI plugin lifecycle status returned by daemon management
+ * commands. Trust and execution authority remain daemon-owned; this is a
+ * display-only projection.
  */
 interface UiPluginLifecycleStatus {
   enabledScope?: string | null;
@@ -4409,7 +4779,11 @@ interface MemoryView {
   class: string;
   confidence: number;
   /**
-   * One human-legible label per evidence ref, in the SAME order [`OpenMemoryEvidence`](crate::command::CommandBody::OpenMemoryEvidence)'s `evidence_index` addresses them — so "show me where this came from" is a position in this list, and a client never has to reconstruct an `EvidenceRef` it cannot type.
+   * One human-legible label per evidence ref, in the SAME order
+   * [`OpenMemoryEvidence`](crate::command::CommandBody::OpenMemoryEvidence)'s
+   * `evidence_index` addresses them — so "show me where this came from" is a
+   * position in this list, and a client never has to reconstruct an
+   * `EvidenceRef` it cannot type.
    */
   evidence?: string[];
   id: string;
@@ -4424,7 +4798,8 @@ interface MemoryView {
   supersedes?: string[];
 }
 /**
- * A memory's scope as the two scalars the store indexes (`scope_tier` / `scope_key`). `key` is absent for the keyless `system` tier.
+ * A memory's scope as the two scalars the store indexes (`scope_tier` /
+ * `scope_key`). `key` is absent for the keyless `system` tier.
  */
 interface MemoryScope {
   key?: string | null;
@@ -4433,7 +4808,11 @@ interface MemoryScope {
 /**
  * One stored blackboard artifact, projected for a client.
  *
- * A read-command reply carries a `Vec` of these (the run's board, kind-filtered); a subscription delivers one as each post/supersede lands. The `workflow_run_id` travels with the item so a client routes a live [`Payload::BlackboardPosted`](crate::envelope::Payload::BlackboardPosted) to the right board without consulting the enclosing frame.
+ * A read-command reply carries a `Vec` of these (the run's board, kind-filtered);
+ * a subscription delivers one as each post/supersede lands. The `workflow_run_id`
+ * travels with the item so a client routes a live
+ * [`Payload::BlackboardPosted`](crate::envelope::Payload::BlackboardPosted) to the
+ * right board without consulting the enclosing frame.
  */
 interface BlackboardItemView {
   /**
@@ -4442,7 +4821,10 @@ interface BlackboardItemView {
   assignee?: string | null;
   author: JsonValue;
   /**
-   * The repository this item's board serves, when the item lives on a repository task board rather than a real workflow run (its `workflow_run_id` is then the synthetic [`board_scope_id`]). Additive: an older daemon sends none and every field below parses back defaulted.
+   * The repository this item's board serves, when the item lives on a
+   * repository task board rather than a real workflow run (its
+   * `workflow_run_id` is then the synthetic [`board_scope_id`]). Additive: an
+   * older daemon sends none and every field below parses back defaulted.
    */
   board_scope?: string | null;
   /**
@@ -4450,7 +4832,8 @@ interface BlackboardItemView {
    */
   confidence?: number | null;
   /**
-   * Evidence references grounding the artifact (opaque JSON). Claim-like kinds require at least one; the store enforces it.
+   * Evidence references grounding the artifact (opaque JSON). Claim-like kinds
+   * require at least one; the store enforces it.
    */
   evidence?: JsonValue[];
   /**
@@ -4458,7 +4841,8 @@ interface BlackboardItemView {
    */
   id: string;
   /**
-   * The typed artifact kind (`finding`, `decision`, `hypothesis`, …), as the manifest-facing string the `BlackboardStore` records.
+   * The typed artifact kind (`finding`, `decision`, `hypothesis`, …), as the
+   * manifest-facing string the `BlackboardStore` records.
    */
   kind: string;
   /**
@@ -4471,11 +4855,13 @@ interface BlackboardItemView {
    */
   revision: number;
   /**
-   * The board column (`todo` / `doing` / `review` / `done`, or a validated free string), when this item is a board card.
+   * The board column (`todo` / `doing` / `review` / `done`, or a validated
+   * free string), when this item is a board card.
    */
   status?: string | null;
   /**
-   * The id of the item that superseded this one, if any — a live item has `None`.
+   * The id of the item that superseded this one, if any — a live item has
+   * `None`.
    */
   superseded_by?: string | null;
   /**
@@ -4528,7 +4914,11 @@ interface WorkflowCatalogInput {
   required: boolean;
 }
 /**
- * A workflow run's full observable state — the catch-up baseline a mid-run subscriber reads (via [`ReadWorkflowRun`](crate::command::CommandBody::ReadWorkflowRun)) before folding the live [`WorkflowEvent`] stream on top. Reconstructed from the durable store, so a late subscriber after a daemon restart still gets a truthful baseline.
+ * A workflow run's full observable state — the catch-up baseline a mid-run
+ * subscriber reads (via
+ * [`ReadWorkflowRun`](crate::command::CommandBody::ReadWorkflowRun)) before folding
+ * the live [`WorkflowEvent`] stream on top. Reconstructed from the durable store,
+ * so a late subscriber after a daemon restart still gets a truthful baseline.
  */
 interface WorkflowRunSnapshot {
   /**
@@ -4547,7 +4937,12 @@ interface WorkflowRunSnapshot {
 /**
  * One workflow node's full current state, projected for a client.
  *
- * Carried identically in a [`WorkflowRunSnapshot`] and in each live [`WorkflowEvent::NodeTransitioned`], so a client applies either by overwrite-by-`node_id` — an overlap between the snapshot baseline and the live stream is a harmless idempotent re-write. The `workflow_run_id` travels with the view so a client routes a live delivery to the right run without consulting the enclosing frame (the frame is not session-scoped).
+ * Carried identically in a [`WorkflowRunSnapshot`] and in each live
+ * [`WorkflowEvent::NodeTransitioned`], so a client applies either by
+ * overwrite-by-`node_id` — an overlap between the snapshot baseline and the live
+ * stream is a harmless idempotent re-write. The `workflow_run_id` travels with the
+ * view so a client routes a live delivery to the right run without consulting the
+ * enclosing frame (the frame is not session-scoped).
  */
 interface WorkflowNodeView {
   /**
@@ -4556,11 +4951,19 @@ interface WorkflowNodeView {
   attempt: number;
   cost?: JsonValue;
   /**
-   * The node ids this node depends on — the graph's **edges**, so a client can draw the DAG rather than a flat list (rubric 5). Carried on snapshot reads (the daemon recompiles the run's stored manifest to recover them); a live [`WorkflowEvent::NodeTransitioned`] omits them (the graph shape is static per run), so a client merging live deliveries must preserve the edges it learned from the snapshot rather than overwriting them with an empty list. Additive (`#[serde(default)]`): an older daemon sends none and the field parses back empty.
+   * The node ids this node depends on — the graph's **edges**, so a client can
+   * draw the DAG rather than a flat list (rubric 5). Carried on snapshot reads
+   * (the daemon recompiles the run's stored manifest to recover them); a live
+   * [`WorkflowEvent::NodeTransitioned`] omits them (the graph shape is static
+   * per run), so a client merging live deliveries must preserve the edges it
+   * learned from the snapshot rather than overwriting them with an empty list.
+   * Additive (`#[serde(default)]`): an older daemon sends none and the field
+   * parses back empty.
    */
   depends_on?: string[];
   /**
-   * The node's latest failure or budget-block reason, when its latest state is `Failed`/`Blocked` (a `Completed` transition clears it). `None` otherwise.
+   * The node's latest failure or budget-block reason, when its latest state is
+   * `Failed`/`Blocked` (a `Completed` transition clears it). `None` otherwise.
    */
   error?: string | null;
   /**
@@ -4572,7 +4975,8 @@ interface WorkflowNodeView {
    */
   state: WorkflowNodeState;
   /**
-   * Budget-dimension warnings raised while charging this node (each crossed 80% of a limit but stayed within it), pre-rendered. Empty when none.
+   * Budget-dimension warnings raised while charging this node (each crossed 80%
+   * of a limit but stayed within it), pre-rendered. Empty when none.
    */
   warnings?: string[];
   /**
@@ -4581,9 +4985,40 @@ interface WorkflowNodeView {
   workflow_run_id: string;
 }
 /**
- * What one on-demand `graph build` did — the report that makes an empty graph self-explanatory.
+ * A CRDT sync message for a `Document` subscription: opaque Loro update or
+ * snapshot bytes plus the document it belongs to. Receivers merge `update` into
+ * their local replica; senders emit it after applying a mutation. Opaque so the
+ * protocol stays agnostic of the CRDT encoding (ADR-016 chose Loro, but the
+ * wire contract does not name it).
+ */
+interface DocumentSync {
+  document_id: string;
+  /**
+   * The document revision this update advances to (for ordering/UX).
+   */
+  revision: number;
+  /**
+   * Opaque CRDT bytes. Serialized on the wire as a JSON array of byte values
+   * (see the [`byte_vec`] module) — the framing layer emits plain
+   * `serde_json`, so there is no base64 step; a client sends the raw bytes and
+   * they round-trip as numbers. Every sync currently carries a **full CRDT
+   * snapshot** (`ExportMode::Snapshot`), not an incremental delta — the client
+   * replica relies on this (an empty or lagged replica converges on the next
+   * sync, and re-importing a snapshot is an idempotent no-op). If a future
+   * change sends deltas to stay under the frame-size bound, the client replica
+   * (`knowledge::docs::DocumentReplica`) must be updated in lockstep, or a
+   * replica missing a delta's causal dependencies would silently fail to
+   * converge.
+   */
+  update: Byte[];
+}
+/**
+ * What one on-demand `graph build` did — the report that makes an empty graph
+ * self-explanatory.
  *
- * Additive by default: a field a future daemon does not compute must be absent-or-zero in a way the client renders as "not measured" rather than as a fact. Today every field is measured.
+ * Additive by default: a field a future daemon does not compute must be
+ * absent-or-zero in a way the client renders as "not measured" rather than as
+ * a fact. Today every field is measured.
  */
 interface CodeGraphScanReport {
   /**
@@ -4591,7 +5026,8 @@ interface CodeGraphScanReport {
    */
   by_language: CodeGraphLanguageCount[];
   /**
-   * The fold reached the cap, so the graph is a **truncation** of the repository rather than the repository.
+   * The fold reached the cap, so the graph is a **truncation** of the
+   * repository rather than the repository.
    */
   cap_hit: boolean;
   /**
@@ -4607,11 +5043,14 @@ interface CodeGraphScanReport {
    */
   file_cap: number;
   /**
-   * Of those, the ones actually folded into the graph. `files_supported` minus this is the count that matched a grammar and still yielded nothing: unreadable, or a parse the extractor rejected.
+   * Of those, the ones actually folded into the graph. `files_supported`
+   * minus this is the count that matched a grammar and still yielded
+   * nothing: unreadable, or a parse the extractor rejected.
    */
   files_folded: number;
   /**
-   * Files the ignore rules excluded, or that vanished between the walk and the read.
+   * Files the ignore rules excluded, or that vanished between the walk and
+   * the read.
    */
   files_ignored: number;
   /**
@@ -4619,7 +5058,8 @@ interface CodeGraphScanReport {
    */
   files_supported: number;
   /**
-   * Files no grammar covers. On a repository whose graph is empty, this number and [`not_folded`](Self::not_folded) **are** the explanation.
+   * Files no grammar covers. On a repository whose graph is empty, this
+   * number and [`not_folded`](Self::not_folded) **are** the explanation.
    */
   files_unsupported: number;
   /**
@@ -4627,7 +5067,9 @@ interface CodeGraphScanReport {
    */
   files_walked: number;
   /**
-   * Every grammar this build has. Sent with the report because the useful answer to "why did nothing fold?" is the pair "these extensions were seen" and "these are the ones that would have worked".
+   * Every grammar this build has. Sent with the report because the useful
+   * answer to "why did nothing fold?" is the pair "these extensions were
+   * seen" and "these are the ones that would have worked".
    */
   grammars?: CodeGraphGrammar[];
   /**
@@ -4635,11 +5077,15 @@ interface CodeGraphScanReport {
    */
   nodes: number;
   /**
-   * The unsupported extensions, most files first. **Bounded** by the extractor, so its `files` may sum to less than [`files_unsupported`](Self::files_unsupported) — a tree with a very long tail of one-off extensions is counted in full but named in part.
+   * The unsupported extensions, most files first. **Bounded** by the
+   * extractor, so its `files` may sum to less than
+   * [`files_unsupported`](Self::files_unsupported) — a tree with a very long
+   * tail of one-off extensions is counted in full but named in part.
    */
   not_folded?: CodeGraphSkippedExtension[];
   /**
-   * The checkout the daemon resolved and folded — never the directory the client happened to be standing in.
+   * The checkout the daemon resolved and folded — never the directory the
+   * client happened to be standing in.
    */
   repository_root: string;
   /**
@@ -4648,7 +5094,8 @@ interface CodeGraphScanReport {
   revision: string;
 }
 /**
- * One language's contribution to the graph, on the scan path and the stored path alike. `language` is the stored `code_nodes.language` scalar.
+ * One language's contribution to the graph, on the scan path and the stored
+ * path alike. `language` is the stored `code_nodes.language` scalar.
  */
 interface CodeGraphLanguageCount {
   edges: number;
@@ -4660,7 +5107,9 @@ interface CodeGraphLanguageCount {
   nodes: number;
 }
 /**
- * One grammar this build carries, and the extensions that select it. Sent so a client can answer "what *would* have been folded?" without keeping its own copy of the roster.
+ * One grammar this build carries, and the extensions that select it. Sent so a
+ * client can answer "what *would* have been folded?" without keeping its own
+ * copy of the roster.
  */
 interface CodeGraphGrammar {
   /**
@@ -4670,7 +5119,10 @@ interface CodeGraphGrammar {
   language: string;
 }
 /**
- * Files an extension contributed to the walk that no grammar covers. `extension` is lowercase and carries no leading dot; a file with no extension at all is not tallied here (it has nothing to tally under) but still counts in [`CodeGraphScanReport::files_unsupported`].
+ * Files an extension contributed to the walk that no grammar covers.
+ * `extension` is lowercase and carries no leading dot; a file with no
+ * extension at all is not tallied here (it has nothing to tally under) but
+ * still counts in [`CodeGraphScanReport::files_unsupported`].
  */
 interface CodeGraphSkippedExtension {
   extension: string;
@@ -4683,11 +5135,12 @@ interface ModelProbe {
   /**
    * The `models.toml` id, not the provider's model name.
    */
-  id: string;
+  id: ModelId;
   /**
    * Whether the network was actually used to reach this verdict.
    *
-   * A client shows a credentials-only verdict differently from a probed one, because only the latter proves the provider lists the model.
+   * A client shows a credentials-only verdict differently from a probed
+   * one, because only the latter proves the provider lists the model.
    */
   probed: boolean;
   readiness: ModelReadiness;
@@ -4713,7 +5166,9 @@ interface CodeGraphStatusView {
   nodes: number;
   repository_root: string;
   /**
-   * The revisions the stored nodes are stamped at, most nodes first. More than one entry means the graph is a mix — usually a full scan at a commit plus incremental `<head>+workdir` folds on top.
+   * The revisions the stored nodes are stamped at, most nodes first. More
+   * than one entry means the graph is a mix — usually a full scan at a
+   * commit plus incremental `<head>+workdir` folds on top.
    */
   revisions: CodeGraphTally[];
   /**
@@ -4747,28 +5202,38 @@ interface CodeGraphPage {
   limit: number;
   nodes: CodeGraphNodeView[];
   /**
-   * Optional endpoint metadata requested by `include_neighbors`. These are not additional filter matches and do not change `total_nodes`.
+   * Optional endpoint metadata requested by `include_neighbors`. These are
+   * not additional filter matches and do not change `total_nodes`.
    */
   related_nodes?: CodeGraphNodeView[];
   /**
-   * Edges incident to the filter's nodes, likewise **before** the limit and likewise over the whole filtered node set — a client renders it as the `M` in "showing N of M", so a total clamped to the page, or narrowed to the nodes one page showed, is a wrong number presented as a fact.
+   * Edges incident to the filter's nodes, likewise **before** the limit and
+   * likewise over the whole filtered node set — a client renders it as the
+   * `M` in "showing N of M", so a total clamped to the page, or narrowed to
+   * the nodes one page showed, is a wrong number presented as a fact.
    */
   total_edges: number;
   /**
-   * Nodes matching the filter **before** the limit, so a client can say "showing 50 of 812" rather than implying it showed everything.
+   * Nodes matching the filter **before** the limit, so a client can say
+   * "showing 50 of 812" rather than implying it showed everything.
    */
   total_nodes: number;
 }
 /**
- * One edge, projected for display with both endpoints already named (a client must not have to issue a second query to render an edge).
+ * One edge, projected for display with both endpoints already named (a client
+ * must not have to issue a second query to render an edge).
  */
 interface CodeGraphEdgeView {
   /**
-   * Present exactly when this edge's stored evidence is an agent assertion — i.e. for an `agent_asserted` edge written by `graph.assert_edge`. Absent for every mechanically-derived edge (whose evidence points at bytes, not a judgement), so the common case stays byte-identical on the wire.
+   * Present exactly when this edge's stored evidence is an agent assertion —
+   * i.e. for an `agent_asserted` edge written by `graph.assert_edge`. Absent
+   * for every mechanically-derived edge (whose evidence points at bytes, not
+   * a judgement), so the common case stays byte-identical on the wire.
    */
   asserted_by?: CodeGraphEdgeAssertion | null;
   /**
-   * The recorded call occurrence, verified against its parsed source bytes. Repeated calls may share one stored edge; this is not an exhaustive list.
+   * The recorded call occurrence, verified against its parsed source bytes.
+   * Repeated calls may share one stored edge; this is not an exhaustive list.
    */
   call_site?: CodeGraphSourceLocation | null;
   confidence: number;
@@ -4783,11 +5248,20 @@ interface CodeGraphEdgeView {
 /**
  * Who asserted an `agent_asserted` edge, and why.
  *
- * The knowledge layer already records all three of these into `code_edges.evidence_artifact` (an `EvidenceRef::AgentAssertion`) on every `graph.assert_edge` call, and the tool *requires* the rationale. Without them on the wire a client can see only that some edge is agent-asserted — which is the claim, not the audit trail, and the audit trail is the reason a model is allowed to write to the graph at all. `evidence_kind` says an assertion happened; this says who made it and on what grounds, so a reviewer can go read the turn that said it.
+ * The knowledge layer already records all three of these into
+ * `code_edges.evidence_artifact` (an `EvidenceRef::AgentAssertion`) on every
+ * `graph.assert_edge` call, and the tool *requires* the rationale. Without
+ * them on the wire a client can see only that some edge is agent-asserted —
+ * which is the claim, not the audit trail, and the audit trail is the reason a
+ * model is allowed to write to the graph at all. `evidence_kind` says an
+ * assertion happened; this says who made it and on what grounds, so a reviewer
+ * can go read the turn that said it.
  */
 interface CodeGraphEdgeAssertion {
   /**
-   * The reason the agent gave, verbatim. Free text, bounded by the tool at 400 characters — a renderer must wrap or truncate it rather than assume it fits a row.
+   * The reason the agent gave, verbatim. Free text, bounded by the tool at
+   * 400 characters — a renderer must wrap or truncate it rather than assume
+   * it fits a row.
    */
   rationale: string;
   /**
@@ -4800,7 +5274,8 @@ interface CodeGraphEdgeAssertion {
   session_id: string;
 }
 /**
- * A location in the parsed repository source. Lines and Unicode-character columns are one-based; the optional end position is exclusive.
+ * A location in the parsed repository source. Lines and Unicode-character
+ * columns are one-based; the optional end position is exclusive.
  */
 interface CodeGraphSourceLocation {
   column: number;
@@ -4814,13 +5289,16 @@ interface CodeGraphSourceLocation {
  */
 interface CodeGraphNodeView {
   /**
-   * The stored `code_nodes.id`. Naming it back in a [`CodeGraphQuery::node_id`] is scoped to the same repository — see that field's documentation.
+   * The stored `code_nodes.id`. Naming it back in a
+   * [`CodeGraphQuery::node_id`] is scoped to the same repository — see that
+   * field's documentation.
    */
   id: string;
   kind: string;
   language: string;
   /**
-   * Recorded definition span, present only when the source still matches the parser's evidence. Unresolved references have no definition location.
+   * Recorded definition span, present only when the source still matches
+   * the parser's evidence. Unresolved references have no definition location.
    */
   location?: CodeGraphSourceLocation | null;
   package?: string | null;
@@ -4831,7 +5309,10 @@ interface CodeGraphNodeView {
 /**
  * A compact summary of session state sent in place of a long event history.
  *
- * Chapter 03 references a `SessionProjection` without fixing its fields; this is the minimal reasonable Phase 1 shape — enough for a reconnecting client to render a session's identity and live runs before it resumes live-tailing. Richer per-view projections arrive with their subscriptions.
+ * Chapter 03 references a `SessionProjection` without fixing its fields; this
+ * is the minimal reasonable Phase 1 shape — enough for a reconnecting client to
+ * render a session's identity and live runs before it resumes live-tailing.
+ * Richer per-view projections arrive with their subscriptions.
  */
 interface SessionProjection {
   active_runs?: string[];
@@ -4841,11 +5322,13 @@ interface SessionProjection {
    */
   last_sequence: number;
   /**
-   * Approvals which are still actionable at the snapshot watermark. A compacted catch-up must preserve workflow state, not merely run ids.
+   * Approvals which are still actionable at the snapshot watermark. A
+   * compacted catch-up must preserve workflow state, not merely run ids.
    */
   pending_approvals?: PendingApprovalProjection[];
   /**
-   * Pending queued prompts at the snapshot watermark, so a >500-event catch-up still shows the queue (mirrors `pending_approvals`).
+   * Pending queued prompts at the snapshot watermark, so a >500-event
+   * catch-up still shows the queue (mirrors `pending_approvals`).
    */
   pending_prompts?: PendingPromptView[];
   session_id: string;
@@ -4862,7 +5345,9 @@ interface PendingApprovalProjection {
   run_id: string;
 }
 /**
- * A forward-compatible top-level message for dedicated remote UI transports. `kind` selects the populated optional payload. Unknown kinds remain deserializable and can carry `extensions` plus a fallback/error.
+ * A forward-compatible top-level message for dedicated remote UI transports.
+ * `kind` selects the populated optional payload. Unknown kinds remain
+ * deserializable and can carry `extensions` plus a fallback/error.
  */
 interface UiWireMessage {
   action?: UiActionInvocation | null;
@@ -4890,33 +5375,34 @@ interface UiWireMessage {
   viewport?: UiViewport | null;
 }
 /**
- * Validated command intent produced from an action binding. The host remains responsible for permission checks and rejects stale `revision` values.
+ * Validated command intent produced from an action binding. The host remains
+ * responsible for permission checks and rejects stale `revision` values.
  */
 interface UiActionInvocation {
-  actionId: string;
-  documentId: string;
+  actionId: UiActionId;
+  documentId: UiDocumentId;
   formData?: {
     [k: string]: JsonValue | undefined;
   };
   /**
    * Event class to which the one-shot authority was bound.
    */
-  interactionEventType?: string | null;
+  interactionEventType?: UiEventType | null;
   /**
    * Echo of the broker-minted authority from the active event context.
    */
   interactionToken?: string | null;
-  invocationId: string;
+  invocationId: UiEventId;
   payload?: JsonValue;
-  revision: number;
-  sourceNodeId: string;
+  revision: UiRevision;
+  sourceNodeId: UiNodeId;
 }
 /**
  * Resolution of a component-originated action/command invocation.
  */
 interface UiActionResult {
   error?: UiRemoteError | null;
-  invocationId: string;
+  invocationId: UiEventId;
   status: string;
   value?: JsonValue;
 }
@@ -4926,10 +5412,10 @@ interface UiActionResult {
 interface UiRemoteError {
   code: string;
   details?: JsonValue;
-  documentId?: string | null;
+  documentId?: UiDocumentId | null;
   fallback?: UiFallback | null;
   message: string;
-  nodeId?: string | null;
+  nodeId?: UiNodeId | null;
   patchIndex?: number | null;
   recoverable?: boolean;
   recovery?: string | null;
@@ -4945,15 +5431,17 @@ interface UiFallback {
 interface UiNode {
   children?: UiNode[];
   fallback?: UiNode | null;
-  id?: string | null;
-  kind: string;
+  id?: UiNodeId | null;
+  kind: UiNodeKind;
   props?: UiNodeProps;
   requires?: UiRequirement[];
   text?: string | null;
-  type?: string | null;
+  type?: UiPrimitive | null;
 }
 /**
- * Typed common properties plus flattened extension properties. This serializes as the SDK's ordinary `props` JSON object while allowing Rust renderers to consume the stable semantic subset without stringly typed field access.
+ * Typed common properties plus flattened extension properties. This serializes
+ * as the SDK's ordinary `props` JSON object while allowing Rust renderers to
+ * consume the stable semantic subset without stringly typed field access.
  */
 interface UiNodeProps {
   accessibility?: UiAccessibility | null;
@@ -4966,14 +5454,15 @@ interface UiNodeProps {
   input?: UiInput | null;
   layout?: UiLayout | null;
   navigation?: UiNavigation | null;
-  role?: string | null;
+  role?: UiSemanticRole | null;
   structuredData?: UiData | null;
   style?: UiStyle | null;
   value?: JsonValue;
   [k: string]: unknown | undefined;
 }
 /**
- * Accessibility metadata required to give graphical and terminal clients the same semantic representation.
+ * Accessibility metadata required to give graphical and terminal clients the
+ * same semantic representation.
  */
 interface UiAccessibility {
   description?: string | null;
@@ -4983,11 +5472,12 @@ interface UiAccessibility {
   keyboardHint?: string | null;
   label?: string | null;
   liveRegion?: string | null;
-  role?: string | null;
+  role?: UiSemanticRole | null;
   textFallback?: string | null;
 }
 /**
- * Shared content properties for Text, Markdown, Code, Diff, Image, Audio, JsonTree, LogViewer, and custom content primitives.
+ * Shared content properties for Text, Markdown, Code, Diff, Image, Audio,
+ * JsonTree, LogViewer, and custom content primitives.
  */
 interface UiContent {
   alternateText?: string | null;
@@ -5016,7 +5506,8 @@ interface UiTextSpan {
   text: string;
 }
 /**
- * Semantic styling references theme tokens; producers never emit ANSI escapes, CSS, or raw terminal control sequences.
+ * Semantic styling references theme tokens; producers never emit ANSI escapes,
+ * CSS, or raw terminal control sequences.
  */
 interface UiStyle {
   background?: string | null;
@@ -5030,15 +5521,17 @@ interface UiStyle {
   visibility?: string | null;
 }
 /**
- * A semantic event-to-command binding. The host validates `action_id` and capabilities again when an invocation arrives; this declaration is never authority to perform I/O by itself.
+ * A semantic event-to-command binding. The host validates `action_id` and
+ * capabilities again when an invocation arrives; this declaration is never
+ * authority to perform I/O by itself.
  */
 interface UiActionBinding {
-  actionId: string;
+  actionId: UiActionId;
   confirmation?: string | null;
   disabled?: boolean;
-  event: string;
+  event: UiEventType;
   payload?: JsonValue;
-  requires?: string[];
+  requires?: UiCapability[];
 }
 /**
  * Progress, status, and tone shared by feedback primitives.
@@ -5052,7 +5545,8 @@ interface UiFeedback {
   tone?: string | null;
 }
 /**
- * Input state. Secret values must never be placed in a remote tree; secret entry is a host-owned contribution point.
+ * Input state. Secret values must never be placed in a remote tree; secret
+ * entry is a host-owned contribution point.
  */
 interface UiInput {
   defaultValue?: JsonValue;
@@ -5077,7 +5571,8 @@ interface UiInputOption {
   value: JsonValue;
 }
 /**
- * Semantic layout hints. Hosts remain authoritative for clipping, cell width, responsive collapse, and terminal-safe placement.
+ * Semantic layout hints. Hosts remain authoritative for clipping, cell width,
+ * responsive collapse, and terminal-safe placement.
  */
 interface UiLayout {
   align?: string | null;
@@ -5103,7 +5598,8 @@ interface UiLayout {
   wrap?: string | null;
 }
 /**
- * Renderer-neutral dimension. `unit` is normally `cells`, `percent`, `fr`, or `auto`, but is intentionally open-ended.
+ * Renderer-neutral dimension. `unit` is normally `cells`, `percent`, `fr`,
+ * or `auto`, but is intentionally open-ended.
  */
 interface UiDimension {
   unit: string;
@@ -5129,7 +5625,8 @@ interface UiNavigation {
   target?: string | null;
 }
 /**
- * Renderer-neutral structured data. Schemas and items remain JSON so a new chart, graph, or plugin-specific renderer does not require a protocol bump.
+ * Renderer-neutral structured data. Schemas and items remain JSON so a new
+ * chart, graph, or plugin-specific renderer does not require a protocol bump.
  */
 interface UiData {
   columns?: UiDataColumn[];
@@ -5151,37 +5648,39 @@ interface UiDataColumn {
   width?: UiDimension | null;
 }
 /**
- * Presentation feature required by a node. Unknown features remain representable and are resolved through the node fallback.
+ * Presentation feature required by a node. Unknown features remain
+ * representable and are resolved through the node fallback.
  */
 interface UiRequirement {
-  feature: string;
+  feature: UiCapability;
   optional?: boolean;
 }
 /**
  * Idempotent cancellation of an in-flight mediated command invocation.
  */
 interface UiActionCancellation {
-  invocationId: string;
+  invocationId: UiEventId;
 }
 /**
- * Client or host capability advertisement. All named sets are open-ended and negotiated by intersection. A missing feature means the plain-text baseline.
+ * Client or host capability advertisement. All named sets are open-ended and
+ * negotiated by intersection. A missing feature means the plain-text baseline.
  */
 interface UiCapabilities {
   /**
    * Additive host command capabilities, independent of presentation.
    */
-  capabilities?: string[];
-  client: string;
+  capabilities?: UiCapability[];
+  client: UiClientKind;
   clipboard: boolean;
-  colorDepth: string;
+  colorDepth: UiColorDepth;
   /**
    * Additive plugin mount points understood by the host.
    */
-  contributionPoints?: string[];
+  contributionPoints?: UiContributionPoint[];
   daemon: ClientCapabilities;
   keyboard: boolean;
   limits?: UiHardLimits;
-  media?: string[];
+  media?: UiMediaCapability[];
   primitives: UiPrimitivesSchema;
   protocolVersions: UiProtocolVersion[];
   reducedMotion: boolean;
@@ -5190,7 +5689,9 @@ interface UiCapabilities {
   viewport: UiViewport;
 }
 /**
- * Hard resource ceilings applied before a tree or patch reaches a renderer. Defaults are deliberately conservative enough for a full-screen app while bounding CPU, allocation, and pathological recursive/value input.
+ * Hard resource ceilings applied before a tree or patch reaches a renderer.
+ * Defaults are deliberately conservative enough for a full-screen app while
+ * bounding CPU, allocation, and pathological recursive/value input.
  */
 interface UiHardLimits {
   maxActionsPerNode?: number;
@@ -5205,7 +5706,8 @@ interface UiHardLimits {
   maxTreeDepth?: number;
 }
 /**
- * Version of the remote UI contract, negotiated independently of the daemon envelope protocol so renderers can evolve at their own pace.
+ * Version of the remote UI contract, negotiated independently of the daemon
+ * envelope protocol so renderers can evolve at their own pace.
  */
 interface UiProtocolVersion {
   major: number;
@@ -5222,45 +5724,47 @@ interface UiViewport {
   width: number;
 }
 /**
- * Where and how one package-provided surface is mounted. `point` and `slot` are strings so new host surfaces do not require a protocol release.
+ * Where and how one package-provided surface is mounted. `point` and `slot`
+ * are strings so new host surfaces do not require a protocol release.
  */
 interface UiContributionRegistration {
-  documentId: string;
-  extensionId: string;
-  id: string;
+  documentId: UiDocumentId;
+  extensionId: UiExtensionId;
+  id: UiContributionId;
   metadata?: {
     [k: string]: JsonValue | undefined;
   };
-  point: string;
+  point: UiContributionPoint;
   priority?: number;
-  requires?: string[];
-  slot: string;
+  requires?: UiCapability[];
+  slot: UiSlotId;
   when?: string | null;
 }
 /**
  * Host instruction to unmount one document at its current revision.
  */
 interface UiDispose {
-  documentId: string;
-  revision: number;
+  documentId: UiDocumentId;
+  revision: UiRevision;
 }
 /**
  * A host-normalized event emitted by a semantic node.
  */
 interface UiEvent {
-  documentId: string;
-  eventId: string;
+  documentId: UiDocumentId;
+  eventId: UiEventId;
   /**
-   * Opaque one-shot host authority. Renderers never mint this value; the broker adds it only to the owner-bound event forwarded to a worker.
+   * Opaque one-shot host authority. Renderers never mint this value; the
+   * broker adds it only to the owner-bound event forwarded to a worker.
    */
   interactionToken?: string | null;
   modifiers?: UiEventModifiers | null;
   payload?: JsonValue;
   protocolVersion: UiProtocolVersion;
-  revision: number;
-  targetId: string;
+  revision: UiRevision;
+  targetId: UiNodeId;
   timestamp?: string | null;
-  type: string;
+  type: UiEventType;
 }
 /**
  * Keyboard/pointer modifiers accompanying a semantic event.
@@ -5279,24 +5783,26 @@ interface UiHotReload {
   generation: number;
 }
 /**
- * Atomic, ordered set of mutations from `base_revision` to the immediately following `revision`.
+ * Atomic, ordered set of mutations from `base_revision` to the immediately
+ * following `revision`.
  */
 interface UiPatchBatch {
   atomic?: boolean;
-  baseRevision: number;
-  documentId: string;
+  baseRevision: UiRevision;
+  documentId: UiDocumentId;
   fallback?: UiFallback | null;
   issuedAt?: string | null;
   patches: UiPatch[];
   protocolVersion: UiProtocolVersion;
-  revision: number;
+  revision: UiRevision;
 }
 /**
- * Latest-wins data delivered for one mediated subscription. The worker never receives a raw path, database handle, socket, or secret through this value.
+ * Latest-wins data delivered for one mediated subscription. The worker never
+ * receives a raw path, database handle, socket, or secret through this value.
  */
 interface UiProjectionUpdate {
   removed?: boolean;
-  revision?: number | null;
+  revision?: UiRevision | null;
   subscriptionId: string;
   value?: JsonValue;
 }
@@ -5304,27 +5810,28 @@ interface UiProjectionUpdate {
  * Runtime request for a fresh snapshot after a missing or rejected patch.
  */
 interface UiResyncRequest {
-  documentId: string;
-  knownRevision?: number | null;
+  documentId: UiDocumentId;
+  knownRevision?: UiRevision | null;
 }
 /**
  * Result of intersecting a producer/host offer with a rendering client.
  */
 interface UiCapabilitySelection {
-  capabilities: string[];
+  capabilities: UiCapability[];
   colorDepth: number;
-  contributionPoints: string[];
+  contributionPoints: UiContributionPoint[];
   imageProtocols: string[];
   limits: UiHardLimits;
   mouse: boolean;
-  primitives: string[];
+  primitives: UiPrimitive[];
   protocolVersion: UiProtocolVersion;
   screenReader: boolean;
   unicode: boolean;
   viewport?: UiViewport | null;
 }
 /**
- * Full-state baseline used on mount, reconnect, patch rejection, and renderer recovery.
+ * Full-state baseline used on mount, reconnect, patch rejection, and renderer
+ * recovery.
  */
 interface UiSnapshot {
   document: UiDocument;
@@ -5336,12 +5843,12 @@ interface UiSnapshot {
 interface UiDocument {
   capabilities?: UiCapabilities | null;
   compatibility?: UiCompatibility | null;
-  documentId: string;
+  documentId: UiDocumentId;
   metadata?: {
     [k: string]: JsonValue | undefined;
   };
   protocolVersion: UiProtocolVersion;
-  revision: number;
+  revision: UiRevision;
   root: UiNode;
 }
 /**
@@ -5350,11 +5857,13 @@ interface UiDocument {
 interface UiCompatibility {
   fallback?: UiFallback | null;
   minimumProtocol?: UiProtocolVersion | null;
-  requiredCapabilities?: string[];
-  requiredPrimitives?: string[];
+  requiredCapabilities?: UiCapability[];
+  requiredPrimitives?: UiPrimitive[];
 }
 /**
- * A component's mediated projection subscription. `kind` is open-ended (`session`, `run`, `artifact`, `command`, ...); the daemon authorizes each request against the plugin manifest before returning data.
+ * A component's mediated projection subscription. `kind` is open-ended
+ * (`session`, `run`, `artifact`, `command`, ...); the daemon authorizes each
+ * request against the plugin manifest before returning data.
  */
 interface UiProjectionSubscription {
   kind: string;
@@ -5365,7 +5874,9 @@ interface UiProjectionSubscription {
   subscriptionId: string;
 }
 /**
- * Semantic theme tokens. Token values are JSON scalars or small structured values so future renderers can add gradients or terminal-specific palettes without changing the contract.
+ * Semantic theme tokens. Token values are JSON scalars or small structured
+ * values so future renderers can add gradients or terminal-specific palettes
+ * without changing the contract.
  */
 interface UiTheme {
   colorScheme?: string | null;
@@ -5458,7 +5969,7 @@ interface PublicationBatchSummary {
  * Paginated result of a federated graph query.
  */
 interface FederatedGraphPage {
-  cursor?: string | null;
+  cursor?: PageCursor | null;
   edges: SharedEdgeView[];
   has_more: boolean;
   nodes: SharedNodeView[];
@@ -5502,7 +6013,7 @@ interface SharedNodeView {
 interface BlastRadiusReport {
   affected_nodes: BlastRadiusNode[];
   affected_repositories: string[];
-  cursor?: string | null;
+  cursor?: PageCursor | null;
   edge_count: number;
   has_more: boolean;
   seed_node_id: string;

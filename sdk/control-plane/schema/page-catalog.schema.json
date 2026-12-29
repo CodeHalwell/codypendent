@@ -24,8 +24,7 @@
         "repositories": {
           "description": "Repositories to which this approval grant is restricted.",
           "items": {
-            "format": "uuid",
-            "type": "string"
+            "$ref": "#/definitions/RepositoryId"
           },
           "type": [
             "array",
@@ -33,6 +32,34 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "ApprovalRequestEvent": {
+      "description": "Remote approval request delivery event.",
+      "properties": {
+        "action_digest": {
+          "$ref": "#/definitions/Sha256Digest"
+        },
+        "approval_id": {
+          "type": "string"
+        },
+        "repository_id": {
+          "$ref": "#/definitions/RepositoryId"
+        },
+        "requested_action": {
+          "type": "string"
+        },
+        "risk_level": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "approval_id",
+        "repository_id",
+        "requested_action",
+        "action_digest",
+        "risk_level"
+      ],
       "type": "object"
     },
     "AuditActorKind": {
@@ -47,10 +74,8 @@
           "type": "string"
         },
         {
-          "description": "Unrecognized or newer actor kind. Retained verbatim in the hash chain so that an old reader can still verify a record written by a newer writer.",
-          "enum": [
-            "unknown"
-          ],
+          "const": "unknown",
+          "description": "Unrecognized or newer actor kind. Retained verbatim in the hash chain so that an\nold reader can still verify a record written by a newer writer.",
           "type": "string"
         }
       ]
@@ -62,7 +87,7 @@
           "type": "string"
         },
         "action_digest": {
-          "type": "string"
+          "$ref": "#/definitions/Sha256Digest"
         },
         "actor_id": {
           "type": [
@@ -74,35 +99,40 @@
           "$ref": "#/definitions/AuditActorKind"
         },
         "correlation_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CorrelationId"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "detail": {
           "default": null
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/AuditRecordId"
         },
         "occurred_at": {
           "format": "date-time",
           "type": "string"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "prev_hash": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Sha256Digest"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "record_hash": {
-          "type": "string"
+          "$ref": "#/definitions/Sha256Digest"
         },
         "target_id": {
           "type": "string"
@@ -112,20 +142,25 @@
         }
       },
       "required": [
-        "action",
-        "action_digest",
-        "actor_kind",
         "id",
-        "occurred_at",
         "organization_id",
-        "record_hash",
+        "actor_kind",
+        "action",
+        "target_kind",
         "target_id",
-        "target_kind"
+        "action_digest",
+        "record_hash",
+        "occurred_at"
       ],
       "type": "object"
     },
+    "AuditRecordId": {
+      "description": "Stable identity of an immutable audit record.",
+      "format": "uuid",
+      "type": "string"
+    },
     "AuditRecordPage": {
-      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.",
+      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default\n`Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the\ngenerated TypeScript — a name no client author would type.",
       "properties": {
         "has_more": {
           "type": "boolean"
@@ -137,15 +172,19 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "total_count": {
           "description": "Bounded count computed strictly inside the authorized set.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -153,57 +192,50 @@
         }
       },
       "required": [
-        "has_more",
-        "items"
+        "items",
+        "has_more"
       ],
       "type": "object"
     },
     "ControlPlaneRole": {
-      "description": "Standard control-plane roles.\n\nOrdering is by privilege, ascending, with `Unknown` lowest — but it is implemented via [`ControlPlaneRole::privilege_rank`] rather than derived. `#[serde(other)]` must sit on the **last** variant, while the fail-closed invariant needs `Unknown` to rank **below** every named role; a derived `Ord` cannot satisfy both, and deriving it after moving `Unknown` last would silently invert the ranking into \"unknown outranks everything\".",
+      "description": "Standard control-plane roles.\n\nOrdering is by privilege, ascending, with `Unknown` lowest — but it is\nimplemented via [`ControlPlaneRole::privilege_rank`] rather than derived.\n`#[serde(other)]` must sit on the **last** variant, while the fail-closed\ninvariant needs `Unknown` to rank **below** every named role; a derived `Ord`\ncannot satisfy both, and deriving it after moving `Unknown` last would\nsilently invert the ranking into \"unknown outranks everything\".",
       "oneOf": [
         {
+          "const": "observer",
           "description": "Read-only access to metadata.",
-          "enum": [
-            "observer"
-          ],
           "type": "string"
         },
         {
+          "const": "contributor",
           "description": "Read and write access to sessions, code graph, and artifacts.",
-          "enum": [
-            "contributor"
-          ],
           "type": "string"
         },
         {
+          "const": "approver",
           "description": "Authorized to grant approvals within an explicit action scope.",
-          "enum": [
-            "approver"
-          ],
           "type": "string"
         },
         {
+          "const": "maintainer",
           "description": "Administrative control over repositories and teams within the organization.",
-          "enum": [
-            "maintainer"
-          ],
           "type": "string"
         },
         {
+          "const": "organization-admin",
           "description": "Full administrative control over the entire organization.",
-          "enum": [
-            "organization-admin"
-          ],
           "type": "string"
         },
         {
-          "description": "Unrecognized or newer role name. Ranks below every named role and `permits` denies every action for it.",
-          "enum": [
-            "unknown"
-          ],
+          "const": "unknown",
+          "description": "Unrecognized or newer role name. Ranks below every named role and\n`permits` denies every action for it.",
           "type": "string"
         }
       ]
+    },
+    "CorrelationId": {
+      "description": "Distributed correlation identity for tracing actions across daemons and control plane.",
+      "format": "uuid",
+      "type": "string"
     },
     "Daemon": {
       "description": "Registered daemon instance in the control plane.",
@@ -215,7 +247,7 @@
           "type": "boolean"
         },
         "consent_manifest_hash": {
-          "type": "string"
+          "$ref": "#/definitions/Sha256Digest"
         },
         "created_at": {
           "format": "date-time",
@@ -225,8 +257,7 @@
           "type": "string"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/DaemonId"
         },
         "last_seen_at": {
           "format": "date-time",
@@ -239,8 +270,7 @@
           "$ref": "#/definitions/PublicationClass"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "paired_at": {
           "format": "date-time",
@@ -250,8 +280,7 @@
           ]
         },
         "paired_by": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/UserId"
         },
         "revoked_at": {
           "format": "date-time",
@@ -265,21 +294,26 @@
         }
       },
       "required": [
-        "accepts_remote_approvals",
-        "accepts_runner_dispatch",
-        "consent_manifest_hash",
-        "created_at",
-        "display_name",
         "id",
-        "max_publication_class",
         "organization_id",
         "paired_by",
-        "state"
+        "display_name",
+        "consent_manifest_hash",
+        "max_publication_class",
+        "accepts_remote_approvals",
+        "accepts_runner_dispatch",
+        "state",
+        "created_at"
       ],
       "type": "object"
     },
+    "DaemonId": {
+      "description": "Stable identity of a paired daemon instance.",
+      "format": "uuid",
+      "type": "string"
+    },
     "DaemonPage": {
-      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.",
+      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default\n`Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the\ngenerated TypeScript — a name no client author would type.",
       "properties": {
         "has_more": {
           "type": "boolean"
@@ -291,15 +325,19 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "total_count": {
           "description": "Bounded count computed strictly inside the authorized set.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -307,8 +345,8 @@
         }
       },
       "required": [
-        "has_more",
-        "items"
+        "items",
+        "has_more"
       ],
       "type": "object"
     },
@@ -325,10 +363,8 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer state. Never treated as active.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -337,41 +373,40 @@
       "description": "Data sensitivity classification hierarchy.",
       "oneOf": [
         {
+          "const": "public",
           "description": "Publicly shareable data.",
-          "enum": [
-            "public"
-          ],
           "type": "string"
         },
         {
+          "const": "internal",
           "description": "Internal organization data.",
-          "enum": [
-            "internal"
-          ],
           "type": "string"
         },
         {
+          "const": "confidential",
           "description": "Confidential data requiring elevated access.",
-          "enum": [
-            "confidential"
-          ],
           "type": "string"
         },
         {
+          "const": "secret",
           "description": "Highly sensitive secrets and credentials.",
-          "enum": [
-            "secret"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized classification. Treated as at least as restrictive as Secret.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "FederatedRepositoryId": {
+      "description": "A 64-character lowercase hexadecimal SHA-256 digest representing a repository's\ncross-machine identity. The control plane never sees local paths.",
+      "type": "string"
+    },
+    "GrantId": {
+      "description": "Stable identity of an RBAC role grant.",
+      "format": "uuid",
+      "type": "string"
     },
     "MembershipState": {
       "description": "State of an organization membership.",
@@ -385,13 +420,39 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer state. Never treated as active membership.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "NotificationEvent": {
+      "description": "Notification event.",
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "read": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "body",
+        "category",
+        "read"
+      ],
+      "type": "object"
     },
     "ObjectEncryption": {
       "description": "Encryption mode for stored objects.",
@@ -404,10 +465,8 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer encryption mode. The object must not be decrypted or served.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -416,34 +475,31 @@
       "description": "Lifecycle state of a published object in object storage.",
       "oneOf": [
         {
+          "const": "uploading",
           "description": "Upload in-flight. Invisible to all read paths and counts until completed.",
-          "enum": [
-            "uploading"
-          ],
           "type": "string"
         },
         {
+          "const": "available",
           "description": "Upload completed and content hash verified. Visible to authorized reads.",
-          "enum": [
-            "available"
-          ],
           "type": "string"
         },
         {
+          "const": "tombstoned",
           "description": "Object tombstoned / deleted.",
-          "enum": [
-            "tombstoned"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer state. Never served and never counted.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "OrganizationId": {
+      "description": "Stable identity of an organization.",
+      "format": "uuid",
+      "type": "string"
     },
     "OrganizationMembership": {
       "description": "Organization membership binding a user to an organization.",
@@ -460,27 +516,25 @@
           ]
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "state": {
           "$ref": "#/definitions/MembershipState"
         },
         "user_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/UserId"
         }
       },
       "required": [
-        "created_at",
         "organization_id",
+        "user_id",
         "state",
-        "user_id"
+        "created_at"
       ],
       "type": "object"
     },
     "OrganizationMembershipPage": {
-      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.",
+      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default\n`Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the\ngenerated TypeScript — a name no client author would type.",
       "properties": {
         "has_more": {
           "type": "boolean"
@@ -492,15 +546,19 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "total_count": {
           "description": "Bounded count computed strictly inside the authorized set.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -508,10 +566,14 @@
         }
       },
       "required": [
-        "has_more",
-        "items"
+        "items",
+        "has_more"
       ],
       "type": "object"
+    },
+    "OrganizationSlug": {
+      "description": "A validated URL-safe slug for organizations.",
+      "type": "string"
     },
     "OrganizationSummary": {
       "description": "Compact summary of an organization for listings.",
@@ -524,39 +586,38 @@
           "type": "string"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "max_publication_class": {
           "$ref": "#/definitions/PublicationClass"
         },
         "member_count": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "repository_count": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "slug": {
-          "type": "string"
+          "$ref": "#/definitions/OrganizationSlug"
         }
       },
       "required": [
-        "created_at",
-        "display_name",
         "id",
+        "slug",
+        "display_name",
         "max_publication_class",
         "member_count",
         "repository_count",
-        "slug"
+        "created_at"
       ],
       "type": "object"
     },
     "OrganizationSummaryPage": {
-      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.",
+      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default\n`Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the\ngenerated TypeScript — a name no client author would type.",
       "properties": {
         "has_more": {
           "type": "boolean"
@@ -568,15 +629,19 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "total_count": {
           "description": "Bounded count computed strictly inside the authorized set.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -584,23 +649,31 @@
         }
       },
       "required": [
-        "has_more",
-        "items"
+        "items",
+        "has_more"
       ],
       "type": "object"
+    },
+    "PageCursor": {
+      "description": "An opaque, stable keyset pagination cursor.",
+      "type": "string"
     },
     "PageRequest": {
       "description": "Standard page query request.",
       "properties": {
         "cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "limit": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -609,49 +682,59 @@
       },
       "type": "object"
     },
+    "PolicyUpdateEvent": {
+      "description": "Organization policy update event.",
+      "properties": {
+        "max_classification": {
+          "$ref": "#/definitions/DataClassification"
+        },
+        "max_publication_class": {
+          "$ref": "#/definitions/PublicationClass"
+        },
+        "policy_version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "policy_version",
+        "max_publication_class",
+        "max_classification"
+      ],
+      "type": "object"
+    },
     "PublicationClass": {
       "description": "Publication class hierarchy. Defines how far data may be synchronized or shared.",
       "oneOf": [
         {
+          "const": "private-local",
           "description": "Stays on the local machine only; never sent off-device.",
-          "enum": [
-            "private-local"
-          ],
           "type": "string"
         },
         {
+          "const": "metadata-shared",
           "description": "Bounded operational metadata only (e.g. session counts, run states). No titles/content.",
-          "enum": [
-            "metadata-shared"
-          ],
           "type": "string"
         },
         {
+          "const": "content-shared",
           "description": "Shared session and artifact titles and content summaries within the organization.",
-          "enum": [
-            "content-shared"
-          ],
           "type": "string"
         },
         {
+          "const": "organization-knowledge",
           "description": "Indexed in the shared organization knowledge graph.",
-          "enum": [
-            "organization-knowledge"
-          ],
           "type": "string"
         },
         {
+          "const": "public-marketplace",
           "description": "Signed and publishable to the public marketplace.",
-          "enum": [
-            "public-marketplace"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unknown or newer publication class. Treated as strictly local (strictest rank).",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -661,15 +744,19 @@
       "properties": {
         "byte_length": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "class": {
           "$ref": "#/definitions/PublicationClass"
         },
         "content_hash": {
-          "description": "Content address (SHA-256 digest of object bytes).",
-          "type": "string"
+          "allOf": [
+            {
+              "$ref": "#/definitions/Sha256Digest"
+            }
+          ],
+          "description": "Content address (SHA-256 digest of object bytes)."
         },
         "created_at": {
           "format": "date-time",
@@ -679,49 +766,58 @@
           "$ref": "#/definitions/ObjectEncryption"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/PublishedObjectId"
         },
         "media_type": {
           "type": "string"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "repository_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RepositoryId"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "state": {
           "$ref": "#/definitions/ObjectState"
         },
         "uploaded_by_daemon": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DaemonId"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },
       "required": [
-        "byte_length",
-        "class",
-        "content_hash",
-        "created_at",
-        "encryption",
         "id",
-        "media_type",
         "organization_id",
-        "state"
+        "content_hash",
+        "byte_length",
+        "media_type",
+        "class",
+        "encryption",
+        "state",
+        "created_at"
       ],
       "type": "object"
     },
+    "PublishedObjectId": {
+      "description": "Stable identity of an object in published object storage.",
+      "format": "uuid",
+      "type": "string"
+    },
     "PublishedObjectPage": {
-      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.",
+      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default\n`Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the\ngenerated TypeScript — a name no client author would type.",
       "properties": {
         "has_more": {
           "type": "boolean"
@@ -733,15 +829,19 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "total_count": {
           "description": "Bounded count computed strictly inside the authorized set.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -749,10 +849,15 @@
         }
       },
       "required": [
-        "has_more",
-        "items"
+        "items",
+        "has_more"
       ],
       "type": "object"
+    },
+    "RepositoryId": {
+      "description": "Stable identity of a registered repository in the control plane.",
+      "format": "uuid",
+      "type": "string"
     },
     "RepositorySummary": {
       "description": "Compact repository summary for listings.",
@@ -765,11 +870,10 @@
           "type": "string"
         },
         "federated_id": {
-          "type": "string"
+          "$ref": "#/definitions/FederatedRepositoryId"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RepositoryId"
         },
         "max_classification": {
           "$ref": "#/definitions/DataClassification"
@@ -778,35 +882,34 @@
           "$ref": "#/definitions/PublicationClass"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "published_object_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "shared_session_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "created_at",
-        "display_name",
-        "federated_id",
         "id",
-        "max_classification",
-        "max_publication_class",
         "organization_id",
+        "federated_id",
+        "display_name",
+        "max_publication_class",
+        "max_classification",
+        "shared_session_count",
         "published_object_count",
-        "shared_session_count"
+        "created_at"
       ],
       "type": "object"
     },
     "RepositorySummaryPage": {
-      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.",
+      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default\n`Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the\ngenerated TypeScript — a name no client author would type.",
       "properties": {
         "has_more": {
           "type": "boolean"
@@ -818,15 +921,19 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "total_count": {
           "description": "Bounded count computed strictly inside the authorized set.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -834,8 +941,8 @@
         }
       },
       "required": [
-        "has_more",
-        "items"
+        "items",
+        "has_more"
       ],
       "type": "object"
     },
@@ -865,24 +972,24 @@
           "type": "string"
         },
         "granted_by": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/UserId"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/GrantId"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "repository_id": {
-          "description": "Optional repository scope (None = organization-wide).",
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RepositoryId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional repository scope (None = organization-wide)."
         },
         "revoked_at": {
           "format": "date-time",
@@ -895,32 +1002,38 @@
           "$ref": "#/definitions/ControlPlaneRole"
         },
         "team_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TeamId"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "user_id": {
-          "description": "Exactly one of user_id or team_id must be set.",
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UserId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exactly one of user_id or team_id must be set."
         }
       },
       "required": [
-        "granted_at",
-        "granted_by",
         "id",
         "organization_id",
-        "role"
+        "role",
+        "granted_by",
+        "granted_at"
       ],
       "type": "object"
     },
     "RoleGrantPage": {
-      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.",
+      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default\n`Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the\ngenerated TypeScript — a name no client author would type.",
       "properties": {
         "has_more": {
           "type": "boolean"
@@ -932,15 +1045,19 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "total_count": {
           "description": "Bounded count computed strictly inside the authorized set.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -948,10 +1065,68 @@
         }
       },
       "required": [
-        "has_more",
-        "items"
+        "items",
+        "has_more"
       ],
       "type": "object"
+    },
+    "RunnerJobId": {
+      "description": "Stable identity of a remote runner job.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "RunnerStatusEvent": {
+      "description": "Runner execution status event.",
+      "properties": {
+        "attempt": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "details": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "job_id": {
+          "$ref": "#/definitions/RunnerJobId"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id",
+        "status",
+        "attempt"
+      ],
+      "type": "object"
+    },
+    "ScheduleTriggerEvent": {
+      "description": "Schedule trigger event.",
+      "properties": {
+        "schedule_id": {
+          "type": "string"
+        },
+        "scheduled_time": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schedule_id",
+        "scheduled_time",
+        "target"
+      ],
+      "type": "object"
+    },
+    "Sha256Digest": {
+      "description": "A 64-character lowercase hexadecimal SHA-256 digest.",
+      "type": "string"
     },
     "SharedSession": {
       "description": "Shared session projection synchronized from a daemon.",
@@ -960,12 +1135,10 @@
           "$ref": "#/definitions/PublicationClass"
         },
         "daemon_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/DaemonId"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/SharedSessionId"
         },
         "last_activity_at": {
           "format": "date-time",
@@ -975,15 +1148,13 @@
           ]
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "remote_session_key": {
           "type": "string"
         },
         "repository_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RepositoryId"
         },
         "started_at": {
           "format": "date-time",
@@ -1012,20 +1183,25 @@
         }
       },
       "required": [
-        "class",
-        "daemon_id",
         "id",
         "organization_id",
-        "remote_session_key",
         "repository_id",
-        "started_at",
+        "daemon_id",
+        "remote_session_key",
+        "class",
         "state",
+        "started_at",
         "updated_at"
       ],
       "type": "object"
     },
+    "SharedSessionId": {
+      "description": "Stable identity of a projected shared session.",
+      "format": "uuid",
+      "type": "string"
+    },
     "SharedSessionPage": {
-      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.",
+      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default\n`Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the\ngenerated TypeScript — a name no client author would type.",
       "properties": {
         "has_more": {
           "type": "boolean"
@@ -1037,15 +1213,19 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "total_count": {
           "description": "Bounded count computed strictly inside the authorized set.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -1053,8 +1233,8 @@
         }
       },
       "required": [
-        "has_more",
-        "items"
+        "items",
+        "has_more"
       ],
       "type": "object"
     },
@@ -1072,10 +1252,8 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer state. Never treated as terminal or as approved.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -1090,21 +1268,23 @@
         "id": {
           "description": "Monotonic log sequence ID serving as resume cursor.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "payload": {
           "$ref": "#/definitions/StreamEventPayload"
         },
         "repository_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RepositoryId"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "stream": {
@@ -1112,16 +1292,16 @@
         }
       },
       "required": [
-        "created_at",
         "id",
         "organization_id",
+        "stream",
         "payload",
-        "stream"
+        "created_at"
       ],
       "type": "object"
     },
     "StreamEventPage": {
-      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.",
+      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default\n`Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the\ngenerated TypeScript — a name no client author would type.",
       "properties": {
         "has_more": {
           "type": "boolean"
@@ -1133,15 +1313,19 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "total_count": {
           "description": "Bounded count computed strictly inside the authorized set.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -1149,8 +1333,8 @@
         }
       },
       "required": [
-        "has_more",
-        "items"
+        "items",
+        "has_more"
       ],
       "type": "object"
     },
@@ -1158,205 +1342,113 @@
       "description": "Structured payload for stream events.",
       "oneOf": [
         {
-          "description": "Notification event.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/NotificationEvent"
+            }
+          ],
           "properties": {
-            "body": {
-              "type": "string"
-            },
-            "category": {
-              "type": "string"
-            },
-            "id": {
-              "type": "string"
-            },
-            "read": {
-              "type": "boolean"
-            },
-            "title": {
-              "type": "string"
-            },
             "type": {
-              "enum": [
-                "notification"
-              ],
+              "const": "notification",
               "type": "string"
             }
           },
           "required": [
-            "body",
-            "category",
-            "id",
-            "read",
-            "title",
             "type"
           ],
           "type": "object"
         },
         {
-          "description": "Remote approval request delivery event.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ApprovalRequestEvent"
+            }
+          ],
           "properties": {
-            "action_digest": {
-              "type": "string"
-            },
-            "approval_id": {
-              "type": "string"
-            },
-            "repository_id": {
-              "format": "uuid",
-              "type": "string"
-            },
-            "requested_action": {
-              "type": "string"
-            },
-            "risk_level": {
-              "type": "string"
-            },
             "type": {
-              "enum": [
-                "approval-request"
-              ],
+              "const": "approval-request",
               "type": "string"
             }
           },
           "required": [
-            "action_digest",
-            "approval_id",
-            "repository_id",
-            "requested_action",
-            "risk_level",
             "type"
           ],
           "type": "object"
         },
         {
-          "description": "Schedule trigger event.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ScheduleTriggerEvent"
+            }
+          ],
           "properties": {
-            "schedule_id": {
-              "type": "string"
-            },
-            "scheduled_time": {
-              "format": "date-time",
-              "type": "string"
-            },
-            "target": {
-              "type": "string"
-            },
             "type": {
-              "enum": [
-                "schedule-trigger"
-              ],
+              "const": "schedule-trigger",
               "type": "string"
             }
           },
           "required": [
-            "schedule_id",
-            "scheduled_time",
-            "target",
             "type"
           ],
           "type": "object"
         },
         {
-          "description": "Runner execution status event.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RunnerStatusEvent"
+            }
+          ],
           "properties": {
-            "attempt": {
-              "format": "uint32",
-              "minimum": 0.0,
-              "type": "integer"
-            },
-            "details": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "job_id": {
-              "format": "uuid",
-              "type": "string"
-            },
-            "status": {
-              "type": "string"
-            },
             "type": {
-              "enum": [
-                "runner-status"
-              ],
+              "const": "runner-status",
               "type": "string"
             }
           },
           "required": [
-            "attempt",
-            "job_id",
-            "status",
             "type"
           ],
           "type": "object"
         },
         {
-          "description": "Organization policy update event.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/PolicyUpdateEvent"
+            }
+          ],
           "properties": {
-            "max_classification": {
-              "$ref": "#/definitions/DataClassification"
-            },
-            "max_publication_class": {
-              "$ref": "#/definitions/PublicationClass"
-            },
-            "policy_version": {
-              "format": "uint64",
-              "minimum": 0.0,
-              "type": "integer"
-            },
             "type": {
-              "enum": [
-                "policy-update"
-              ],
+              "const": "policy-update",
               "type": "string"
             }
           },
           "required": [
-            "max_classification",
-            "max_publication_class",
-            "policy_version",
             "type"
           ],
           "type": "object"
         },
         {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SyncDeltaEvent"
+            }
+          ],
           "description": "A repository-scoped synchronization delta accepted by the control plane.",
           "properties": {
-            "class": {
-              "$ref": "#/definitions/PublicationClass"
-            },
-            "delta_kind": {
-              "$ref": "#/definitions/SyncDeltaKind"
-            },
-            "payload": true,
-            "subject_id": {
-              "type": "string"
-            },
             "type": {
-              "enum": [
-                "sync-delta"
-              ],
+              "const": "sync-delta",
               "type": "string"
             }
           },
           "required": [
-            "class",
-            "delta_kind",
-            "payload",
-            "subject_id",
             "type"
           ],
           "type": "object"
         },
         {
-          "description": "Payload type emitted by a newer control plane. Consumers must ignore it rather than fail the whole stream, and must never infer an effect from it.",
+          "description": "Payload type emitted by a newer control plane. Consumers must ignore it rather\nthan fail the whole stream, and must never infer an effect from it.",
           "properties": {
             "type": {
-              "enum": [
-                "unknown"
-              ],
+              "const": "unknown",
               "type": "string"
             }
           },
@@ -1381,27 +1473,43 @@
           "type": "string"
         },
         {
+          "const": "sessions",
           "description": "Projected shared-session activity.",
-          "enum": [
-            "sessions"
-          ],
           "type": "string"
         },
         {
+          "const": "sync",
           "description": "Outbound synchronization echo stream.",
-          "enum": [
-            "sync"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer stream name. A subscriber must not open it.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "SyncDeltaEvent": {
+      "description": "Redacted synchronization payload replayed to an authorized daemon.",
+      "properties": {
+        "class": {
+          "$ref": "#/definitions/PublicationClass"
+        },
+        "delta_kind": {
+          "$ref": "#/definitions/SyncDeltaKind"
+        },
+        "payload": true,
+        "subject_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "delta_kind",
+        "subject_id",
+        "class",
+        "payload"
+      ],
+      "type": "object"
     },
     "SyncDeltaKind": {
       "description": "Kind of delta payload contained in an outbound synchronization batch.",
@@ -1420,10 +1528,8 @@
           "type": "string"
         },
         {
-          "description": "Unrecognized or newer delta kind. Receivers must reject the delta rather than guess at a projection (fail closed).",
-          "enum": [
-            "unknown"
-          ],
+          "const": "unknown",
+          "description": "Unrecognized or newer delta kind. Receivers must reject the delta rather than\nguess at a projection (fail closed).",
           "type": "string"
         }
       ]
@@ -1441,15 +1547,14 @@
               "$ref": "#/definitions/PublicationClass"
             }
           ],
-          "description": "The class the control plane actually stored, after intersecting the requested class with the daemon's pairing ceiling. May be narrower than the class the daemon sent."
+          "description": "The class the control plane actually stored, after intersecting the requested class\nwith the daemon's pairing ceiling. May be narrower than the class the daemon sent."
         },
         "daemon_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/DaemonId"
         },
         "daemon_sequence": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "delta_kind": {
@@ -1461,26 +1566,30 @@
           "type": "boolean"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/SyncReceiptId"
         },
         "payload_hash": {
-          "type": "string"
+          "$ref": "#/definitions/Sha256Digest"
         }
       },
       "required": [
-        "accepted_at",
-        "class",
+        "id",
         "daemon_id",
         "daemon_sequence",
         "delta_kind",
-        "id",
-        "payload_hash"
+        "payload_hash",
+        "class",
+        "accepted_at"
       ],
       "type": "object"
     },
+    "SyncReceiptId": {
+      "description": "Stable identity of a synchronization delta receipt.",
+      "format": "uuid",
+      "type": "string"
+    },
     "SyncReceiptPage": {
-      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.",
+      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default\n`Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the\ngenerated TypeScript — a name no client author would type.",
       "properties": {
         "has_more": {
           "type": "boolean"
@@ -1492,15 +1601,19 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "total_count": {
           "description": "Bounded count computed strictly inside the authorized set.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -1508,8 +1621,8 @@
         }
       },
       "required": [
-        "has_more",
-        "items"
+        "items",
+        "has_more"
       ],
       "type": "object"
     },
@@ -1524,25 +1637,28 @@
           "type": "string"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/TeamId"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "slug": {
-          "type": "string"
+          "$ref": "#/definitions/TeamSlug"
         }
       },
       "required": [
-        "created_at",
-        "display_name",
         "id",
         "organization_id",
-        "slug"
+        "slug",
+        "display_name",
+        "created_at"
       ],
       "type": "object"
+    },
+    "TeamId": {
+      "description": "Stable identity of a team (or workspace) within an organization.",
+      "format": "uuid",
+      "type": "string"
     },
     "TeamMember": {
       "description": "Team member association.",
@@ -1552,23 +1668,21 @@
           "type": "string"
         },
         "team_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/TeamId"
         },
         "user_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/UserId"
         }
       },
       "required": [
-        "joined_at",
         "team_id",
-        "user_id"
+        "user_id",
+        "joined_at"
       ],
       "type": "object"
     },
     "TeamMemberPage": {
-      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.",
+      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default\n`Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the\ngenerated TypeScript — a name no client author would type.",
       "properties": {
         "has_more": {
           "type": "boolean"
@@ -1580,15 +1694,19 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "total_count": {
           "description": "Bounded count computed strictly inside the authorized set.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -1596,13 +1714,13 @@
         }
       },
       "required": [
-        "has_more",
-        "items"
+        "items",
+        "has_more"
       ],
       "type": "object"
     },
     "TeamPage": {
-      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.",
+      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default\n`Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the\ngenerated TypeScript — a name no client author would type.",
       "properties": {
         "has_more": {
           "type": "boolean"
@@ -1614,15 +1732,19 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "total_count": {
           "description": "Bounded count computed strictly inside the authorized set.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -1630,10 +1752,14 @@
         }
       },
       "required": [
-        "has_more",
-        "items"
+        "items",
+        "has_more"
       ],
       "type": "object"
+    },
+    "TeamSlug": {
+      "description": "A validated URL-safe slug for teams and workspaces.",
+      "type": "string"
     },
     "Tombstone": {
       "description": "Durable tombstone recording the deletion or revocation of an entity.",
@@ -1650,12 +1776,10 @@
           "type": "string"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/TombstoneId"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "reason": {
           "$ref": "#/definitions/TombstoneReason"
@@ -1668,17 +1792,22 @@
         }
       },
       "required": [
-        "created_at",
         "id",
         "organization_id",
-        "reason",
+        "subject_kind",
         "subject_key",
-        "subject_kind"
+        "reason",
+        "created_at"
       ],
       "type": "object"
     },
+    "TombstoneId": {
+      "description": "Stable identity of a tombstone record.",
+      "format": "uuid",
+      "type": "string"
+    },
     "TombstonePage": {
-      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.",
+      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default\n`Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the\ngenerated TypeScript — a name no client author would type.",
       "properties": {
         "has_more": {
           "type": "boolean"
@@ -1690,15 +1819,19 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "total_count": {
           "description": "Bounded count computed strictly inside the authorized set.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -1706,8 +1839,8 @@
         }
       },
       "required": [
-        "has_more",
-        "items"
+        "items",
+        "has_more"
       ],
       "type": "object"
     },
@@ -1723,13 +1856,16 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer reason. Treated as a full deletion (most restrictive outcome).",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "UserId": {
+      "description": "Stable identity of a human user in the control plane.",
+      "format": "uuid",
+      "type": "string"
     },
     "UserState": {
       "description": "Lifecycle state of a user account.",
@@ -1743,10 +1879,8 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer state. Never treated as active.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -1758,8 +1892,7 @@
           "type": "string"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/UserId"
         },
         "primary_email": {
           "type": [
@@ -1772,14 +1905,14 @@
         }
       },
       "required": [
-        "display_name",
         "id",
+        "display_name",
         "state"
       ],
       "type": "object"
     },
     "UserSummaryPage": {
-      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.",
+      "description": "Standard paginated response envelope.\n\nThe schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default\n`Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the\ngenerated TypeScript — a name no client author would type.",
       "properties": {
         "has_more": {
           "type": "boolean"
@@ -1791,15 +1924,19 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "total_count": {
           "description": "Bounded count computed strictly inside the authorized set.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -1807,19 +1944,19 @@
         }
       },
       "required": [
-        "has_more",
-        "items"
+        "items",
+        "has_more"
       ],
       "type": "object"
     }
   },
-  "description": "Every paginated response the control plane returns. `Page<T>` is generic, so it is unreachable from any other catalog: each list endpoint must be named here explicitly or a client has no type for the envelope it actually receives.",
+  "description": "Every paginated response the control plane returns. `Page<T>` is generic, so it is\nunreachable from any other catalog: each list endpoint must be named here explicitly or\na client has no type for the envelope it actually receives.",
   "properties": {
     "audit_record_page": {
       "$ref": "#/definitions/AuditRecordPage"
     },
     "cursor": {
-      "type": "string"
+      "$ref": "#/definitions/PageCursor"
     },
     "daemon_page": {
       "$ref": "#/definitions/DaemonPage"
@@ -1865,22 +2002,22 @@
     }
   },
   "required": [
-    "audit_record_page",
     "cursor",
-    "daemon_page",
-    "membership_page",
-    "organization_page",
-    "published_object_page",
-    "repository_page",
     "request",
+    "organization_page",
+    "repository_page",
+    "user_page",
+    "team_page",
+    "team_member_page",
+    "membership_page",
+    "daemon_page",
     "role_grant_page",
     "shared_session_page",
+    "audit_record_page",
+    "published_object_page",
     "stream_event_page",
     "sync_receipt_page",
-    "team_member_page",
-    "team_page",
-    "tombstone_page",
-    "user_page"
+    "tombstone_page"
   ],
   "title": "PageCatalog",
   "type": "object"

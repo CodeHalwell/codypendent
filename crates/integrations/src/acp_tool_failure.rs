@@ -1,4 +1,4 @@
-use agent_client_protocol::schema::v1::{ContentBlock, ToolCall, ToolCallContent, ToolCallUpdate};
+use agent_client_protocol::v1::schema::{ContentBlock, ToolCall, ToolCallContent, ToolCallUpdate};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -223,7 +223,7 @@ fn safe_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{Content, ToolCallUpdateFields};
+    use agent_client_protocol::v1::schema::{Content, ToolCallUpdateFields};
     use serde_json::json;
 
     #[test]

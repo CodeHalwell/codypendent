@@ -241,13 +241,8 @@ fn index_of(labels: &[&str], want: &str) -> Option<usize> {
 // End-to-end fixture run: tools, approval, artifacts, change-set, chronicle.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn new_files_only_run_proposes_a_patch_without_staging_or_collecting_other_files() {
-    let repo_dir = tempfile::tempdir().unwrap();
-    let repo = repo_dir.path().canonicalize().unwrap();
-    repo_with_committed_file(&repo, "base", "base\n").await;
+async fn review_untracked_files(repo: &Path, mut steps: Vec<ModelStep>) -> (Vec<String>, String) {
     let initial_index = std::fs::read(repo.join(".git/index")).unwrap();
-    std::fs::write(repo.join("other"), "unrelated\n").unwrap();
     let dir = tempfile::tempdir().unwrap();
     let pool = open_database(&dir.path().join("db.sqlite")).await.unwrap();
     let store = ArtifactStore::new(dir.path().join("artifacts"));
@@ -258,23 +253,14 @@ async fn new_files_only_run_proposes_a_patch_without_staging_or_collecting_other
     ledger::create_session(&pool, session, "changeset-it")
         .await
         .unwrap();
-    seed_started_run!(pool, session, run, "create files", AgentMode::Build);
+    seed_started_run!(pool, session, run, "update files", AgentMode::Build);
     let runtime = build_runtime!(pool, store, broker, hub);
     let mut rx = hub.subscribe(session);
-    let driver = ScriptedDriver::new(vec![
-        ModelStep::CallTool {
-            tool: "workspace.write_file".into(),
-            args: json!({"path":"new.txt", "content":"first\n"}),
-        },
-        ModelStep::CallTool {
-            tool: "git.apply_patch".into(),
-            args: json!({"patch":"diff --git a/second b/second\nnew file mode 100644\n--- /dev/null\n+++ b/second\n@@ -0,0 +1 @@\n+second\n"}),
-        },
-        ModelStep::Finish {
-            summary: "created two files".into(),
-        },
-    ]);
-    let ctx = RunContext::new(session, run, "create files", AgentMode::Build, &repo, &repo);
+    steps.push(ModelStep::Finish {
+        summary: "updated files".into(),
+    });
+    let driver = ScriptedDriver::new(steps);
+    let ctx = RunContext::new(session, run, "update files", AgentMode::Build, repo, repo);
     let handle = tokio::spawn(async move {
         runtime
             .execute_run(&driver, ctx, CancellationToken::never())
@@ -304,19 +290,82 @@ async fn new_files_only_run_proposes_a_patch_without_staging_or_collecting_other
         }
     }
     handle.await.unwrap().unwrap();
-    let (artifact, files) = patch.expect("new-file-only changeset");
-    assert_eq!(files, ["new.txt", "second"]);
-    let bytes = store.read_bytes(&pool, artifact.id).await.unwrap();
-    let text = std::str::from_utf8(&bytes).unwrap();
-    assert!(text.contains("+first\n") && text.contains("+second\n"));
-    assert!(!text.contains("unrelated"));
     assert_eq!(
         std::fs::read(repo.join(".git/index")).unwrap(),
         initial_index
     );
+    let (artifact, files) = patch.expect("untracked file changeset");
+    let bytes = store.read_bytes(&pool, artifact.id).await.unwrap();
+    (files, String::from_utf8(bytes).unwrap())
+}
+
+#[tokio::test]
+async fn new_files_only_run_proposes_a_patch_without_staging_or_collecting_other_files() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().canonicalize().unwrap();
+    repo_with_committed_file(&repo, "base", "base\n").await;
+    std::fs::write(repo.join("other"), "unrelated\n").unwrap();
+    let steps = vec![
+        ModelStep::CallTool {
+            tool: "workspace.write_file".into(),
+            args: json!({"path":"new.txt", "content":"first\n"}),
+        },
+        ModelStep::CallTool {
+            tool: "git.apply_patch".into(),
+            args: json!({"patch":"diff --git a/second b/second\nnew file mode 100644\n--- /dev/null\n+++ b/second\n@@ -0,0 +1 @@\n+second\n"}),
+        },
+    ];
+    let (files, text) = review_untracked_files(&repo, steps).await;
+    assert_eq!(files, ["new.txt", "second"]);
+    assert!(text.contains("+first\n") && text.contains("+second\n"));
+    assert!(!text.contains("unrelated"));
     assert_eq!(std::fs::read(repo.join("other")).unwrap(), b"unrelated\n");
     assert_eq!(std::fs::read(repo.join("new.txt")).unwrap(), b"first\n");
     assert_eq!(std::fs::read(repo.join("second")).unwrap(), b"second\n");
+}
+
+#[tokio::test]
+async fn follow_up_review_captures_only_touched_untracked_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    repo_with_committed_file(&repo, ".gitignore", "*.log\n").await;
+    for name in [
+        "edit.txt",
+        "write.txt",
+        "patch.txt",
+        "ignored.log",
+        "other.txt",
+    ] {
+        std::fs::write(repo.join(name), "previous turn\n").unwrap();
+    }
+    let steps = vec![
+        ModelStep::CallTool {
+            tool: "workspace.edit_file".into(),
+            args: json!({"path":"edit.txt", "edits":[{"search":"previous", "replace":"edited"}]}),
+        },
+        ModelStep::CallTool {
+            tool: "workspace.write_file".into(),
+            args: json!({"path":"write.txt", "content":"overwritten\n"}),
+        },
+        ModelStep::CallTool {
+            tool: "git.apply_patch".into(),
+            args: json!({"patch":"diff --git a/patch.txt b/patch.txt\n--- a/patch.txt\n+++ b/patch.txt\n@@ -1 +1 @@\n-previous turn\n+patched\n"}),
+        },
+        ModelStep::CallTool {
+            tool: "workspace.write_file".into(),
+            args: json!({"path":"ignored.log", "content":"ignored\n"}),
+        },
+    ];
+    let (files, patch) = review_untracked_files(&repo, steps).await;
+    assert_eq!(files, ["edit.txt", "patch.txt", "write.txt"]);
+    for line in ["+edited turn\n", "+overwritten\n", "+patched\n"] {
+        assert!(patch.contains(line), "{patch}");
+    }
+    assert_eq!(
+        std::fs::read(repo.join("ignored.log")).unwrap(),
+        b"ignored\n"
+    );
+    assert!(!patch.contains("ignored") && !patch.contains("other.txt"));
 }
 
 #[tokio::test]

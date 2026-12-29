@@ -6,13 +6,12 @@ test/**
 node_modules/**
 **/*.ts
 **/*.map
-.eslintrc.cjs
+eslint.config.mjs
 .gitignore
 esbuild.config.mjs
 vitest.config.mts
 tsconfig.json
 **/tsconfig.json
-**/.eslintrc*
 **/*.test.ts
 # A previously packaged bundle must never be swallowed by the next one.
 *.vsix

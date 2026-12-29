@@ -1,7 +1,7 @@
 {
   "name": "Codypendent Documentation Suite",
   "version": "0.14.0",
-  "date": "2026-12-08",
+  "date": "2026-12-28",
   "files": [
     "CONTRIBUTING.md",
     "PROJECT_REVIEW_2026-07-17.md",
@@ -77,6 +77,7 @@
     "docs/build/99-master-acceptance-checklist.md",
     "docs/cli-json-stream.md",
     "policy-files.md",
+    "portable-workflows.md",
     "product/launch-checklist.md",
     "product/positioning.md",
     "product/terminology.md",
@@ -176,6 +177,7 @@
     "reviews/2026-12-08-hosted-critique-lean-evidence.zip",
     "reviews/2026-12-08-hosted-critique-lean.json",
     "reviews/2026-12-08-hosted-critique-lean.md",
+    "reviews/2026-12-28-harness-implementation.md",
     "reviews/desktop-release-smoke.md",
     "specs/agent.toml",
     "specs/changeset.yaml",

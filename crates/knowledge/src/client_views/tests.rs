@@ -4,6 +4,42 @@ use codypendent_protocol::{AgentMode, CommandBody, DataClassification, MemoryId}
 use std::path::Path;
 
 #[tokio::test]
+async fn skills_filter_scopes_per_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let pool = crate::db::open(&directory.path().join("store.db"))
+        .await
+        .unwrap();
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/skills/fix-ci");
+    let mut cases = Vec::new();
+    for name in ["first", "second"] {
+        let repository = directory.path().join(name);
+        std::fs::create_dir(&repository).unwrap();
+        let scope = Scope::Repository(crate::stable_repository_id(
+            &repository.canonicalize().unwrap(),
+        ));
+        let item = Registry::new()
+            .register_package(&pool, &package, scope)
+            .await
+            .unwrap();
+        cases.push((
+            add_session(&pool, Some(&repository)).await,
+            skill_card(&item),
+        ));
+    }
+    for (session, expected) in cases {
+        let page = read_page(&pool, session, KnowledgeSection::Skills, 0, 100)
+            .await
+            .unwrap();
+        assert_eq!(page.skills, [expected]);
+    }
+    assert!(skills_in(&pool, &KnowledgeIdentity::default())
+        .await
+        .unwrap()
+        .is_empty());
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn knowledge_pages_derive_scopes_from_the_session_and_preserve_provenance() {
     let directory = tempfile::tempdir().unwrap();
     let repository = directory.path().join("repo");

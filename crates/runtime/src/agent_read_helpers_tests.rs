@@ -520,3 +520,53 @@ async fn unreadable_dirty_buffer_reads_label_unsaved_ide_buffer() {
         SourceProvenance::Filesystem
     ));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approved_file_read_delivers_local_graph_evidence_without_an_extra_tool_call() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let code = "fn renew_session() {}\nfn connect(){ renew_session(); }\n#[test]\nfn test_retry(){ connect(); }\n";
+    std::fs::write(root.join("lib.rs"), code).unwrap();
+    std::fs::write(root.join("outside.rs"), "fn renew_session_private() {}\n").unwrap();
+    let (runtime, mut events, session) = test_runtime();
+    let mut run = RunContext::new(
+        session,
+        RunId::new(),
+        "Trace renew_session without echoing private_request_text",
+        AgentMode::Explore,
+        &root,
+        &root,
+    );
+    run.harness_profile = HarnessProfile::HOSTED_AUTO;
+    let driver = observing(vec![
+        ModelStep::CallTool {
+            tool: ReadFile::NAME.into(),
+            args: json!({"path":"lib.rs"}),
+        },
+        ModelStep::Finish {
+            summary: "Done".into(),
+        },
+    ]);
+    runtime
+        .execute_hosted_run(&driver, run, CancellationToken::never(), None)
+        .await
+        .unwrap();
+    let files = outputs(&driver, ReadFile::NAME);
+    assert_eq!(files.len(), 1);
+    let metadata: Value = serde_json::from_str(files[0].lines().nth(1).unwrap()).unwrap();
+    let packet = &metadata["inspection"];
+    assert_eq!(packet["definitions"][0]["line"], 1, "{metadata}");
+    assert_eq!(packet["callers"][0]["line"], 2, "{metadata}");
+    assert_eq!(packet["tests"][0]["line"], 4, "{metadata}");
+    assert!(!files[0].contains("private_request_text"));
+    assert!(!files[0].contains("outside.rs"));
+    assert!(files[0].contains("     2\tfn connect()"));
+    let mut calls = vec![];
+    while let Ok(event) = events.try_recv() {
+        if let EventBody::ToolStarted { tool, .. } = event.body {
+            calls.push(tool);
+        }
+    }
+    assert_eq!(calls, [ReadFile::NAME]);
+}

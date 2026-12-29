@@ -120,6 +120,7 @@ async fn mock_daemon(
     let command_id = command_id_of(&publish);
     match &expect_command(&publish).body {
         CommandBody::PublishDocument {
+            repository: _,
             document_id: sent_id,
             target,
         } => {

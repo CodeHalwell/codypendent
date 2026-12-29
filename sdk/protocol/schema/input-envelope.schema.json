@@ -2,11 +2,11 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
     "ArtifactRef": {
-      "description": "A pointer to a stored artifact plus the metadata needed to handle it safely.\n\n`id` and `sha256` are deliberately independent: identical bytes dedup to one blob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with its own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks always read the ref in hand, never a row looked up by hash.",
+      "description": "A pointer to a stored artifact plus the metadata needed to handle it safely.\n\n`id` and `sha256` are deliberately independent: identical bytes dedup to one\nblob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with\nits own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks\nalways read the ref in hand, never a row looked up by hash.",
       "properties": {
         "byte_length": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "id": {
@@ -26,23 +26,65 @@
         }
       },
       "required": [
-        "byte_length",
         "id",
         "media_type",
-        "sensitivity",
-        "sha256"
+        "byte_length",
+        "sha256",
+        "sensitivity"
+      ],
+      "type": "object"
+    },
+    "AudioArtifact": {
+      "description": "Captured audio with the **original preserved** and linked to its transcript.\nThe original artifact is never dropped in favor of the transcript (exit\ncriterion 3): the transcript is an added, attributed interpretation.",
+      "properties": {
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "original": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ArtifactRef"
+            }
+          ],
+          "description": "The preserved original audio blob (kept where policy allows)."
+        },
+        "sample_rate_hz": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "transcript": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Transcript"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The transcript, once produced and (for submission) reviewed."
+        }
+      },
+      "required": [
+        "original"
       ],
       "type": "object"
     },
     "DataClassification": {
-      "description": "How sensitive an artifact's contents are.\n\nOrdered least to most restrictive; higher classifications gate model routing, export, and display. A wire enum, so it is internally tagged and carries an [`DataClassification::Unknown`] fallback for forward compatibility.",
+      "description": "How sensitive an artifact's contents are.\n\nOrdered least to most restrictive; higher classifications gate model\nrouting, export, and display. A wire enum, so it is internally tagged and\ncarries an [`DataClassification::Unknown`] fallback for forward\ncompatibility.",
       "oneOf": [
         {
           "properties": {
             "type": {
-              "enum": [
-                "Public"
-              ],
+              "const": "Public",
               "type": "string"
             }
           },
@@ -54,9 +96,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Internal"
-              ],
+              "const": "Internal",
               "type": "string"
             }
           },
@@ -68,9 +108,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Confidential"
-              ],
+              "const": "Confidential",
               "type": "string"
             }
           },
@@ -82,9 +120,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Secret"
-              ],
+              "const": "Secret",
               "type": "string"
             }
           },
@@ -94,12 +130,10 @@
           "type": "object"
         },
         {
-          "description": "A classification a newer peer defined that this build does not know. Treated as at least as restrictive as `Secret` by receivers.",
+          "description": "A classification a newer peer defined that this build does not know.\nTreated as at least as restrictive as `Secret` by receivers.",
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -109,6 +143,22 @@
           "type": "object"
         }
       ]
+    },
+    "EditorSelection": {
+      "description": "The editor's current selection: a range within one file.",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "range": {
+          "$ref": "#/definitions/Range"
+        }
+      },
+      "required": [
+        "path",
+        "range"
+      ],
+      "type": "object"
     },
     "GitHubRefKind": {
       "description": "The kind of GitHub entity a [`GitHubReference`] points to.",
@@ -116,9 +166,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "pull-request"
-              ],
+              "const": "pull-request",
               "type": "string"
             }
           },
@@ -130,9 +178,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "issue"
-              ],
+              "const": "issue",
               "type": "string"
             }
           },
@@ -144,9 +190,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "commit"
-              ],
+              "const": "commit",
               "type": "string"
             }
           },
@@ -158,9 +202,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "comment"
-              ],
+              "const": "comment",
               "type": "string"
             }
           },
@@ -172,9 +214,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "unknown"
-              ],
+              "const": "unknown",
               "type": "string"
             }
           },
@@ -185,12 +225,105 @@
         }
       ]
     },
+    "GitHubReference": {
+      "description": "A reference to a GitHub entity.",
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/GitHubRefKind"
+        },
+        "number": {
+          "description": "The PR/issue number, or `None` for a commit/repo reference.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "owner": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ImageArtifact": {
+      "description": "A pasted/attached image with all four Chapter 10 artifacts preserved: the\noriginal, extracted text, model observations, and crop/coordinate references.",
+      "properties": {
+        "extracted_text": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "(2) Extracted text (OCR), when produced. A separate artifact, not a\nsubstitute for the image."
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "observations": {
+          "description": "(3) Model observations about the image.",
+          "items": {
+            "$ref": "#/definitions/ModelObservation"
+          },
+          "type": "array"
+        },
+        "original": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ArtifactRef"
+            }
+          ],
+          "description": "(1) The original image — never replaced by a summary."
+        },
+        "regions": {
+          "description": "(4) Crop / coordinate references into the image.",
+          "items": {
+            "$ref": "#/definitions/ImageRegion"
+          },
+          "type": "array"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "original"
+      ],
+      "type": "object"
+    },
     "ImageRegion": {
       "description": "A rectangular region of an image (a crop or a coordinate reference).",
       "properties": {
         "height": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "label": {
@@ -201,38 +334,36 @@
         },
         "width": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "x": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "y": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "height",
-        "width",
         "x",
-        "y"
+        "y",
+        "width",
+        "height"
       ],
       "type": "object"
     },
     "InputBlock": {
-      "description": "One typed block within an [`InputEnvelope`]. Internally tagged on the wire with a `block` discriminant (`{\"block\": \"...\", …fields}`) so the media variants carry structured, artifact-linked payloads inline; an unrecognized block decodes to [`InputBlock::Unknown`] for forward compatibility. The discriminant is `block` (not `kind`) precisely because inner payloads such as [`SymbolRef`]/[`GitHubReference`] carry their own `kind` field.",
+      "description": "One typed block within an [`InputEnvelope`]. Internally tagged on the wire\nwith a `block` discriminant (`{\"block\": \"...\", …fields}`) so the media\nvariants carry structured, artifact-linked payloads inline; an unrecognized\nblock decodes to [`InputBlock::Unknown`] for forward compatibility. The\ndiscriminant is `block` (not `kind`) precisely because inner payloads such as\n[`SymbolRef`]/[`GitHubReference`] carry their own `kind` field.",
       "oneOf": [
         {
           "description": "Free text.",
           "properties": {
             "block": {
-              "enum": [
-                "text"
-              ],
+              "const": "text",
               "type": "string"
             },
             "text": {
@@ -246,262 +377,110 @@
           "type": "object"
         },
         {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AudioArtifact"
+            }
+          ],
           "description": "Captured audio and (once produced) its reviewed transcript.",
           "properties": {
             "block": {
-              "enum": [
-                "audio"
-              ],
+              "const": "audio",
               "type": "string"
-            },
-            "duration_ms": {
-              "format": "uint64",
-              "minimum": 0.0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "original": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/ArtifactRef"
-                }
-              ],
-              "description": "The preserved original audio blob (kept where policy allows)."
-            },
-            "sample_rate_hz": {
-              "format": "uint32",
-              "minimum": 0.0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "transcript": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/Transcript"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "The transcript, once produced and (for submission) reviewed."
             }
           },
           "required": [
-            "block",
-            "original"
+            "block"
           ],
           "type": "object"
         },
         {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ImageArtifact"
+            }
+          ],
           "description": "A pasted/attached image and its preserved derived artifacts.",
           "properties": {
             "block": {
-              "enum": [
-                "image"
-              ],
+              "const": "image",
               "type": "string"
-            },
-            "extracted_text": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/ArtifactRef"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "(2) Extracted text (OCR), when produced. A separate artifact, not a substitute for the image."
-            },
-            "height": {
-              "format": "uint32",
-              "minimum": 0.0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "observations": {
-              "description": "(3) Model observations about the image.",
-              "items": {
-                "$ref": "#/definitions/ModelObservation"
-              },
-              "type": "array"
-            },
-            "original": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/ArtifactRef"
-                }
-              ],
-              "description": "(1) The original image — never replaced by a summary."
-            },
-            "regions": {
-              "description": "(4) Crop / coordinate references into the image.",
-              "items": {
-                "$ref": "#/definitions/ImageRegion"
-              },
-              "type": "array"
-            },
-            "width": {
-              "format": "uint32",
-              "minimum": 0.0,
-              "type": [
-                "integer",
-                "null"
-              ]
             }
           },
           "required": [
-            "block",
-            "original"
+            "block"
           ],
           "type": "object"
         },
         {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ArtifactRef"
+            }
+          ],
           "description": "An attached file.",
           "properties": {
             "block": {
-              "enum": [
-                "file"
-              ],
-              "type": "string"
-            },
-            "byte_length": {
-              "format": "uint64",
-              "minimum": 0.0,
-              "type": "integer"
-            },
-            "id": {
-              "format": "uuid",
-              "type": "string"
-            },
-            "media_type": {
-              "description": "IANA media type, e.g. `text/plain` or `application/json`.",
-              "type": "string"
-            },
-            "sensitivity": {
-              "$ref": "#/definitions/DataClassification"
-            },
-            "sha256": {
-              "description": "Lowercase hex SHA-256 of the blob's bytes (the content address).",
+              "const": "file",
               "type": "string"
             }
           },
           "required": [
-            "block",
-            "byte_length",
-            "id",
-            "media_type",
-            "sensitivity",
-            "sha256"
+            "block"
           ],
           "type": "object"
         },
         {
+          "allOf": [
+            {
+              "$ref": "#/definitions/EditorSelection"
+            }
+          ],
           "description": "The IDE's current editor selection.",
           "properties": {
             "block": {
-              "enum": [
-                "editor-selection"
-              ],
+              "const": "editor-selection",
               "type": "string"
-            },
-            "path": {
-              "type": "string"
-            },
-            "range": {
-              "$ref": "#/definitions/Range"
             }
           },
           "required": [
-            "block",
-            "path",
-            "range"
+            "block"
           ],
           "type": "object"
         },
         {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SymbolRef"
+            }
+          ],
           "description": "A reference to a code symbol.",
           "properties": {
             "block": {
-              "enum": [
-                "code-symbol"
-              ],
-              "type": "string"
-            },
-            "kind": {
-              "description": "The symbol kind (`function`, `struct`, …), when known.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "line": {
-              "format": "uint32",
-              "minimum": 0.0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "path": {
-              "type": "string"
-            },
-            "symbol": {
-              "description": "The symbol name (e.g. `WorkflowDriver::advance`).",
+              "const": "code-symbol",
               "type": "string"
             }
           },
           "required": [
-            "block",
-            "path",
-            "symbol"
+            "block"
           ],
           "type": "object"
         },
         {
+          "allOf": [
+            {
+              "$ref": "#/definitions/GitHubReference"
+            }
+          ],
           "description": "A reference to a GitHub entity (PR / issue / commit).",
           "properties": {
             "block": {
-              "enum": [
-                "github-reference"
-              ],
+              "const": "github-reference",
               "type": "string"
-            },
-            "kind": {
-              "$ref": "#/definitions/GitHubRefKind"
-            },
-            "number": {
-              "description": "The PR/issue number, or `None` for a commit/repo reference.",
-              "format": "uint64",
-              "minimum": 0.0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "owner": {
-              "type": "string"
-            },
-            "repo": {
-              "type": "string"
-            },
-            "url": {
-              "type": [
-                "string",
-                "null"
-              ]
             }
           },
           "required": [
-            "block",
-            "kind",
-            "owner",
-            "repo"
+            "block"
           ],
           "type": "object"
         },
@@ -509,9 +488,7 @@
           "description": "A block kind a newer peer defined that this build does not know.",
           "properties": {
             "block": {
-              "enum": [
-                "unknown"
-              ],
+              "const": "unknown",
               "type": "string"
             }
           },
@@ -529,9 +506,7 @@
           "description": "The Ratatui TUI.",
           "properties": {
             "type": {
-              "enum": [
-                "tui"
-              ],
+              "const": "tui",
               "type": "string"
             }
           },
@@ -544,9 +519,7 @@
           "description": "An IDE extension (VS Code / Cursor / Zed).",
           "properties": {
             "type": {
-              "enum": [
-                "ide"
-              ],
+              "const": "ide",
               "type": "string"
             }
           },
@@ -559,9 +532,7 @@
           "description": "The headless CLI / JSONL client.",
           "properties": {
             "type": {
-              "enum": [
-                "cli"
-              ],
+              "const": "cli",
               "type": "string"
             }
           },
@@ -574,9 +545,7 @@
           "description": "A web client.",
           "properties": {
             "type": {
-              "enum": [
-                "web"
-              ],
+              "const": "web",
               "type": "string"
             }
           },
@@ -589,9 +558,7 @@
           "description": "Voice capture (push-to-talk), before/with transcription.",
           "properties": {
             "type": {
-              "enum": [
-                "voice"
-              ],
+              "const": "voice",
               "type": "string"
             }
           },
@@ -604,9 +571,7 @@
           "description": "A source a newer peer defined that this build does not know.",
           "properties": {
             "type": {
-              "enum": [
-                "unknown"
-              ],
+              "const": "unknown",
               "type": "string"
             }
           },
@@ -617,13 +582,21 @@
         }
       ]
     },
+    "ModelId": {
+      "description": "Model identifiers are provider strings such as `\"claude-sonnet-5\"` or\n`\"qwen2.5-coder:32b\"`, not UUIDs.",
+      "type": "string"
+    },
     "ModelObservation": {
       "description": "A model's textual observation about an image.",
       "properties": {
         "model": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ModelId"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "text": {
@@ -640,18 +613,18 @@
       "properties": {
         "character": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "line": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "character",
-        "line"
+        "line",
+        "character"
       ],
       "type": "object"
     },
@@ -666,20 +639,18 @@
         }
       },
       "required": [
-        "end",
-        "start"
+        "start",
+        "end"
       ],
       "type": "object"
     },
     "ScopeLevel": {
-      "description": "The scope hierarchy an input applies at (README: `System → Organisation → User → Workspace → Repository → Branch → Session → Task`).",
+      "description": "The scope hierarchy an input applies at (README: `System → Organisation →\nUser → Workspace → Repository → Branch → Session → Task`).",
       "oneOf": [
         {
           "properties": {
             "type": {
-              "enum": [
-                "system"
-              ],
+              "const": "system",
               "type": "string"
             }
           },
@@ -691,9 +662,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "organization"
-              ],
+              "const": "organization",
               "type": "string"
             }
           },
@@ -705,9 +674,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "user"
-              ],
+              "const": "user",
               "type": "string"
             }
           },
@@ -719,9 +686,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "workspace"
-              ],
+              "const": "workspace",
               "type": "string"
             }
           },
@@ -733,9 +698,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "repository"
-              ],
+              "const": "repository",
               "type": "string"
             }
           },
@@ -747,9 +710,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "branch"
-              ],
+              "const": "branch",
               "type": "string"
             }
           },
@@ -761,9 +722,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "session"
-              ],
+              "const": "session",
               "type": "string"
             }
           },
@@ -775,9 +734,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "task"
-              ],
+              "const": "task",
               "type": "string"
             }
           },
@@ -789,9 +746,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "unknown"
-              ],
+              "const": "unknown",
               "type": "string"
             }
           },
@@ -801,6 +756,38 @@
           "type": "object"
         }
       ]
+    },
+    "SymbolRef": {
+      "description": "A reference to a code symbol in the workspace.",
+      "properties": {
+        "kind": {
+          "description": "The symbol kind (`function`, `struct`, …), when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "symbol": {
+          "description": "The symbol name (e.g. `WorkflowDriver::advance`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "symbol"
+      ],
+      "type": "object"
     },
     "Transcript": {
       "description": "A transcript of an [`AudioArtifact`], linked back to its source audio.",
@@ -814,19 +801,23 @@
           "description": "Where the transcription ran (local vs. off-device)."
         },
         "model": {
-          "description": "The transcription model, if a hosted/known one produced it.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ModelId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The transcription model, if a hosted/known one produced it."
         },
         "reviewed": {
           "default": false,
-          "description": "Whether the user reviewed/edited the transcript before submission (Chapter 10: \"transcript review before submission\").",
+          "description": "Whether the user reviewed/edited the transcript before submission\n(Chapter 10: \"transcript review before submission\").",
           "type": "boolean"
         },
         "source_audio": {
-          "description": "The audio artifact this transcript was produced from — the link that keeps the original reachable from the interpretation.",
+          "description": "The audio artifact this transcript was produced from — the link that keeps\nthe original reachable from the interpretation.",
           "format": "uuid",
           "type": "string"
         },
@@ -835,9 +826,9 @@
         }
       },
       "required": [
+        "text",
         "mode",
-        "source_audio",
-        "text"
+        "source_audio"
       ],
       "type": "object"
     },
@@ -848,9 +839,7 @@
           "description": "On-device (e.g. a local whisper-server). Always permitted.",
           "properties": {
             "type": {
-              "enum": [
-                "local"
-              ],
+              "const": "local",
               "type": "string"
             }
           },
@@ -863,9 +852,7 @@
           "description": "Off-device (a hosted/cloud model). Gated by data classification.",
           "properties": {
             "type": {
-              "enum": [
-                "remote"
-              ],
+              "const": "remote",
               "type": "string"
             }
           },
@@ -877,9 +864,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "unknown"
-              ],
+              "const": "unknown",
               "type": "string"
             }
           },
@@ -891,7 +876,7 @@
       ]
     }
   },
-  "description": "A normalized unit of user input: where it came from, the typed blocks it carries, the scope it applies at, and any bulk attachments.",
+  "description": "A normalized unit of user input: where it came from, the typed blocks it\ncarries, the scope it applies at, and any bulk attachments.",
   "properties": {
     "attachments": {
       "description": "Bulk artifacts referenced by the blocks (or attached alongside them).",
@@ -914,9 +899,9 @@
     }
   },
   "required": [
+    "source",
     "blocks",
-    "scope",
-    "source"
+    "scope"
   ],
   "title": "InputEnvelope",
   "type": "object"

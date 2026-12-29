@@ -10,16 +10,22 @@ expression: terminal.backend().to_string()
                ┌ Help ──────────────────────────────────────────────────────────────┐               
                │Keys — every mouse action has a keyboard equivalent                 │               
                │Type to filter shortcuts. Ctrl-U clears. Esc or ? closes help.      │               
-               │  Filter: all  ·  47 shortcuts                                      │               
+               │  Filter: all  ·  52 shortcuts                                      │               
                │                                                                    │               
-               │  type…                          compose a message in the bottom    │               
-               │                                 composer                           │               
+               │  type…                          type a task or question directly   │               
                │  Enter                          send: start a run, or queue a      │               
-       ✦  Conne│                                 follow-up for the active one       │               
+               │                                 follow-up for the active one       │               
                │  Shift-Enter                    insert a line break (modern        │               
-       No model│                                 terminals); Alt-Enter also works   │n.             
-       Press En│  /                              command palette — every command,   │               
-       Setup va│                                 searchable                         │.              
+               │                                 terminals); Alt-Enter also works   │               
+               │  / or Ctrl-P                    search commands (Ctrl-P also works │               
+               │                                 while drafting) (mouse: Commands)  │               
+               │  /model                         choose a model for the next run    │               
+               │                                 (mouse: model name)                │               
+               │  Shift-Tab or /mode             choose a working mode without      │               
+               │                                 sending your draft (mouse: mode    │               
+               │                                 name)                              │               
+               │  /resume or /sessions           find and resume a saved            │               
+               │                                 conversation (mouse: /resume)      │               
                │  PgUp / PgDn                    page the focused pane (or scroll   │               
                │                                 the conversation) (mouse: wheel)   │               
                │  Ctrl-↑ / Ctrl-↓                switch to the previous / next run  │               
@@ -27,6 +33,9 @@ expression: terminal.backend().to_string()
                │                                 resume · interrupt with            │               
                │                                 confirmation (mouse: click a       │               
                │                                 run-control chip)                  │               
+               │  /layout                        choose a run layout by name or     │               
+               │                                 number (1–7) (mouse: click the run │               
+               │                                 layout in the header)              │               
                │  F2                             toggle layout: chat ⇄ workspace    │               
                │                                 panes                              │               
                │  a / A / p / P                  approve once / for the run / this  │               
@@ -37,18 +46,8 @@ expression: terminal.backend().to_string()
                │  Esc                            clear the draft (Ctrl-Z restores   │               
                │                                 it), or close an overlay           │               
                │  ? (empty) / F1                 show / hide this help overlay      │               
-               │  S / M / J / D / G              open Skills · Memory · Journey ·   │               
-               │                                 Docs · code-graph Edges            │               
-               │  ↑ / ↓                          move selection in a browser,       │               
-               │                                 palette, or workspace side pane    │               
-               │                                 (mouse: wheel)                     │               
-               │  Tab / e / a / r                Docs: switch rail · edit block ·   │               
-               │                                 accept / reject suggestion         │               
-               │  Ctrl-C                         detach (the run keeps going)       │               
-               │  ↑↓ + Enter                     activate the selected row in a     │               
-   MESSAGE · En└ 80 more rows · PgUp / PgDn ────────────────────────────────────────┘─────────────  
-  ❯ Ask Codypendent to build, fix, explain, or explore…                                             
+               └ 92 more rows · PgUp / PgDn ────────────────────────────────────────┘               
                                                                                                     
+  ❯ Start setup…                                                                                    
                                                                                                     
-  ● Ready                                              Enter send · Alt+Enter newline · / commands  
-  model none · Build · ctx ────── — · agents 0+0 · via — · perm:full access · health:ok
+  ● Ready                                                                               / commands

@@ -71,6 +71,8 @@ class DiscoveryRun {
     } while (!this.cancelled && task !== this.catalogTask);
   }
 
+  get settledEmpty() { return this.complete && !this.catalogPending && !this.hasConfiguredModels; }
+
   async waitForModel(available: () => boolean): Promise<boolean> {
     while (!this.cancelled && !available() && !this.hasConfiguredModels && (!this.complete || this.catalogPending)) {
       await new Promise<void>((resolve) => { this.waiters.add(resolve); });
@@ -136,8 +138,9 @@ export function useStartupModelDiscovery(enabled: boolean, client: DiscoveryClie
   const waitForModel = useCallback(async (available: () => boolean) => {
     const run = current.current;
     if (!run) return true;
+    if (run.settledEmpty && !available()) await run.refreshModels(client, setCatalogError, setConfiguredModels);
     return await run.waitForModel(available) && current.current === run;
-  }, []);
+  }, [client]);
   const retry = useCallback(() => setAttempt((value) => value + 1), []);
   return { pending: phase === "scanning", settled: phase === "complete" || phase === "failed",
     error: error ?? catalogError, catalogRevision, configuredModels, notifySelection, waitForModel, retry };

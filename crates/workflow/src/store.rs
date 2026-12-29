@@ -580,7 +580,7 @@ impl WorkflowStore {
             "UPDATE workflow_runs SET state = ?, updated_at = ? \
              WHERE id = ? AND state IN ({placeholders})"
         );
-        let mut query = sqlx::query(&sql)
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(state.as_str())
             .bind(Utc::now().to_rfc3339())
             .bind(workflow_run_id);

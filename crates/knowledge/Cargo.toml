@@ -15,6 +15,7 @@ autobenches = false
 # what lets the registry/memory/graph live in one reusable place.
 
 [dependencies]
+agent-framework-code = { workspace = true }
 codypendent-protocol = { workspace = true }
 # The plugin/skill security boundary (Phase 6): skill `scripts/` execute through
 # the sandbox executor under a profile derived from the skill's `[permissions]`.
@@ -45,11 +46,18 @@ async-trait = { workspace = true }
 # For `spawn_blocking` around the package walk/hash (sqlx already binds this
 # crate to the tokio runtime; this only names it directly).
 tokio = { workspace = true }
+tempfile = { workspace = true }
 url = "2.5"
+tree-sitter-go = "0.25.0"
+tree-sitter-java = "0.23.5"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-c-sharp = "0.24.0"
+tree-sitter-ruby = "0.23.1"
+tree-sitter-php = "0.25.2"
 
 [dev-dependencies]
-tantivy-sstable = "0.3"
-tempfile = { workspace = true }
+tantivy-sstable = "0.27"
 criterion = { workspace = true }
 # Assembles the WebAssembly text fixture the end-to-end skill-module test runs.
 # Test-only: the shipped binary never parses WebAssembly text.

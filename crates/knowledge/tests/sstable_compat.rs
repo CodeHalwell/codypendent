@@ -1,4 +1,4 @@
-//! Persisted search indexes retain their SSTable format across the Zstd security backport.
+//! Upstream Tantivy must read legacy compressed SSTables after the local backport is retired.
 
 use tantivy::directory::OwnedBytes;
 use tantivy_sstable::{Dictionary, MonotonicU64SSTable};

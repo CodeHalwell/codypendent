@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Context};
 use async_trait::async_trait;
 use codypendent_integrations::acp::PermissionOption;
 use codypendent_integrations::acp_client::{
-    AcpClient, AcpClientError, AcpEventSink, AcpSessionOptions,
+    copilot_quota_notice, AcpClient, AcpClientError, AcpEventSink, AcpSessionOptions, AcpStopReason,
 };
 use codypendent_integrations::acp_registry::{
     agent_coordinate, agent_coordinate_with_model, agent_id_from_coordinate,
@@ -190,6 +190,7 @@ pub async fn install(
 ) -> anyhow::Result<()> {
     require_community_risk_acceptance(agent, accept_community_risk)?;
     let store = AcpRegistryStore::new(&paths.data_dir);
+    let agent = store.preferred_agent(agent);
     ensure_agent_catalog(&store, agent, refresh).await?;
     let spec = store.install(agent, allow_unverified).await?;
     println!(
@@ -212,13 +213,13 @@ pub async fn connect(
 ) -> anyhow::Result<()> {
     require_community_risk_acceptance(agent, accept_community_risk)?;
     let store = AcpRegistryStore::new(&paths.data_dir);
-    ensure_agent_catalog(&store, agent, refresh).await?;
-    let spec = store.install(agent, allow_unverified).await?;
+    let agent = store.preferred_agent(agent);
+    let spec = connected_adapter(&store, agent, refresh, allow_unverified).await?;
 
     // Handshake before changing models.toml: a missing launcher, incompatible
     // adapter, or failed session/new leaves no broken selectable profile.
     let command = spec.command.to_string_lossy();
-    let client = AcpClient::spawn_with(
+    let mut client = AcpClient::spawn_with(
         &command,
         &spec.args,
         &spec.env,
@@ -233,7 +234,10 @@ pub async fn connect(
     // default. An agent advertising none degrades to exactly the bare profile.
     let models = client.discovered_models();
     let modes = client.discovered_modes();
-    drop(client);
+    client
+        .shutdown()
+        .await
+        .context("could not stop ACP discovery")?;
 
     let base = profile
         .map(str::trim)
@@ -312,8 +316,8 @@ pub async fn probe(
     }
     require_community_risk_acceptance(agent, accept_community_risk)?;
     let store = AcpRegistryStore::new(&paths.data_dir);
-    ensure_agent_catalog(&store, agent, refresh).await?;
-    let spec = store.install(agent, allow_unverified).await?;
+    let agent = store.preferred_agent(agent);
+    let spec = connected_adapter(&store, agent, refresh, allow_unverified).await?;
     let command = spec.command.to_string_lossy();
     let mut client = AcpClient::spawn_with(
         &command,
@@ -324,17 +328,25 @@ pub async fn probe(
     )
     .await
     .map_err(|error| handshake_failure(agent, &error))?;
-    select_probe_model(&mut client, agent).await?;
-    let discovered = client.discovered_models();
     let mut sink = ProbeSink::default();
-    let stop = tokio::time::timeout(
-        std::time::Duration::from_secs(120),
-        client.prompt(prompt, RunId::new(), &mut sink),
-    )
-    .await
-    .with_context(|| format!("live ACP prompt to `{agent}` timed out after 120 seconds"))?
-    .with_context(|| format!("live ACP prompt to `{agent}` failed"))?;
-    drop(client);
+    let result = async {
+        select_probe_model(&mut client, agent).await?;
+        let discovered = client.discovered_models();
+        let stop = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            client.prompt(prompt, RunId::new(), &mut sink),
+        )
+        .await
+        .with_context(|| format!("live ACP prompt to `{agent}` timed out after 120 seconds"))?
+        .with_context(|| format!("live ACP prompt to `{agent}` failed"))?;
+        Ok::<_, anyhow::Error>((discovered, stop))
+    }
+    .await;
+    // The CLI runtime can exit as soon as this command returns, including
+    // on a failed selection, timeout, or failed prompt.
+    let shutdown = client.shutdown().await;
+    let (discovered, stop) = result?;
+    shutdown.context("could not stop ACP probe")?;
     let safe_output = codypendent_tui::sanitize_accessible_text(&sink.output);
     println!(
         "{} {} live prompt: {:?}\n{}",
@@ -359,11 +371,13 @@ pub async fn probe(
                 .join(", ")
         );
     }
-    if matches!(
-        stop,
-        codypendent_integrations::acp_client::AcpStopReason::EndTurn
-    ) && safe_output.trim().is_empty()
-    {
+    if let AcpStopReason::Incomplete(cause) = stop {
+        bail!(cause);
+    }
+    if stop == AcpStopReason::EndTurn && copilot_quota_notice(agent, &sink.output) {
+        bail!("GitHub Copilot reported its monthly quota is exhausted");
+    }
+    if stop == AcpStopReason::EndTurn && safe_output.trim().is_empty() {
         bail!(
             "ACP agent `{agent}` ended the turn without returning an assistant message; update or re-authenticate the agent, then retry"
         );
@@ -372,11 +386,13 @@ pub async fn probe(
 }
 
 async fn select_probe_model(client: &mut AcpClient, agent: &str) -> anyhow::Result<()> {
-    let Some(requested) = agent_model_from_coordinate(agent) else {
+    let Some(requested) =
+        agent_model_from_coordinate(agent).or_else(|| client.default_model(agent))
+    else {
         return Ok(());
     };
     let models = client.discovered_models();
-    if !models.iter().any(|model| model.id == requested) {
+    if client.advertised_model_id(requested).is_none() {
         let advertised = models
             .iter()
             .take(64)
@@ -495,6 +511,21 @@ async fn load_registry(store: &AcpRegistryStore, refresh: bool) -> anyhow::Resul
     Ok(store.load_or_refresh().await?)
 }
 
+async fn connected_adapter(
+    store: &AcpRegistryStore,
+    agent: &str,
+    refresh: bool,
+    allow_unverified: bool,
+) -> anyhow::Result<codypendent_integrations::acp_registry::AcpLaunchSpec> {
+    if !refresh && agent_id_from_coordinate(agent) == "antigravity-acp" {
+        if let Ok(spec) = store.launch_spec(agent) {
+            return Ok(spec);
+        }
+    }
+    ensure_agent_catalog(store, agent, refresh).await?;
+    Ok(store.install(agent, allow_unverified).await?)
+}
+
 async fn ensure_agent_catalog(
     store: &AcpRegistryStore,
     agent: &str,
@@ -593,6 +624,8 @@ mod tests {
                         "id":"model", "name":"Model", "category":"model", "type":"select",
                         "currentValue":current, "options":[
                             {"value":"haiku","name":"Haiku"}, {"value":"opus","name":"Opus"},
+                            {"value":"gpt-6.1-sol","name":"Sol 6.1"},
+                            {"value":"gpt-6.2-sol","name":"Sol 6.2"},
                             {"value":"refused","name":"Refused model"}
                         ]
                     }])
@@ -624,6 +657,16 @@ mod tests {
         let mut client = AcpClient::connect(client_reads, client_writes, ".")
             .await
             .unwrap();
+        for (agent, expected) in [
+            ("codex-acp", "gpt-6.2-sol"),
+            ("codex-acp#gpt-6.1-sol", "gpt-6.1-sol"),
+        ] {
+            select_probe_model(&mut client, agent).await.unwrap();
+            assert!(client
+                .discovered_models()
+                .iter()
+                .any(|model| model.id == expected && model.current));
+        }
         select_probe_model(&mut client, "claude-acp#opus")
             .await
             .unwrap();

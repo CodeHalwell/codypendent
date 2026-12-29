@@ -22,6 +22,9 @@ python3 "$scripts/apple-release.py" seal-embeddings "$embeddings"
 codesign "${sign_args[@]}" "$bin/codypendent-ui-worker-launcher"
 codesign "${sign_args[@]}" "$bin/monty"
 codesign "${sign_args[@]}" "$bin/codypendent"
+for server in rust-analyzer gopls marksman; do
+  if [[ -f "$bin/$server" ]]; then codesign "${sign_args[@]}" "$bin/$server"; fi
+done
 codesign "${sign_args[@]}" "$app"
 ditto -c -k --keepParent "$app" "$staging/Codypendent.zip"
 notarize_apple_payload "$staging/Codypendent.zip"

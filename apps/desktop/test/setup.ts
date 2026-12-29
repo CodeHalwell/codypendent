@@ -27,4 +27,9 @@ Object.defineProperty(globalThis, "localStorage", {
 
 Element.prototype.scrollIntoView = () => undefined;
 
+// CodeMirror measures text ranges on animation frames. jsdom doesn't lay out
+// text, so use the empty DOMRectList of a detached element for its ranges.
+Range.prototype.getClientRects ??= () => document.createElement("span").getClientRects();
+Range.prototype.getBoundingClientRect ??= () => new DOMRect();
+
 afterEach(() => cleanup());

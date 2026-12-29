@@ -41,6 +41,7 @@ pub mod reduce;
 pub mod remote_ui;
 pub mod remote_ui_host;
 pub mod render;
+mod run_layout;
 mod splash;
 pub mod state;
 pub mod streaming;
@@ -70,6 +71,7 @@ pub use remote_ui_host::{
     accessible_terminal_capabilities_message, terminal_capabilities_message, RemoteUiHostState,
 };
 pub use render::{render, render_splash};
+pub use run_layout::RunLayout;
 pub use state::{
     AddModelRow, AppState, ApprovalMode, BlackboardItemCard, CouncilBuilderState,
     CouncilBuilderStep, CouncilCard, CouncilMemberDraft, CouncilMemberSummary,

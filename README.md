@@ -5,6 +5,7 @@
 Local-first, agentic developer environment with:
 
 - a reusable backend daemon
+- a [desktop workspace](apps/desktop/README.md#work-beside-chat) with Terminal, Browser, Files, Changes and Mods
 - Ratatui TUI and additional clients (IDE/CLI/Web)
 - collaborative knowledge/documents
 - GitHub automation

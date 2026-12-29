@@ -11,6 +11,7 @@ async fn prompt_receipt(
     use codypendent_protocol::{ClientId, CommandBody, CommandId, PendingPromptView, PromptId};
     let id = CommandId::new();
     let body = CommandBody::QueuePrompt {
+        model: None,
         session_id: fixture.session,
         text: "Do not run tests; explain only.".into(),
         mode: AgentMode::Build,
@@ -97,6 +98,8 @@ async fn auto_review_applied_steering_and_current_run_answers_are_manual() {
         &Actor::System,
         &EventBody::SteeringApplied {
             run_id: RunId::new(),
+            text: None,
+            prompt_id: None,
         },
         chrono::Utc::now(),
     )

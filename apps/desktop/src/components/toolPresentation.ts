@@ -56,6 +56,7 @@ const TOOL_ALIASES: Record<string, string> = {
 
 export function desktopToolName(name: string): string | null {
   const local = name.replace(/^(mcp\.codypendent-desktop\.|mcp__codypendent-desktop__)/, "");
+  if (/^cpd_desktop_getWorkspace_[0-9a-f]{20}$/.test(local)) return "desktop.getWorkspace";
   const canonical = TOOL_ALIASES[local] ?? local;
   return TOOL_TITLES[canonical] || canonical.startsWith("desktop.custom.") ? canonical : null;
 }

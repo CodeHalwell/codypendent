@@ -8,6 +8,13 @@ import * as config from "../src/components/localConfig.js";
 import type { DesktopTransport } from "../src/transport.js";
 import { ContinuityTransport } from "./fixtures/ContinuityTransport.js";
 
+vi.mock("@tauri-apps/api/core", async original => ({
+  ...await original<typeof import("@tauri-apps/api/core")>(),
+  invoke: async (command: string) => {
+    if (command === "scratch_checkout") return "/tmp/scratch";
+    throw Error("Unexpected command " + command);
+  },
+}));
 const { listeners } = vi.hoisted(() => ({ listeners: new Map<string, Set<() => void>>() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async (event: string, callback: () => void) => {
   const callbacks = listeners.get(event) ?? new Set<() => void>();
@@ -27,7 +34,7 @@ const modelView = (ids: string[], pinned: string | null = null): config.ModelsVi
 const catalogChanged = () => { for (const callback of listeners.get("model-catalog-updated") ?? []) callback(); };
 beforeEach(() => { listeners.clear(); localStorage.clear(); });
 afterEach(() => { vi.restoreAllMocks(); });
-async function startup(configured: string[] = []) {
+async function startup(configured: string[] = [], sessions: string[] = [], transport = new ContinuityTransport()) {
   const scan = deferred<config.ModelDiscovery>();
   let models = modelView(configured);
   let defaults: config.RunDefaults = { mode: { type: "Ask" }, model: null };
@@ -36,7 +43,8 @@ async function startup(configured: string[] = []) {
   vi.spyOn(config.localConfigClient, "runDefaults").mockImplementation(async () => defaults);
   vi.spyOn(config.localConfigClient, "listModels").mockImplementation(async () => models);
   vi.spyOn(config.localConfigClient, "setRunModel").mockImplementation(async model => { defaults = { ...defaults, model }; });
-  const transport = new ContinuityTransport();
+  for (const id of sessions) transport.sessions.push({ session_id: id, title: id, state: "open",
+    created_at: "2026-12-10T00:00:00Z", updated_at: "2026-12-10T00:00:00Z" });
   render(<App initialView="sessions" makeTransport={() => transport as unknown as DesktopTransport} />);
   await screen.findByLabelText("codypendentd connected");
   await waitFor(() => expect(config.localConfigClient.discoverModels).toHaveBeenCalledOnce());
@@ -45,6 +53,115 @@ async function startup(configured: string[] = []) {
   } };
 }
 describe("startup model discovery", () => {
+  it("keeps the welcome screen on picker cancellation and opens the selected project", async () => {
+    const pickRepository = vi.fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ name: "Lab", path: "/tmp/lab" });
+    const transport = Object.assign(new ContinuityTransport(), { currentRepository: async () => null, pickRepository });
+    const f = await startup(["fixture-fast"], [], transport);
+    await act(async () => f.scan.resolve(report));
+    const add = await screen.findByRole("button", { name: "Add project" });
+    await act(async () => { fireEvent.click(add); });
+    expect(add.isConnected).toBe(true);
+    expect(add).toHaveProperty("disabled", false);
+    await act(async () => { fireEvent.click(add); });
+    await screen.findByLabelText("Repository: /tmp/lab");
+    expect(screen.queryByRole("button", { name: "Add project" })).toBeNull();
+    expect(pickRepository).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts a scratch checkout from the welcome screen without opening the picker", async () => {
+    window.__CODY_WORKBENCH_PAGE__ = "test";
+    try {
+      const transport = Object.assign(new ContinuityTransport(), {
+        currentRepository: async () => null, pickRepository: vi.fn(),
+        setRepository: async (path: string) => ({ name: "scratch", path }),
+      });
+      const f = await startup(["fixture-fast"], [], transport);
+      await act(async () => f.scan.resolve(report));
+      fireEvent.click(await screen.findByRole("button", { name: "Start without a project" }));
+      await screen.findByLabelText("Repository: /tmp/scratch");
+      expect(transport.pickRepository).not.toHaveBeenCalled();
+    } finally {
+      delete window.__CODY_WORKBENCH_PAGE__;
+    }
+  });
+
+  it("starts scratch chat with a fresh session after automatic reconnect", async () => {
+    window.__CODY_WORKBENCH_PAGE__ = "test";
+    try {
+      let selection = { name: "initial", path: "/tmp/initial" };
+      const transport = Object.assign(new ContinuityTransport(), {
+        currentRepository: async () => selection,
+        setRepository: async (path: string) => (selection = { name: "scratch", path }),
+      });
+      const f = await startup(["fixture-fast"], ["old"], transport);
+      await act(async () => f.scan.resolve(report));
+      await act(async () => { fireEvent.click(await screen.findByLabelText("Session old")); });
+      const send = async (value: string) => {
+        fireEvent.change(screen.getByLabelText("Objective"), { target: { value } });
+        await sendObjective();
+      };
+      await send("first chat");
+      await screen.findByText("Reply to: first chat");
+      fireEvent.click(screen.getByLabelText(/^Repository:/));
+      fireEvent.click(await screen.findByText(/Scratch chat · new empty project/));
+      await screen.findByLabelText("Repository: /tmp/scratch");
+      await screen.findByLabelText("Objective");
+      expect(screen.queryByText("Reply to: first chat")).toBeNull();
+      await send("fresh question");
+      await waitFor(() => expect(f.transport.starts.at(-1)).toEqual({ objective: "fresh question", sessionId: null }));
+    } finally {
+      delete window.__CODY_WORKBENCH_PAGE__;
+    }
+  });
+
+  it("retires a send waiting for discovery even when the same chat is reopened", async () => {
+    const f = await startup([], ["A", "B"]);
+    const choose = async (id: string) => act(async () => { fireEvent.click(await screen.findByLabelText(`Session ${id}`)); });
+    const send = async (value: string) => {
+      fireEvent.change(screen.getByLabelText("Objective"), { target: { value } });
+      await sendObjective();
+    };
+    await choose("A");
+    await send("Old draft");
+    await choose("B");
+    expect(screen.getByRole("button", { name: "New chat" })).toHaveProperty("disabled", false);
+    await choose("A");
+    await send("Corrected draft");
+    expect(f.transport.starts).toEqual([]);
+    await act(async () => f.publish());
+    await act(async () => f.scan.resolve(report));
+    expect(f.transport.starts).toEqual([{ objective: "Corrected draft", sessionId: "A" }]);
+  });
+
+  it.each([true, false])("accepts Automatic after adding the first model (catalog event received: %s)", async (received) => {
+    const f = await startup();
+    const api = config.localConfigClient;
+    vi.spyOn(api, "listProviders").mockResolvedValue({ providers: [{ id: "ollama", name: "Ollama", local: true,
+      available: true, requires_key: false, community_consent_required: false }] } as config.ProvidersView);
+    vi.spyOn(api, "listCatalogModels").mockResolvedValue({ models: [], warnings: [], live_listing_unavailable: "" });
+    vi.spyOn(api, "listModelReadiness").mockResolvedValue([]);
+    vi.spyOn(api, "addModel").mockImplementation(async ({ displayId }) => {
+      vi.mocked(api.listModels).mockResolvedValue(modelView([displayId]));
+      if (received) catalogChanged();
+    });
+    await act(async () => f.scan.resolve({ ...report, added: [], default_model: null }));
+    fireEvent.click(await screen.findByRole("button", { name: "Open model settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add model" }));
+    const form = within(await screen.findByTestId("add-model-flow"));
+    fireEvent.change(await form.findByLabelText("Provider"), { target: { value: "ollama" } });
+    fireEvent.change(await form.findByPlaceholderText("provider-side model name"), { target: { value: "qwen" } });
+    fireEvent.click(form.getByRole("button", { name: "Add model" }));
+    await screen.findByRole("button", { name: "Use" });
+    if (received) expect(screen.queryByText(/No models are configured yet/)).toBeNull();
+    fireEvent.click(screen.getByLabelText("Sessions View"));
+    fireEvent.change(await screen.findByLabelText("Objective"), { target: { value: "Review changes" } });
+    await sendObjective();
+    expect(f.transport.starts).toEqual([{ objective: "Review changes", sessionId: null }]);
+    expect(screen.queryByText(/No models are configured yet/)).toBeNull();
+  });
+
   it("runs Automatic selection with configured models while discovery is still pending", async () => {
     const fixture = await startup(["fixture-fast"]);
     fireEvent.click(screen.getByTitle("Choose the model for your next run"));

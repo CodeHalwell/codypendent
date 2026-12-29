@@ -12,6 +12,8 @@ license.workspace = true
 # GitHub client into the tool layer and the webhook listener into startup.
 
 [dependencies]
+agent-framework-acp = { workspace = true }
+agent-framework-sandbox = { workspace = true }
 codypendent-protocol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -41,6 +43,9 @@ zip = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "0.15.0"
 
 [dev-dependencies]
 wiremock = { workspace = true }

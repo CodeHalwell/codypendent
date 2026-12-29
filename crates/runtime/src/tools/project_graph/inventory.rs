@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 #[path = "import_preview.rs"]
 mod import_preview;
+#[path = "intelligence.rs"]
+mod intelligence;
 #[path = "walk.rs"]
 mod walk;
 use walk::{read_text, Inventory, MAX_ENTRIES, MAX_SOURCE_BYTES};
@@ -52,6 +54,9 @@ fn query_batch(
         inventory.paths.sort_unstable();
         inventory.paths.dedup();
     }
+    if request.view.uses_index() {
+        return discover(root, scope, &inventory, &request);
+    }
     let (source, source_status) = selected_source(root, scope, &request, &inventory.paths);
     let page = project_graph::query_with_coverage(
         &inventory.paths,
@@ -90,6 +95,58 @@ fn query_batch(
         source.as_deref(),
         imports.unwrap_or_default(),
     )
+}
+
+fn discover(
+    root: &Path,
+    scope: &PathScope,
+    inventory: &Inventory<'_>,
+    request: &ProjectGraphQuery,
+) -> Result<String, ToolError> {
+    use codypendent_knowledge::codegraph::discovery::{Index, MAX_FILE};
+    let mut index = Index::default();
+    let scan = index.refresh(&inventory.paths, inventory.coverage.complete(), |path| {
+        read_text(&root.join(path), scope, MAX_FILE as u64).ok()
+    });
+    if request.view != ProjectGraphView::Discover {
+        // ProjectGraph::execute already runs this CPU work on a blocking worker.
+        return tokio::runtime::Handle::current().block_on(intelligence::query(
+            &index,
+            request,
+            &scan,
+            &inventory.coverage,
+        ));
+    }
+    use codypendent_knowledge::codegraph::discovery::framework::{check_revision, Revision};
+    if let Some(pin) = &request.at {
+        check_revision(Some(&Revision::new(pin)), &Revision::new(&scan.snapshot))
+            .map_err(anyhow::Error::from)?;
+    }
+    let mut result = index.search(
+        request.query.as_deref().unwrap_or(""),
+        request.role,
+        request.offset,
+        request.limit,
+    );
+    loop {
+        let text=json!({
+            "view":"discover","scan":scan,"inventory":inventory.coverage,
+            "entries":result.entries,"total":result.total,"next_offset":result.next_offset,
+            "inspection":crate::graph_context::discovery_packet(&result.entries),
+            "ranking":result.ranking,"note":result.note,
+            "guidance":"Line numbers are one-based. Inspect source before editing. A file-only result searches its path and first 4 KiB. Restart paging if scan.snapshot changes. Links are syntax candidates, never runtime coverage. A limited or skipped scan cannot prove absence."
+        }).to_string();
+        if text.len() <= MAX_PAGE_BYTES {
+            return Ok(text);
+        }
+        if result.entries.len() <= 1 {
+            return Err(
+                anyhow::anyhow!("Discovery hit exceeds output limit. Narrow the path.").into(),
+            );
+        }
+        result.entries.pop();
+        result.next_offset = Some(request.offset + result.entries.len());
+    }
 }
 
 struct Suggestion {

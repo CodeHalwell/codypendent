@@ -553,6 +553,7 @@ fn append_acp_rows(data_dir: &Path, providers: &mut Vec<ProviderRow>, warnings: 
         {
             continue;
         }
+        let available = store.can_prepare_launch(id);
         providers.push(ProviderRow {
             id: id.into(),
             name: name.into(),
@@ -561,12 +562,11 @@ fn append_acp_rows(data_dir: &Path, providers: &mut Vec<ProviderRow>, warnings: 
             local: true,
             requires_key: false,
             can_list_models: false,
-            available: false,
+            available,
             catalog_models: 0,
             has_key: false,
-            unusable_reason: Some(format!(
-                "Install {name} or its ACP adapter; existing sign-ins are reused automatically"
-            )),
+            unusable_reason: (!available)
+                .then(|| format!("Install {name} or its ACP adapter to reuse an existing sign-in")),
             community_consent_required: false,
             community_consent_detail: None,
         });

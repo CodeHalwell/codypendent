@@ -9,6 +9,30 @@
 export type RunnerAttemptState =
   ("claimed" | "executing" | "uploading" | "verified" | "rejected" | "expired" | "cancelled") | "unknown";
 /**
+ * Stable identity of a runner job execution attempt.
+ */
+export type RunnerAttemptId = string;
+/**
+ * Stable identity of a remote runner job.
+ */
+type RunnerJobId = string;
+/**
+ * Stable identity of a runner execution lease.
+ */
+type RunnerLeaseId = string;
+/**
+ * Stable identity of a registered runner.
+ */
+export type RunnerId = string;
+/**
+ * Stable identity of a human user in the control plane.
+ */
+type UserId = string;
+/**
+ * Stable identity of an organization.
+ */
+type OrganizationId = string;
+/**
  * The sandbox confinement backend reported by a runner.
  */
 export type SandboxBackend = ("seatbelt" | "bubblewrap" | "none") | "unknown";
@@ -115,29 +139,29 @@ export interface RunnerAttestationOutput {
  * Must not contain optional or map-typed fields for deterministic canonical serialization.
  */
 export interface RunnerAttestationStatement {
-  attempt_id: string;
+  attempt_id: RunnerAttemptId;
   attempt_number: number;
   ended_at: string;
   exit_code?: number | null;
   image_digest: string;
   input_manifest_hash: string;
-  job_id: string;
+  job_id: RunnerJobId;
   job_spec_hash: string;
   lease_generation: number;
-  lease_id: string;
+  lease_id: RunnerLeaseId;
   outputs: RunnerAttestationOutput[];
   result: string;
-  runner_id: string;
+  runner_id: RunnerId;
   started_at: string;
 }
 /**
  * Attestation submission from runner to control plane.
  */
 export interface RunnerAttestationSubmission {
-  attempt_id: string;
-  job_id: string;
-  lease_id: string;
-  runner_id: string;
+  attempt_id: RunnerAttemptId;
+  job_id: RunnerJobId;
+  lease_id: RunnerLeaseId;
+  runner_id: RunnerId;
   scheme: string;
   /**
    * Hex-encoded 64-byte Ed25519 signature.
@@ -154,11 +178,11 @@ export interface RunnerAttestationSubmission {
  */
 export interface JobCancellation {
   force?: boolean;
-  job_id: string;
-  lease_id?: string | null;
+  job_id: RunnerJobId;
+  lease_id?: RunnerLeaseId | null;
   reason: string;
   requested_at: string;
-  requested_by?: string | null;
+  requested_by?: UserId | null;
 }
 /**
  * Response to a job cancellation request.
@@ -166,12 +190,13 @@ export interface JobCancellation {
 export interface JobCancellationResponse {
   cancelled: boolean;
   current_state: string;
-  job_id: string;
+  job_id: RunnerJobId;
 }
 /**
  * Advertised capabilities of a runner.
  *
- * Note (M8 §4.2): Advertised capabilities are scheduling hints used to filter eligibility; security-relevant facts are verified cryptographically via attestation.
+ * Note (M8 §4.2): Advertised capabilities are scheduling hints used to filter eligibility;
+ * security-relevant facts are verified cryptographically via attestation.
  */
 export interface RunnerCapabilities {
   /**
@@ -206,10 +231,10 @@ export interface JobClaimRequest {
   arch: string;
   capabilities: RunnerCapabilities;
   max_jobs?: number | null;
-  organization_id: string;
+  organization_id: OrganizationId;
   os: string;
   region?: string | null;
-  runner_id: string;
+  runner_id: RunnerId;
   sandbox_backend: SandboxBackend;
 }
 /**
@@ -223,22 +248,22 @@ export interface JobClaimResponse {
  */
 export interface JobLease {
   acquired_at: string;
-  attempt_id: string;
+  attempt_id: RunnerAttemptId;
   attempt_number: number;
   budget_micro_usd?: number | null;
   data_classification: string;
   expires_at: string;
   generation: number;
   input_manifest_hash: string;
-  job_id: string;
+  job_id: RunnerJobId;
   job_spec: JobSpec;
   job_spec_hash: string;
-  lease_id: string;
+  lease_id: RunnerLeaseId;
   /**
    * Opaque, high-entropy lease secret token.
    */
   lease_token: string;
-  runner_id: string;
+  runner_id: RunnerId;
 }
 /**
  * Specification of a job to be executed by a runner.
@@ -294,9 +319,9 @@ export interface SandboxSpec {
  * Execution event streamed by a runner.
  */
 export interface JobExecutionEvent {
-  attempt_id: string;
+  attempt_id: RunnerAttemptId;
   kind: JobExecutionEventKind;
-  lease_id: string;
+  lease_id: RunnerLeaseId;
   sequence: number;
   timestamp: string;
 }
@@ -304,7 +329,7 @@ export interface JobExecutionEvent {
  * Live log chunk streamed from runner to control plane.
  */
 export interface LogChunk {
-  attempt_id: string;
+  attempt_id: RunnerAttemptId;
   body?: number[] | null;
   byte_length: number;
   object_key?: string | null;
@@ -317,7 +342,7 @@ export interface LogChunk {
  * Registered output uploaded by a runner.
  */
 export interface OutputRegistration {
-  attempt_id: string;
+  attempt_id: RunnerAttemptId;
   byte_length: number;
   classification: string;
   content_hash: string;
@@ -331,18 +356,18 @@ export interface OutputRegistration {
  * Heartbeat IS the lease renewal mechanism (M8 §4.4).
  */
 export interface RunnerHeartbeat {
-  attempt_id?: string | null;
+  attempt_id?: RunnerAttemptId | null;
   /**
    * Monotonic lease generation (must match current lease generation).
    */
   generation: number;
-  lease_id: string;
+  lease_id: RunnerLeaseId;
   /**
    * Plaintext lease token presented to authenticate the heartbeat.
    */
   lease_token: string;
   metrics?: RunnerMetrics | null;
-  runner_id: string;
+  runner_id: RunnerId;
   timestamp: string;
 }
 /**
@@ -359,7 +384,7 @@ export interface RunnerMetrics {
 export interface HeartbeatResponse {
   cancel_requested: boolean;
   expires_at: string;
-  lease_id: string;
+  lease_id: RunnerLeaseId;
   new_generation: number;
 }
 /**
@@ -376,11 +401,11 @@ export interface RunnerRegistration {
   last_seen_at?: string | null;
   max_concurrency?: number;
   name: string;
-  organization_id: string;
+  organization_id: OrganizationId;
   os: string;
   region?: string | null;
   registered_at?: string | null;
-  runner_id: string;
+  runner_id: RunnerId;
   sandbox_backend: SandboxBackend;
   status?: RunnerStatus & string;
   tags?: string[];

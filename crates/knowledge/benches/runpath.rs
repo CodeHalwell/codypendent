@@ -116,7 +116,7 @@ async fn seed_graph(pool: &SqlitePool, repository: RepositoryId, count: usize, m
         .collect::<Vec<_>>()
         .join(", ");
         let sql = format!("{COLUMNS}{values}");
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
         for offset in 0..rows {
             let index = written + offset;
             if index < modules {

@@ -6,12 +6,14 @@
       "properties": {
         "major": {
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         },
         "minor": {
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -58,9 +60,9 @@
     }
   },
   "required": [
-    "min_compatible_version",
     "negotiated_version",
-    "server_version"
+    "server_version",
+    "min_compatible_version"
   ],
   "title": "ProtocolHandshakeResponse",
   "type": "object"

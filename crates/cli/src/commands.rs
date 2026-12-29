@@ -11,10 +11,10 @@ use base64::Engine as _;
 use codypendent_daemon::policy::{ApprovalAction, MergedPolicy, PolicyEngine};
 use codypendent_integrations::mcp::{load_mcp_config, McpConfig};
 use codypendent_knowledge::{
-    db as knowledge_db, install_package, is_retrievable_status, local_user_scope, plan_publication,
-    publications, register_builtins, retrieve, user_skills_root, DocumentStore, HashingEmbedder,
-    Publication, PublishTarget as KnowledgePublishTarget, Registry, RetrievalConfig,
-    RetrievalIndexes, RetrievalQuery, RiskClass, Scope,
+    db as knowledge_db, install_package, is_retrievable_status, local_user_scope, publications,
+    register_builtins, retrieve, user_skills_root, DocumentStore, HashingEmbedder, Publication,
+    PublishTarget as KnowledgePublishTarget, Registry, RetrievalConfig, RetrievalIndexes,
+    RetrievalQuery, RiskClass, Scope,
 };
 use codypendent_protocol::discovery::{RuntimePaths, RuntimeProduct};
 use codypendent_protocol::{
@@ -38,11 +38,15 @@ pub(crate) enum EnsureOutcome {
 }
 
 /// Spawn the daemon (`codypendent __daemon`, this binary itself) detached if
-/// nothing answers Ping yet, then wait for the socket to come up (5 second
-/// budget). No I/O beyond the daemon's own log file — callers decide how (or
-/// whether) to report the outcome.
+/// nothing answers Ping yet. Allow the same recovery time as the desktop.
+/// Callers decide how to report the outcome.
 pub(crate) async fn ensure_daemon(paths: &RuntimePaths) -> anyhow::Result<EnsureOutcome> {
-    if client::ping(&paths.socket_path).await {
+    // A connected socket can be recovering its database. Do not start a
+    // competing daemon if that peer is still handling the initial ping.
+    if tokio::time::timeout(START_BUDGET, client::ping(&paths.socket_path))
+        .await
+        .context("existing daemon did not respond before the startup deadline")?
+    {
         return Ok(EnsureOutcome::AlreadyRunning);
     }
     paths.ensure_directories()?;
@@ -66,26 +70,51 @@ pub(crate) async fn ensure_daemon(paths: &RuntimePaths) -> anyhow::Result<Ensure
         // New process group: the daemon must not die with this CLI's terminal.
         command.process_group(0);
     }
-    let child = command
+    let mut child = command
         .spawn()
         .with_context(|| format!("failed to spawn {}", invocation.program.display()))?;
 
-    for attempt in 0..50 {
-        if client::ping(&paths.socket_path).await {
-            return Ok(EnsureOutcome::Started { pid: child.id() });
+    let ready = wait_for_daemon(&paths.socket_path, &mut child);
+    tokio::pin!(ready);
+    tokio::select! {
+        biased;
+        result = &mut ready => result,
+        _ = tokio::time::sleep(Duration::from_millis(500)) => {
+            eprintln!("starting the codypendent daemon…");
+            ready.await
         }
-        // Half a second of silence is where "is it hung?" begins. One stderr
-        // line (stderr, so `--jsonl` stdout stays pure) covers the whole
-        // first-invocation wait, which can take the full five seconds.
-        if attempt == 4 {
-            eprintln!("starting the codypendent daemon\u{2026}");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    anyhow::bail!(
-        "daemon did not become ready within 5 seconds; check {}",
-        log_path.display()
-    )
+    .with_context(|| format!("daemon startup failed; check {}", log_path.display()))
+}
+
+const START_BUDGET: Duration = Duration::from_secs(90);
+
+async fn wait_for_daemon(
+    socket: &Path,
+    child: &mut std::process::Child,
+) -> anyhow::Result<EnsureOutcome> {
+    let poll = Duration::from_millis(100);
+    let ready = async {
+        // Keep a pending ping alive without filling the accept queue with
+        // abandoned connections while the daemon finishes recovery.
+        while !client::ping(socket).await {
+            tokio::time::sleep(poll).await;
+        }
+    };
+    let pid = child.id();
+    let exited = async {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok::<_, std::io::Error>(status);
+            }
+            tokio::time::sleep(poll).await;
+        }
+    };
+    tokio::select! {
+        _ = ready => Ok(EnsureOutcome::Started { pid }),
+        result = exited => anyhow::bail!("daemon exited with {} before the workspace was ready", result?),
+        _ = tokio::time::sleep(START_BUDGET) => anyhow::bail!("daemon did not become ready within {} seconds", START_BUDGET.as_secs()),
+    }
 }
 
 /// A reply whose variant the calling command cannot use. Names only the
@@ -161,7 +190,7 @@ pub(crate) async fn connect_running_daemon(paths: &RuntimePaths) -> anyhow::Resu
 }
 
 /// `codypendent daemon start`: spawn the daemon (`codypendent __daemon`, this
-/// binary) detached, then wait for the socket to answer Ping (5 second budget).
+/// binary) detached, then wait for the socket to answer Ping (90 second budget).
 pub async fn start(paths: &RuntimePaths) -> anyhow::Result<()> {
     match ensure_daemon(paths).await? {
         EnsureOutcome::AlreadyRunning => println!("daemon already running"),
@@ -431,6 +460,16 @@ fn daemon_command(invocation: &DaemonInvocation) -> std::process::Command {
 
 // --- STEP 1.13: headless JSONL client ---------------------------------------
 
+fn known_run_model(paths: &RuntimePaths, id: &str) -> bool {
+    // Virtual routes live in routing.toml. Their availability and policy
+    // checks belong to the daemon, just as they do for the TUI.
+    matches!(
+        id,
+        codypendent_protocol::HOSTED_AUTO_MODEL_ID | codypendent_protocol::HOSTED_CRITIQUE_MODEL_ID
+    ) || codypendent_runtime::models::load_models(&paths.data_dir.join("models.toml"))
+        .is_ok_and(|models| models.iter().any(|config| config.id.0 == id))
+}
+
 /// `codypendent run --objective "..." [--mode build] [--repo PATH] --jsonl`.
 ///
 /// Ensures a daemon is running, creates a session, starts one run in it, and
@@ -474,10 +513,7 @@ pub async fn run(
     // fails fast with the same list a user would check by hand — not a
     // StartRun round trip followed by an opaque daemon-side resolution error.
     if let Some(id) = &model {
-        let configured =
-            codypendent_runtime::models::load_models(&paths.data_dir.join("models.toml"))
-                .unwrap_or_default();
-        if !configured.iter().any(|c| c.id.0 == *id) {
+        if !known_run_model(paths, id) {
             anyhow::bail!(
                 "--model `{id}` is not configured; see `codypendent models list` for the \
                  configured ids"
@@ -1154,18 +1190,8 @@ pub enum PublishTargetKind {
 /// `codypendent docs publish <DOCUMENT> --target <T>` (Phase 4 STEP 4.4,
 /// closing the deferred "executing a `PublishPlan`" roadmap item).
 ///
-/// Opens the daemon's database directly (the CLI projection seam — the same
-/// read-only pattern the TUI's Docs view and `index rebuild` use) to load the
-/// document and compute the exact deterministic plan the daemon itself will
-/// compute, so the target/changed-files/Git-action preview printed here is
-/// never a guess (STEP 4.4.2). After confirming (or `--yes`), ensures a
-/// daemon, sends `PublishDocument` — which durably parks an approval and
-/// replies with the parked plan the daemon computed independently — then
-/// immediately resolves that approval with the confirmed decision over the
-/// SAME connection (this CLI invocation is the human approver). A rejection
-/// performs no write. On approval the daemon executes in the background, so
-/// this polls the publication history briefly for the resulting commit before
-/// reporting the outcome.
+/// Use the locally stored title to fill in target defaults. Confirm the
+/// actual parked plan, including its checkout, revision and content digest.
 pub async fn docs_publish(
     paths: &RuntimePaths,
     document_id: DocumentId,
@@ -1188,41 +1214,30 @@ pub async fn docs_publish(
         .ok_or_else(|| anyhow::anyhow!("no document {document_id}"))?;
 
     let resolved_target = resolve_publish_target(target, &doc.title, path, branch, title);
-    let plan = plan_publication(&doc, resolved_target.clone());
-
+    let existing = publications(&pool, document_id).await?.len();
+    ensure_daemon(paths).await?;
+    let mut conn = connect_running_daemon(paths).await?;
+    let parked =
+        request_publication(&mut conn, document_id, to_wire_target(&resolved_target)).await?;
+    let approval_id = parked.approval_id;
     println!("Publish plan for \"{}\" ({document_id}):", doc.title);
-    println!("  target: {}", describe_publish_target(&resolved_target));
-    println!("  changed files:");
-    for file in &plan.changed_files {
-        println!("    {file}");
+    println!("  target: {}", parked.target_description);
+    for file in &parked.changed_files {
+        println!("  change: {file}");
     }
-    println!("  git action: {}", plan.git_action);
-
-    let approved = confirm("Publish?", yes)?;
-
-    let decision = if approved {
+    println!("  git action: {}", parked.git_action);
+    let approved = confirm("Publish?", yes);
+    let decision = if matches!(approved, Ok(true)) {
         ApprovalDecision::Approve
     } else {
         ApprovalDecision::Reject
     };
-
-    ensure_daemon(paths).await?;
-    let mut conn = connect_running_daemon(paths).await?;
-    let approval_id = docs_publish_over_connection(
-        &mut conn,
-        document_id,
-        to_wire_target(&resolved_target),
-        decision,
-    )
-    .await?;
-    println!("Parked approval {approval_id}.");
-
-    if !approved {
-        println!("Publish rejected; nothing was written.");
+    resolve_publication(&mut conn, approval_id, decision).await?;
+    if !approved? {
+        println!("Publish rejected. Nothing was written.");
         return Ok(());
     }
 
-    let existing = publications(&pool, document_id).await?.len();
     match wait_for_publish_outcome(&pool, document_id, approval_id, existing).await {
         PublishOutcome::Published(publication) => println!(
             "Published \"{}\" ({document_id}) -> commit {}",
@@ -1263,24 +1278,55 @@ pub async fn docs_publish_over_connection(
     target: codypendent_protocol::document::PublishTarget,
     decision: ApprovalDecision,
 ) -> anyhow::Result<codypendent_protocol::ApprovalId> {
+    let parked = request_publication(conn, document_id, target).await?;
+    resolve_publication(conn, parked.approval_id, decision).await
+}
+
+async fn request_publication(
+    conn: &mut Connection,
+    document_id: DocumentId,
+    target: codypendent_protocol::document::PublishTarget,
+) -> anyhow::Result<codypendent_daemon::documents::PublishParked> {
     conn.handshake("codypendent", env!("CARGO_PKG_VERSION"), None)
         .await?;
     bind_control_role(conn).await?;
 
     let reply = conn
         .send_command(CommandBody::PublishDocument {
+            repository: Some(
+                crate::repo_anchor::anchor_repository_path(&std::env::current_dir()?)
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             document_id,
             target,
         })
         .await?;
-    let approval_id = match reply.payload {
-        Payload::DocumentPublishRequested { approval_id, .. } => approval_id,
+    match reply.payload {
+        Payload::DocumentPublishRequested {
+            approval_id,
+            target,
+            changed_files,
+            git_action,
+            ..
+        } => Ok(codypendent_daemon::documents::PublishParked {
+            approval_id,
+            target_description: target,
+            changed_files,
+            git_action,
+        }),
         Payload::CommandRejected(error) => {
             anyhow::bail!("publish rejected: {} ({})", error.message, error.code)
         }
-        other => return Err(unexpected_reply("PublishDocument", other)),
-    };
+        other => Err(unexpected_reply("PublishDocument", other)),
+    }
+}
 
+async fn resolve_publication(
+    conn: &mut Connection,
+    approval_id: codypendent_protocol::ApprovalId,
+    decision: ApprovalDecision,
+) -> anyhow::Result<codypendent_protocol::ApprovalId> {
     let reply = conn
         .send_command(CommandBody::ResolveApproval {
             approval_id,
@@ -1328,24 +1374,6 @@ fn resolve_publish_target(
                 title,
             }
         }
-    }
-}
-
-/// A short human description of a target, matching the daemon seam's own
-/// `describe_target` (kept independent — the CLI's is a client-side preview
-/// computed from the SAME plan function, not a value the daemon returns until
-/// after `PublishDocument` is sent).
-fn describe_publish_target(target: &KnowledgePublishTarget) -> String {
-    match target {
-        KnowledgePublishTarget::RepositoryFile { path } => format!("repository file {path}"),
-        KnowledgePublishTarget::DocsBranchCommit { branch, path } => {
-            format!("docs-branch commit {path} on {branch}")
-        }
-        KnowledgePublishTarget::DocumentationPr {
-            branch,
-            path,
-            title,
-        } => format!("documentation PR \"{title}\" ({path} on {branch})"),
     }
 }
 
@@ -2079,6 +2107,35 @@ pub async fn eval_run(
                  exercises the candidate policy"
             );
         }
+        let reference = format!("{kind}/{name}/{version}");
+        anyhow::ensure!(
+            codypendent_eval::evidence::digest(&cases)
+                == codypendent_eval::evidence::digest(&codypendent_eval::evidence::core()),
+            "core cases differ from this binary"
+        );
+        match kind.as_str() {
+            "router" => anyhow::ensure!(
+                crate::eval::resolve_named_policy(&name)?.registry_key() == reference,
+                "requested policy version is not loaded"
+            ),
+            "model-profile" => {
+                anyhow::ensure!(
+                    policy.is_none(),
+                    "a model candidate cannot also use a routing override"
+                );
+                let versions: Vec<i64> = sqlx::query_scalar(
+                    "SELECT execution_version FROM model_profiles WHERE model_id=?",
+                )
+                .bind(&name)
+                .fetch_all(&pool)
+                .await?;
+                anyhow::ensure!(
+                    versions == [version],
+                    "model profile version missing or ambiguous"
+                );
+            }
+            _ => anyhow::bail!("this runner cannot exercise a versioned {kind} candidate"),
+        }
         Some((pool, candidate_id.to_string(), kind, name, version))
     } else {
         None
@@ -2102,39 +2159,67 @@ pub async fn eval_run(
     // rather than letting some cases run unrouted. `None` when `--policy` is
     // absent — the unchanged path every existing test/CI job exercises.
     let routed = match policy.as_deref() {
+        None if promotion_target
+            .as_ref()
+            .is_some_and(|t| t.2 == "model-profile") =>
+        {
+            let name = &promotion_target.as_ref().unwrap().3;
+            Some(
+                cases
+                    .iter()
+                    .map(|case| (case.id.clone(), codypendent_protocol::ModelId(name.clone())))
+                    .collect(),
+            )
+        }
         Some(name) => Some(crate::eval::route_cases(paths, &cases, name).await?),
         None => None,
     };
 
-    let fixture_root = crate::eval::fixture_root(&suite_dir, "tiny-crate")?;
+    let fixture_root = if cases
+        .iter()
+        .all(|case| crate::eval::is_quality_fixture(&case.repository_revision))
+    {
+        suite_dir.clone()
+    } else {
+        crate::eval::fixture_root(&suite_dir, "tiny-crate")?
+    };
     // The SAME `routed` result pins each case's `StartRun.model` below AND
     // feeds the report's `routed_model` field — one source of truth, so the
     // report can never misattribute which model ran (see `crate::eval`'s
     // module doc).
-    let suite_report =
-        crate::eval::run_suite(paths, &cases, &fixture_root, routed.as_deref()).await?;
-
-    // Only an explicitly bound run becomes durable promotion evidence. An
-    // ordinary eval still writes its requested report file, but it cannot be
-    // consumed by a later, unrelated promotion candidate.
-    if let Some((pool, candidate_id, kind, name, version)) = promotion_target {
-        sqlx::query(
-            "INSERT INTO eval_suite_reports \
-             (id, candidate_id, artifact_kind, artifact_name, artifact_version, suite, \
-              routing_policy, report_json, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+    let reference = promotion_target
+        .as_ref()
+        .map(|(_, id, kind, name, version)| format!("{id}:{kind}/{name}/{version}"));
+    let mut suite_report = crate::eval::run_bound_suite(
+        paths,
+        &cases,
+        &fixture_root,
+        routed.as_deref(),
+        reference.as_deref(),
+    )
+    .await?;
+    if let Some((pool, candidate_id, _, _, _)) = promotion_target {
+        for case in &mut suite_report.results {
+            let receipt = case.evidence.as_mut().context("missing eval receipt")?;
+            let (digest,serving):(Option<String>,Option<String>)=sqlx::query_as(
+                "SELECT settings_digest,(SELECT serving_model FROM model_attempts a WHERE a.run_id=o.run_id
+                    AND a.serving_model IS NOT NULL ORDER BY request_no DESC LIMIT 1)
+                 FROM execution_observations o WHERE run_id=? AND attempt=0 AND node_id=''")
+                .bind(&receipt.run_id).fetch_one(&pool).await?;
+            receipt.settings_digest = digest;
+            receipt.serving_model = serving;
+        }
+        promotion_command(
+            paths,
+            CommandBody::SubmitEvalEvidence {
+                candidate_id,
+                suite: suite.to_string(),
+                routing_policy: policy.clone().unwrap_or_else(|| "daemon-default".into()),
+                report_json: serde_json::to_string(&suite_report)?,
+            },
+            "submit-eval-evidence",
         )
-        .bind(codypendent_protocol::MessageId::new().to_string())
-        .bind(candidate_id)
-        .bind(kind)
-        .bind(name)
-        .bind(version)
-        .bind(suite)
-        .bind(policy.as_deref().unwrap_or("daemon-default"))
-        .bind(serde_json::to_string(&suite_report)?)
-        .execute(&pool)
-        .await
-        .context("persisting candidate-bound eval suite evidence for promotion")?;
+        .await?;
     }
 
     let json = crate::eval::report_json_with_routing(&suite_report, routed.as_deref())?;
@@ -6166,6 +6251,15 @@ mod routing_command_tests {
         (dir, paths)
     }
 
+    #[test]
+    fn run_accepts_virtual_hosted_routes_but_rejects_unknown_profiles() {
+        let (_dir, paths) = temp_paths();
+        assert!(known_run_model(&paths, "hosted-auto"));
+        assert!(known_run_model(&paths, "hosted-critique"));
+        assert!(!known_run_model(&paths, "hosted-autoo"));
+        assert!(!known_run_model(&paths, "unregistered"));
+    }
+
     /// Re-adding an id keeps a hand-set `api_key_env` and context window ONLY
     /// while the entry still names the same endpoint. Repointing a reusable id
     /// at another provider must not carry the old provider's credential
@@ -6748,6 +6842,20 @@ mod daemon_status_render_tests {
 mod daemon_restart_tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn startup_detects_an_early_child_exit_even_with_a_silent_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("starting.sock");
+        let _listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let mut child = std::process::Command::new("false").spawn().unwrap();
+        let error =
+            tokio::time::timeout(Duration::from_secs(3), wait_for_daemon(&path, &mut child))
+                .await
+                .unwrap()
+                .unwrap_err();
+        assert!(error.to_string().contains("daemon exited"));
+    }
 
     fn test_paths() -> RuntimePaths {
         RuntimePaths::from_data_dir(std::env::temp_dir().join("cp-restart-composition-test"))

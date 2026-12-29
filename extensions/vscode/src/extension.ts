@@ -26,7 +26,7 @@ import { createHash } from "node:crypto";
 import * as vscode from "vscode";
 
 import { DaemonClient, type ConnectionStatus } from "./client.js";
-import { registerEditorActions } from "./editor-actions.js";
+import { activeWorkspaceRoot, registerEditorActions } from "./editor-actions.js";
 import { parseHandoff, validateHandoff, workspaceMatches, type SessionHandoff } from "./handoff.js";
 import {
   applyUnifiedPatch,
@@ -459,7 +459,7 @@ export function activate(context: vscode.ExtensionContext): void {
     client = nextClient;
     attachedSessionId = sessionId;
     attachedSocketPath = socketPath;
-    attachedRepository = handoff?.repository ?? attachedRepository;
+    attachedRepository = handoff?.repository;
     // A new attach is a new projection: forget which ids were already
     // announced so the fresh catch-up can speak for itself.
     notifier.reset();
@@ -989,9 +989,22 @@ function handleEvent(
         detail: `${body.dimension.type} ${body.used}/${body.limit}`,
       });
       break;
-    case "NoteAppended":
-      post({ kind: "event", sequence: event.sequence, label: "note", detail: body.text });
+    case "NoteAppended": {
+      // The disposition describes completion. Only a run-scoped system
+      // verification result can describe checks against the final changes.
+      const checked = event.actor.type === "System" && body.run_id && (
+        body.text === "Build checks passed on the final changes." ||
+        body.text === "Build verification blocked. A check was declined or unavailable." ||
+        body.text === "Build unverified. No complete passing evidence for the final changes." ||
+        body.text === "Build verification failed. A check failed or timed out, or supplied tests changed."
+      );
+      post({
+        kind: "event", sequence: event.sequence,
+        label: checked ? `build checks · ${body.run_id?.slice(0, 8)}` : "note",
+        detail: body.text,
+      });
       break;
+    }
     case "SessionCreated":
       post({ kind: "event", sequence: event.sequence, label: "session", detail: body.title });
       break;
@@ -1124,5 +1137,5 @@ function isUuid(value: string): boolean {
  * daemon's own startup directory (issue #6 item 1). Undefined outside a folder.
  */
 function workspaceRepo(): string | undefined {
-  return attachedRepository ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  return attachedRepository ?? activeWorkspaceRoot();
 }

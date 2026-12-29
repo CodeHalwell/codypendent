@@ -12,6 +12,10 @@ export type DataClassification = "public" | "internal" | "confidential" | "secre
  */
 export type PublicationClass =
   "private-local" | "metadata-shared" | "content-shared" | "organization-knowledge" | "public-marketplace" | "unknown";
+/**
+ * A 64-character lowercase hexadecimal SHA-256 digest.
+ */
+type Sha256Digest = string;
 
 export interface PolicyCatalog {
   data_classification: DataClassification;
@@ -53,12 +57,13 @@ export interface PolicyRestrictions {
   denied_regions?: string[];
 }
 /**
- * Narrowed policy snapshot delivered from control plane to daemon. The local daemon uses this strictly as narrowing inputs (`local.strictest(remote)`).
+ * Narrowed policy snapshot delivered from control plane to daemon.
+ * The local daemon uses this strictly as narrowing inputs (`local.strictest(remote)`).
  */
 export interface PolicySnapshot {
   max_classification: DataClassification;
   max_publication_class: PublicationClass;
-  payload_hash: string;
+  payload_hash: Sha256Digest;
   policy_version: number;
   received_at: string;
   restrictions: PolicyRestrictions;

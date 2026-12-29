@@ -1,6 +1,6 @@
-// Measurement only: the cost of catch-up replay after a reconnect, which
+// Bound the cost of catch-up replay after a reconnect, which
 // arrives as one frame per event and is entirely duplicates.
-import { describe, it } from "vitest";
+import { describe, it, expect } from "vitest";
 import { initialState, reduce, type DaemonState } from "../src/daemonState.js";
 
 function eventFrame(sequence: number) {
@@ -29,7 +29,10 @@ describe("reconnect catch-up replay", () => {
       const t0 = performance.now();
       for (let i = 1; i <= n; i++) state = reduce(state, eventFrame(i));
       const ms = performance.now() - t0;
-      console.log(`  history=${String(n).padStart(5)}  replay ${ms.toFixed(0).padStart(6)} ms  (${(ms / n).toFixed(3)} ms/event)`);
+      expect(ms / n).toBeLessThan(0.25);
+      console.log(
+        `  history=${String(n).padStart(5)}  replay ${ms.toFixed(0).padStart(6)} ms  (${(ms / n).toFixed(3)} ms/event)`,
+      );
     });
   }
 });

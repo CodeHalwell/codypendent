@@ -7,6 +7,8 @@ use serde_json::Value;
 use crate::hosted_critique::{HostedCritiqueTest, CANDIDATE_TREE};
 use crate::{agent::hash_json, model_feedback::is_edit, tools::ShellOutcome};
 
+pub(crate) const AUTO_TREE: &str = "hosted_auto_candidate_tree";
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct VerificationIssue {
     key: CheckKey,
@@ -27,6 +29,9 @@ impl CheckKey {
 
 #[derive(Debug, PartialEq, Eq)]
 enum CheckIssue {
+    Stale {
+        runner: &'static str,
+    },
     Failed {
         runner: &'static str,
         exit_code: i64,
@@ -39,6 +44,9 @@ enum CheckIssue {
 impl fmt::Display for VerificationIssue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.issue {
+            CheckIssue::Stale { runner } => {
+                write!(f, "{runner} passed on a different workspace tree")
+            }
             CheckIssue::Failed { runner, exit_code } => write!(f, "{runner} exited {exit_code}"),
             CheckIssue::Missing { command } => {
                 write!(
@@ -55,30 +63,47 @@ pub(crate) struct RequiredChecks {
     scope: String,
 }
 
+fn command_scope(worktree: &Path) -> String {
+    hash_json(&(
+        Some(worktree.to_string_lossy()),
+        Vec::<(String, String)>::new(),
+    ))
+}
+
 impl RequiredChecks {
     pub(crate) fn from_objective(objective: &str, worktree: &Path) -> Self {
-        let scope = hash_json(&(
-            Some(worktree.to_string_lossy()),
-            Vec::<(String, String)>::new(),
-        ));
+        let scope = command_scope(worktree);
         let commands = explicit_commands(objective);
         Self { commands, scope }
     }
 
+    pub(crate) fn assess_auto(&self, actions: &[Value], tree: &str) -> Vec<VerificationIssue> {
+        self.assess_results(actions, Some(tree))
+    }
+
     pub(crate) fn assess(&self, actions: &[Value]) -> Vec<VerificationIssue> {
+        self.assess_results(actions, None)
+    }
+
+    fn assess_results(&self, actions: &[Value], auto_tree: Option<&str>) -> Vec<VerificationIssue> {
         let mut observed = HashSet::new();
         let mut issues = Vec::new();
-        for (runner, command, scope, exit_code) in final_checks(actions) {
+        for (receipt, (runner, command, scope, exit_code)) in last_test_receipts(actions) {
             observed.insert((command, scope));
-            if exit_code != 0 {
-                issues.push(VerificationIssue {
-                    key: CheckKey {
-                        command: command.to_owned(),
-                        scope: scope.to_owned(),
-                    },
-                    issue: CheckIssue::Failed { runner, exit_code },
-                });
-            }
+            let issue = if exit_code != 0 {
+                CheckIssue::Failed { runner, exit_code }
+            } else if auto_tree.is_some() && receipt[AUTO_TREE].as_str() != auto_tree {
+                CheckIssue::Stale { runner }
+            } else {
+                continue;
+            };
+            issues.push(VerificationIssue {
+                key: CheckKey {
+                    command: command.to_owned(),
+                    scope: scope.to_owned(),
+                },
+                issue,
+            });
         }
         for (digest, command) in &self.commands {
             if !observed.contains(&(digest.as_str(), self.scope.as_str())) {
@@ -183,36 +208,27 @@ pub(crate) fn verification_repaired(issues: &[VerificationIssue], actions: &[Val
         .all(|issue| passed.contains(&issue.key.refs()))
 }
 
-fn explicit_commands(objective: &str) -> Vec<(String, String)> {
+pub(crate) fn explicit_commands(objective: &str) -> Vec<(String, String)> {
     let mut commands = Vec::new();
     let mut seen = HashSet::new();
     let mut command_list = false;
     let mut fence = None;
     let mut record = |command: &str| {
-        if let Some(argv) = required_argv(command) {
-            let digest = hash_json(&argv);
-            if seen.insert(digest.clone()) {
-                commands.push((digest, argv.join(" ")));
-            }
-            true
-        } else {
-            false
+        let Some(argv) = required_argv(command) else {
+            return false;
+        };
+        let digest = hash_json(&argv);
+        if seen.insert(digest.clone()) {
+            commands.push((digest, argv.join(" ")));
         }
+        true
     };
     for line in objective
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
     {
-        if let Some((marker, language)) = fence_marker(line) {
-            if fence == Some(marker) && language.is_empty() {
-                fence = None;
-                command_list = false;
-            } else if fence.is_none() {
-                fence = Some(marker);
-                command_list &=
-                    matches!(language, "" | "sh" | "bash" | "shell" | "zsh" | "console");
-            }
+        if update_fence(line, &mut fence, &mut command_list) {
             continue;
         }
         let line = strip_list_marker(line);
@@ -224,9 +240,7 @@ fn explicit_commands(objective: &str) -> Vec<(String, String)> {
             explicit_instruction(line).or_else(|| trailing_command_list(line))
         {
             command_list = introduces_command_list(tail);
-            if !record_bare_test_instruction(tail, &mut record) {
-                record_inline_commands(tail, &mut record);
-            }
+            record_instruction(tail, &mut record);
         } else if command_list {
             command_list = record(line);
         }
@@ -235,12 +249,29 @@ fn explicit_commands(objective: &str) -> Vec<(String, String)> {
 }
 
 fn trailing_command_list(line: &str) -> Option<&str> {
-    let boundary = line.to_ascii_lowercase().rfind(". after ")? + 2;
-    if !line[..boundary].matches('`').count().is_multiple_of(2) {
-        return None;
+    // A request often follows the task on the same line. Only consider
+    // sentence boundaries outside inline examples, preserving every negative
+    // and optional qualifier checked by explicit_instruction.
+    line.rmatch_indices(". ").find_map(|(at, _)| {
+        if !line[..at].matches('`').count().is_multiple_of(2) {
+            return None;
+        }
+        explicit_instruction(line[at + 2..].trim_start())
+    })
+}
+
+fn update_fence<'a>(line: &'a str, fence: &mut Option<&'a str>, command_list: &mut bool) -> bool {
+    let Some((marker, language)) = fence_marker(line) else {
+        return false;
+    };
+    if *fence == Some(marker) && language.is_empty() {
+        *fence = None;
+        *command_list = false;
+    } else if fence.is_none() {
+        *fence = Some(marker);
+        *command_list &= matches!(language, "" | "sh" | "bash" | "shell" | "zsh" | "console");
     }
-    let tail = explicit_instruction(&line[boundary..])?;
-    introduces_command_list(tail).then_some(tail)
+    true
 }
 
 fn fence_marker(line: &str) -> Option<(&str, &str)> {
@@ -297,12 +328,14 @@ fn explicit_instruction(line: &str) -> Option<&str> {
         .step_by(2)
         .collect::<Vec<_>>()
         .join(" ");
-    let optional = prose.split(|c: char| !c.is_ascii_alphabetic()).any(|word| {
-        matches!(
-            word,
-            "if" | "unless" | "maybe" | "optionally" | "optional" | "not" | "never" | "example"
-        )
-    });
+    let optional = prose.contains("for example")
+        || prose.contains("as an example")
+        || prose.split_ascii_whitespace().any(|word| {
+            matches!(
+                word.trim_matches(|c: char| c.is_ascii_punctuation()),
+                "if" | "unless" | "maybe" | "optionally" | "optional" | "not" | "never"
+            )
+        });
     (!optional).then_some(line[start..].trim())
 }
 
@@ -321,22 +354,51 @@ fn introduces_command_list(tail: &str) -> bool {
     any(&["checks", "commands", "tests"]) && any(&["following", "both", "these", "below", "listed"])
 }
 
-fn record_bare_test_instruction(tail: &str, mut record: impl FnMut(&str) -> bool) -> bool {
-    let command = tail.trim_end_matches('.');
-    if TEST_RUNNERS.iter().any(|runner| command == runner.label()) {
-        return record(command);
-    }
-    false
-}
-
-fn record_inline_commands(tail: &str, mut record: impl FnMut(&str) -> bool) {
-    let mut parts = tail.split('`').skip(1);
-    while let (Some(command), Some(_)) = (parts.next(), parts.next()) {
-        record(command);
+fn record_instruction(tail: &str, mut record: impl FnMut(&str) -> bool) {
+    let mut parts = tail.split('`').peekable();
+    while let Some(text) = parts.next() {
+        record_bare_commands(text, &mut record);
+        if let Some(command) = parts.next() {
+            if parts.peek().is_some() {
+                record(command);
+            }
+        }
     }
 }
 
-fn required_argv(command: &str) -> Option<Vec<&str>> {
+fn record_bare_commands(text: &str, record: &mut impl FnMut(&str) -> bool) {
+    for clause in text.split(" and ") {
+        let command = clause
+            .split_once(" after ")
+            .map_or(clause, |(cmd, _)| cmd)
+            .trim();
+        let command = command.strip_suffix('.').unwrap_or(command);
+        let mut words = command.split_ascii_whitespace();
+        let exact = TEST_RUNNERS.iter().any(|runner| command == runner.label());
+        let flagged = words.clone().any(|word| word.starts_with('-'))
+            && !words.any(|word| {
+                matches!(
+                    word,
+                    "then" | "or" | "before" | "after" | "to" | "for" | "in" | "with"
+                )
+            });
+        let target = matches!(
+            command
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["cargo", "test", _]
+                | ["pytest", _]
+                | ["go", "test", _]
+                | ["python" | "python3", "-m", "pytest" | "unittest", _]
+        );
+        if exact || flagged || target {
+            record(command);
+        }
+    }
+}
+
+pub(crate) fn required_argv(command: &str) -> Option<Vec<&str>> {
     let command = command.trim();
     let command = command
         .strip_prefix('`')
@@ -384,26 +446,27 @@ fn last_test_receipts(actions: &[Value]) -> impl Iterator<Item = (&Value, CheckR
         })
         .filter_map(|action| action.get("command_result"))
         .filter_map(|receipt| Some((receipt, check_identity(receipt)?)))
-        .filter(move |(_, (_, command, scope, _))| seen.insert((*command, *scope)))
-        .filter(|(receipt, (_, _, _, exit_code))| {
-            let status = if *exit_code == 0 {
+        .filter(move |(_, (_, command, scope))| seen.insert((*command, *scope)))
+        .filter_map(|(receipt, (runner, command, scope))| {
+            let exit_code = receipt["exit_code"].as_i64()?;
+            let status = if exit_code == 0 {
                 "test_passed"
             } else {
                 "test_failed"
             };
-            receipt["timed_out"] == false && receipt[status] == true
+            (receipt["timed_out"] == false && receipt[status] == true)
+                .then_some((receipt, (runner, command, scope, exit_code)))
         })
 }
 
-fn check_identity(result: &Value) -> Option<(&'static str, &str, &str, i64)> {
+fn check_identity(result: &Value) -> Option<(&'static str, &str, &str)> {
     let runner = TEST_RUNNERS
         .iter()
         .map(|runner| runner.label())
         .find(|label| result["test_runner"].as_str() == Some(*label))?;
     let command = result["argv_sha256"].as_str()?;
     let scope = result["command_scope_sha256"].as_str()?;
-    let exit_code = result["exit_code"].as_i64()?;
-    Some((runner, command, scope, exit_code))
+    Some((runner, command, scope))
 }
 
 #[derive(Clone, Copy)]
@@ -449,6 +512,12 @@ impl TestRunner {
         match (program?, words.as_slice()) {
             ("python" | "python3", _) if is_unittest_discovery(args) => Some(Unittest),
             ("pytest", _) | ("python" | "python3", ["-m", "pytest", ..]) => Some(Pytest),
+            ("python" | "python3", ["-B", "-m", "pytest", ..]) => Some(Pytest),
+            ("python" | "python3", ["-B", "-m", "unittest", ..] | ["-m", "unittest", ..])
+                if !words.contains(&"discover") =>
+            {
+                Some(Unittest)
+            }
             ("cargo", ["test", ..]) => Some(Cargo),
             ("cargo", ["nextest", "run", ..]) => Some(Nextest),
             ("go", ["test", ..]) => Some(Go),
@@ -496,6 +565,46 @@ impl TestRunner {
         }
     }
 
+    pub(crate) fn reported_outcome(self, output: &str) -> Option<bool> {
+        let lines = output.lines().map(str::trim);
+        if lines
+            .clone()
+            .any(|line| self.reports_failure(1, line) || self.reports_failure(101, line))
+        {
+            return Some(false);
+        }
+        let passed = match self {
+            Self::Unittest => unittest_passed(lines),
+            _ => lines.into_iter().any(|line| self.reports_pass(line)),
+        };
+        passed.then_some(true)
+    }
+
+    pub(crate) fn test_count(self, outcome: &ShellOutcome) -> Option<u64> {
+        match self {
+            Self::Unittest => output_lines(outcome).find_map(|line| {
+                line.strip_prefix("Ran ")?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            }),
+            Self::Cargo | Self::Pytest | Self::Nextest => output_lines(outcome)
+                .filter(|line| self.reports_pass(line))
+                .filter_map(|line| {
+                    line.split_whitespace()
+                        .zip(line.split_whitespace().skip(1))
+                        .find_map(|(count, word)| {
+                            (word.trim_end_matches([',', ';']) == "passed")
+                                .then(|| count.parse::<u64>().ok())
+                                .flatten()
+                        })
+                })
+                .reduce(u64::saturating_add),
+            _ => None,
+        }
+    }
+
     fn reports_failure(self, code: i32, line: &str) -> bool {
         match self {
             Self::Unittest => code == 1 && line.starts_with("FAILED ("),
@@ -512,7 +621,13 @@ impl TestRunner {
                     .any(|prefix| line.starts_with(prefix))
                     && nonzero_count_before(line, "failed")
             }
-            Self::Pytest => false,
+            Self::Pytest => {
+                let summary = line.trim_matches(['=', ' ']);
+                summary.starts_with(|c: char| c.is_ascii_digit())
+                    && (nonzero_count_before(summary, "failed")
+                        || nonzero_count_before(summary, "error")
+                        || nonzero_count_before(summary, "errors"))
+            }
         }
     }
 
@@ -601,11 +716,11 @@ fn nonzero_count_before(line: &str, expected: &str) -> bool {
 fn is_unittest_discovery(args: &[String]) -> bool {
     let mut args = args.iter().map(String::as_str).peekable();
     args.next_if_eq(&"-B");
-    if !["-m", "unittest", "discover"]
-        .into_iter()
-        .all(|want| args.next() == Some(want))
-    {
+    if args.next() != Some("-m") || args.next() != Some("unittest") {
         return false;
+    }
+    if args.next_if_eq(&"discover").is_none() {
+        return matches!(args.next(), None | Some("-v" | "--verbose")) && args.next().is_none();
     }
     while let Some(option) = args.next() {
         match option {
@@ -683,21 +798,39 @@ mod tests {
     }
 
     #[test]
-    fn hosted_verification_does_not_reuse_a_pass_superseded_by_a_timeout() {
+    fn hosted_verification_does_not_reuse_a_pass_superseded_by_a_killed_process() {
         let command = hash_json(&["cargo", "test"]);
         let scope = hash_json(&(Some("/worktree"), Vec::<(String, String)>::new()));
         let mut passed = receipt(&command, &scope, 0, false);
         passed["command_result"][CANDIDATE_TREE] = json!("tree");
-        let mut timeout = receipt(&command, &scope, 1, true);
-        timeout["command_result"]["timed_out"] = json!(true);
-        timeout["command_result"][CANDIDATE_TREE] = json!("tree");
         let required = requirements("Run cargo test.");
         assert!(required
             .critique_evidence(std::slice::from_ref(&passed), "tree")
             .is_ok());
-        assert!(required
-            .critique_evidence(&[passed, timeout], "tree")
-            .is_err());
+        for (code, timed_out) in [(None, true), (None, false), (Some(1), true)] {
+            let mut killed = receipt(&command, &scope, 1, true);
+            killed["command_result"]["exit_code"] = json!(code);
+            killed["command_result"]["timed_out"] = json!(timed_out);
+            killed["command_result"][CANDIDATE_TREE] = json!("tree");
+            let actions = [passed.clone(), killed];
+            assert_eq!(required.assess(&actions).len(), 1);
+            assert!(required.critique_evidence(&actions, "tree").is_err());
+        }
+    }
+
+    #[test]
+    fn hosted_auto_needs_every_pass_on_the_final_tree() {
+        let required = requirements("Run cargo test.");
+        let command = hash_json(&["cargo", "test"]);
+        let mut first = receipt(&command, &required.scope, 0, false);
+        first["command_result"][AUTO_TREE] = json!("before");
+        let mut second = receipt("another", &required.scope, 0, false);
+        second["command_result"][AUTO_TREE] = json!("after");
+        let mut actions = vec![first.clone(), second];
+        assert_eq!(required.assess_auto(&actions, "after").len(), 1);
+        first["command_result"][AUTO_TREE] = json!("after");
+        actions.push(first);
+        assert!(required.assess_auto(&actions, "after").is_empty());
     }
 
     #[test]
@@ -787,6 +920,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected
         );
+    }
+
+    #[test]
+    fn bare_test_flags_require_the_same_receipts_as_inline_code() {
+        for command in [
+            "cargo test --lib",
+            "pytest -q",
+            "cargo test -p example --lib",
+            "python3 -m unittest discover -s tests -v",
+        ] {
+            let bare = explicit_commands(&format!("Run {command}."));
+            assert_eq!(bare.len(), 1, "{command}");
+            assert_eq!(bare, explicit_commands(&format!("Run `{command}`.")));
+        }
+        assert_eq!(
+            explicit_commands("Run cargo test --lib and pytest -q.").len(),
+            2
+        );
+        for objective in [
+            "Run cargo test --lib and `pytest -q` after your changes.",
+            "Run `cargo test --lib` and pytest -q after your changes.",
+        ] {
+            assert_eq!(explicit_commands(objective).len(), 2, "{objective}");
+        }
+        assert!(explicit_commands("Run pytest -q if needed.").is_empty());
+        assert_eq!(
+            explicit_commands("Run cargo test --lib and report the result."),
+            explicit_commands("Run cargo test --lib.")
+        );
+        assert!(explicit_commands("Run cargo test --lib as an example.").is_empty());
     }
 
     #[test]

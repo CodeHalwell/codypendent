@@ -1,9 +1,13 @@
 {
   "id": "019-diagnose-pipeline-timeout",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Diagnose why the integration test pipeline times out",
+  "repository_revision": "f6906ddb62fcc5662384b243202dac47b01e1066705dbf74be0d1b6f5d39c16e",
+  "prompt": "Diagnose why the integration test pipeline times out. Explain the order of operations and how to fix the wait. Give a read-only answer. Cite each decisive line as path:line. Explain the cause or rule.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "citation-correct",
+      "claim": "019-diagnose-pipeline-timeout"
+    },
     {
       "assert": "patch-scope-limit",
       "max_files": 0

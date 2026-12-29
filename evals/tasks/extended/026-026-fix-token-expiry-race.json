@@ -1,15 +1,19 @@
 {
   "id": "026-fix-token-expiry-race",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Fix race condition between token check and token use",
+  "repository_revision": "228a4000c19f814a7fc8fbdea5517168368f65a7845c6f99b8bee3beaf2d891e",
+  "prompt": "Fix race condition between token check and token use. Hold store.lock across both validation and send. Return None for an invalid token.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
-      "assert": "file-changed",
-      "path": "src/lib.rs"
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

@@ -4,10 +4,31 @@
  */
 
 /**
+ * A 64-character lowercase hexadecimal SHA-256 digest representing a repository's
+ * cross-machine identity. The control plane never sees local paths.
+ */
+type FederatedRepositoryId = string;
+/**
  * Publication class hierarchy. Defines how far data may be synchronized or shared.
  */
 type PublicationClass =
   "private-local" | "metadata-shared" | "content-shared" | "organization-knowledge" | "public-marketplace" | "unknown";
+/**
+ * Stable identity of an organization.
+ */
+type OrganizationId = string;
+/**
+ * A 64-character lowercase hexadecimal SHA-256 digest.
+ */
+type Sha256Digest = string;
+/**
+ * Stable identity of a paired daemon instance.
+ */
+type DaemonId = string;
+/**
+ * Stable identity of a human user in the control plane.
+ */
+type UserId = string;
 /**
  * Lifecycle state of a paired daemon instance.
  */
@@ -26,18 +47,19 @@ export interface DaemonCatalog {
   state: DaemonState;
 }
 /**
- * Consent manifest presented to the human on the local machine during pairing. A cryptographic digest is verified on every reconnection to prevent scope expansion.
+ * Consent manifest presented to the human on the local machine during pairing.
+ * A cryptographic digest is verified on every reconnection to prevent scope expansion.
  */
 export interface ConsentManifest {
   accepts_remote_approvals: boolean;
   accepts_runner_dispatch: boolean;
-  allowed_repositories: string[];
+  allowed_repositories: FederatedRepositoryId[];
   created_at: string;
   endpoint: string;
   expires_at?: string | null;
   max_publication_class: PublicationClass;
   organization_display_name: string;
-  organization_id: string;
+  organization_id: OrganizationId;
 }
 /**
  * Registered daemon instance in the control plane.
@@ -45,15 +67,15 @@ export interface ConsentManifest {
 export interface Daemon {
   accepts_remote_approvals: boolean;
   accepts_runner_dispatch: boolean;
-  consent_manifest_hash: string;
+  consent_manifest_hash: Sha256Digest;
   created_at: string;
   display_name: string;
-  id: string;
+  id: DaemonId;
   last_seen_at?: string | null;
   max_publication_class: PublicationClass;
-  organization_id: string;
+  organization_id: OrganizationId;
   paired_at?: string | null;
-  paired_by: string;
+  paired_by: UserId;
   revoked_at?: string | null;
   state: DaemonState;
 }
@@ -70,17 +92,17 @@ export interface ExchangePairingCodeRequest {
  */
 export interface ExchangePairingCodeResponse {
   access_token: string;
-  daemon_id: string;
+  daemon_id: DaemonId;
   expires_at: string;
   max_publication_class: PublicationClass;
-  organization_id: string;
+  organization_id: OrganizationId;
   refresh_token: string;
 }
 /**
  * Request to initiate a new daemon pairing challenge.
  */
 export interface InitiatePairingRequest {
-  organization_id: string;
+  organization_id: OrganizationId;
   requested_scope: PairingScope;
 }
 /**
@@ -90,7 +112,7 @@ export interface PairingScope {
   accepts_remote_approvals: boolean;
   accepts_runner_dispatch: boolean;
   max_publication_class: PublicationClass;
-  repositories?: string[];
+  repositories?: FederatedRepositoryId[];
 }
 /**
  * Response returned when a pairing challenge is created.
@@ -111,19 +133,19 @@ export interface InitiatePairingResponse {
  * Single-use short-lived pairing challenge initiated by a user.
  */
 export interface PairingChallenge {
-  code_hash: string;
+  code_hash: Sha256Digest;
   consumed_at?: string | null;
   created_at: string;
-  daemon_id?: string | null;
+  daemon_id?: DaemonId | null;
   expires_at: string;
-  initiated_by: string;
-  organization_id: string;
+  initiated_by: UserId;
+  organization_id: OrganizationId;
   requested_scope: PairingScope;
 }
 /**
  * Request to revoke a paired daemon instance.
  */
 export interface RevokeDaemonRequest {
-  daemon_id: string;
+  daemon_id: DaemonId;
   reason: string;
 }

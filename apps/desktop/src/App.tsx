@@ -1,3 +1,12 @@
+import { MessageSquareDashed, Plus } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import { requirePageKey } from "./components/workbench/pageKey.js";
+import { SubscriptionPanel, useCompanion } from "./components/Companion.js";
+import { ThreadStatus, useThreadStatus } from "./components/ThreadStatus.js";
+import { ActivityPreference, SessionActions } from "./components/SessionActions.js";
+import { RunPatchDialog, resolvePatchLink, type PatchLink } from "./components/RunPatchDialog.js";
+import { ReviewTurns } from "./components/workbench/ReviewRange.js";
+import { useContextShelf } from "./components/ContextShelf.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { QuestionOutcomeView, SessionId } from "./types.js";
 import { Navigation, NAV_GROUPS, type DesktopView } from "./components/Navigation.js";
@@ -14,7 +23,7 @@ import { StartupModelDiscovery } from "./components/StartupModelDiscovery.js";
 import { useStartupModelDiscovery } from "./useStartupModelDiscovery.js";
 import { modelLabel } from "./modelPresentation.js";
 import { PlanHandoff } from "./components/PlanHandoff.js";
-import { completedPlanHandoff } from "./planHandoff.js";
+import { completedReply } from "./planHandoff.js";
 import { createWorkflowLaunchMemory } from "./components/workflowInputs.js";
 import { Steering } from "./components/Steering.js";
 import { PromptQueue } from "./components/PromptQueue.js";
@@ -22,6 +31,20 @@ import { usePromptQueueActions } from "./usePromptQueueActions.js";
 import { ConfirmCancel, runAtStake } from "./components/ConfirmCancel.js";
 import { ConnectionBanner } from "./components/ConnectionBanner.js";
 import { ViewBar, viewLabel } from "./components/ViewBar.js";
+import { isTerminalShared, requestTerminal } from "./components/workbench/sharedTerminal.js";
+import { extensionCommands, expandCommand, useExtensions } from "./components/workbench/extensionLibrary.js";
+import { StudioSettings } from "./components/workbench/StudioSettings.js";
+import { Everywhere } from "./components/workbench/Everywhere.js";
+import { openFile } from "./components/workbench/openFile.js";
+import { useStudioKeys } from "./components/workbench/keyBindings.js";
+import { canCloseWorkbench } from "./components/workbench/editorGuard.js";
+import { ContextView, latestContextUsage } from "./components/ContextView.js";
+import { useChatWindow } from "./components/workbench/ChatWindow.js";
+import { usePanelActions } from "./components/workbench/PanelWindows.js";
+import { estimate, PinnedContext, usePins } from "./components/workbench/PinnedContext.js";
+import { Workbench, paneCommands, panes } from "./components/workbench/Workbench.js";
+import { useDesktopLayout, type Layout } from "./components/workbench/useDesktopLayout.js";
+import { AppIconProvider } from "./components/AppIcon.js";
 import { WorkspaceBar } from "./components/WorkspaceBar.js";
 import { preferredWorkspaceEditor } from "./components/WorkspaceLauncher.js";
 import { useNativeDesktopActions } from "./useNativeDesktopActions.js";
@@ -67,7 +90,7 @@ const AgentToolsView = React.lazy(() => import("./agui/AgentToolsView.js").then(
 const SkillsView = React.lazy(() => import("./components/SkillsView.js").then((module) => ({ default: module.SkillsView })));
 const MemoryView = React.lazy(() => import("./components/MemoryView.js").then((module) => ({ default: module.MemoryView })));
 const PluginsView = React.lazy(() => import("./components/PluginsView.js").then((module) => ({ default: module.PluginsView })));
-const ContextView = React.lazy(() => import("./components/ContextView.js").then((module) => ({ default: module.ContextView })));
+
 const BacktrackView = React.lazy(() => import("./components/BacktrackView.js").then((module) => ({ default: module.BacktrackView })));
 const RepoPicker = React.lazy(() => import("./components/RepoPicker.js").then((module) => ({ default: module.RepoPicker })));
 const CouncilBrowser = React.lazy(() => import("./components/CouncilBrowser.js").then((module) => ({ default: module.CouncilBrowser })));
@@ -230,15 +253,31 @@ export const App: React.FC<AppProps> = ({
     () => injectedKnowledge ?? makeKnowledge() ?? undefined,
   );
   const [currentView, setCurrentView] = useState<DesktopView>(initialView);
+  // Reopening the current page or chat should reveal it behind a maximised tool.
+  const [viewRequest, requestView] = useState(0);
   const [libraryQuery, setLibraryQuery] = useState("");
   const [libraryFocusRequest, setLibraryFocusRequest] = useState(0);
   const viewIdentity = useRef({ view: currentView });
   if (viewIdentity.current.view !== currentView) viewIdentity.current = { view: currentView };
+  const [settingsOpen, showSettings] = useState(false);
+  const [everywhere, searchEverywhere] = useState<"all" | "code">();
+  const [fileQuery, setFileQuery] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [repository, setRepository] = useState<RepositorySelection | null | undefined>(undefined);
+  const desktop = useDesktopLayout(repository && repository.path);
+  const { ide, pane, setPane, revealAgent } = desktop;
+  useEffect(() => { if (currentView !== "sessions") desktop.setZen(false); }, [currentView, desktop.setZen]);
+  const library = useExtensions();
+  const [iconPickerOpen, setIconPickerOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const sidebarToggleRef = useRef<HTMLButtonElement>(null);
   const [composerFocusRequested, setComposerFocusRequested] = useState(false);
-  const { sidebarVisible, toggleSidebar, closeSidebar, compact, appearance, setAppearance } = useWorkspacePreferences();
+  const preferences = useWorkspacePreferences();
+  const { appearance, setAppearance } = preferences;
+  const compact = ide || preferences.compact;
+  const sidebarVisible = ide ? desktop.navigation : preferences.sidebarVisible;
+  const toggleSidebar = ide ? desktop.toggleNavigation : preferences.toggleSidebar;
+  const closeSidebar = ide ? desktop.closeNavigation : preferences.closeSidebar;
   /**
    * Whether the operator has picked a view themselves yet.
    *
@@ -260,6 +299,7 @@ export const App: React.FC<AppProps> = ({
   const selectView = useCallback(
     (view: DesktopView) => {
       if (compact) closeSidebar();
+      requestView(value => value + 1);
       chosenView.current = true;
       setFocusDecision(null);
       // The history push happens here, not inside the `setCurrentView`
@@ -282,6 +322,19 @@ export const App: React.FC<AppProps> = ({
     },
     [currentView, compact, closeSidebar],
   );
+  const openPane = useCallback((next: Parameters<typeof setPane>[0]) => {
+    if (next === "tui" && !repository) {
+      selectView("repository");
+      return false;
+    }
+    if (ide && next !== null && currentView !== "sessions") selectView("sessions");
+    return setPane(next);
+  }, [ide, currentView, selectView, setPane, repository]);
+  useEffect(() => {
+    const showEditor = () => { if (ide) selectView("sessions"); };
+    window.addEventListener("cody-editor-blocked", showEditor);
+    return () => window.removeEventListener("cody-editor-blocked", showEditor);
+  }, [ide, selectView]);
   const searchAllChats = useCallback((query: string) => {
     setLibraryQuery(query);
     setLibraryFocusRequest((request) => request + 1);
@@ -302,6 +355,19 @@ export const App: React.FC<AppProps> = ({
   }, [currentView]);
   /** The "stop opening setup automatically" preference (see `Onboarding.tsx`). */
   const [skipOnboarding, setSkipOnboarding] = useState(onboardingSkipped);
+  /** The composer draft, lifted so a view round-trip cannot lose it. */
+  const [composerDraft, setComposerDraft] = useState("");
+  const draftRevision = useRef(0);
+  const modelRevision = useRef(0);
+  const liveDraft = useRef(composerDraft);
+  liveDraft.current = composerDraft;
+  const changeComposerDraft = useCallback((text: string) => { draftRevision.current++; liveDraft.current = text; setComposerDraft(text); }, []);
+  const acceptComposerDraft = useCallback((submittedDraft: string) => {
+    if (liveDraft.current === submittedDraft) { liveDraft.current = ""; setComposerDraft(""); }
+  }, []);
+  const [pendingProject, setPendingProject] = useState<RepositorySelection | null | undefined>(undefined);
+  const projectChange = useRef(false);
+  const [openingProject, setOpeningProject] = useState(false);
   const {
     state,
     reconnect,
@@ -327,7 +393,7 @@ export const App: React.FC<AppProps> = ({
     queryAnalytics,
     exportAnalytics,
     transport,
-  } = useDaemon(makeTransport, notify);
+  } = useDaemon(makeTransport, notify, { draft: composerDraft, accepted: acceptComposerDraft });
   const [workspaceStarting, setWorkspaceStarting] = useState(false);
   const connectionPresentation = useConnectionPresentation(state.status, workspaceStarting);
   const startWorkspace = useCallback(async () => {
@@ -392,12 +458,18 @@ export const App: React.FC<AppProps> = ({
   /**
    * The selected repository, and the configured council names.
    *
-   * Both are LOCAL configuration read through the shell, not daemon state, so
-   * they are held here rather than in the session store. `repository` starts as
+   * The native connection confirms the active checkout. `repository` starts as
    * `undefined` meaning "not asked yet" — distinct from `null`, which is the
    * real answer "no repository is selected"; the Council run panel says which.
    */
-  const [repository, setRepository] = useState<RepositorySelection | null | undefined>(undefined);
+  const repositoryRef = useRef(repository);
+  repositoryRef.current = repository;
+  const acceptRepository = useCallback((selection: RepositorySelection | null) => {
+    if (repositoryRef.current?.path !== selection?.path && !canCloseWorkbench()) {
+      throw new Error("Finish editing the open file before switching repositories.");
+    }
+    setRepository(selection);
+  }, []);
   const [councilNames, setCouncilNames] = useState<string[] | undefined>(undefined);
   const [councilDraft, setCouncilDraft] = useState(newCouncilDraft);
   const councilRun = useCouncilRun(transport?.runCouncil && ((name, objective, onProgress) =>
@@ -423,11 +495,6 @@ export const App: React.FC<AppProps> = ({
   const modelDiscoveryReady = !shellAvailable() || modelDiscovery.settled;
   const selectedModel = useRef<string | null>(null);
   const defaultsReadGeneration = useRef(0);
-  /** The composer draft, lifted so a view round-trip cannot lose it. */
-  const [composerDraft, setComposerDraft] = useState("");
-  const draftRevision = useRef(0);
-  const modelRevision = useRef(0);
-  const liveDraft = useRef(composerDraft);
   const [objectivePending, setObjectivePending] = useState(false);
   const pendingObjectives = useRef(0);
   const preparingPlan = useRef(false);
@@ -435,11 +502,6 @@ export const App: React.FC<AppProps> = ({
   const [preparedPlan, setPreparedPlan] = useState<string | null>(null);
   const [workflowLaunchMemory] = useState(createWorkflowLaunchMemory);
   const [planPreparationError, setPlanPreparationError] = useState<string | null>(null);
-  liveDraft.current = composerDraft;
-  const changeComposerDraft = useCallback((text: string) => { draftRevision.current++; liveDraft.current = text; setComposerDraft(text); }, []);
-  const acceptComposerDraft = useCallback((submittedDraft: string) => {
-    if (liveDraft.current === submittedDraft) { liveDraft.current = ""; setComposerDraft(""); }
-  }, []);
   const refreshRunDefaults = useCallback(async (stillWanted: () => boolean, onRead?: (defaults: RunDefaults) => void) => {
     const generation = ++defaultsReadGeneration.current;
     const defaults = await localConfigClient.runDefaults();
@@ -494,9 +556,27 @@ export const App: React.FC<AppProps> = ({
   const [pluginNotice, setPluginNotice] = useState<string | null>(null);
 
   const connected = state.status === "connected";
+  const projectReady = !openingProject && pendingProject === undefined &&
+    (state.info?.repository === undefined || (state.info.repository !== null && state.info.repository === repository?.path));
+  useEffect(() => {
+    const bound = state.info?.repository;
+    if (!connected || bound === undefined) return;
+    if (pendingProject !== undefined && (pendingProject?.path ?? null) !== bound) return;
+    setRepository(current => bound === null ? null : current?.path === bound ? current
+      : pendingProject?.path === bound ? pendingProject : { path: bound, name: bound.split(/[\\/]/).pop() ?? bound });
+    setPendingProject(undefined);
+  }, [connected, state.info, pendingProject]);
+  const [patchLink, setPatchLink] = useState<PatchLink>();
+  const transcriptRef = useRef(state.transcript);
+  transcriptRef.current = state.transcript;
+  useEffect(() => { setPatchLink(undefined); }, [state.activeSessionId, repository?.path, state.connectionEpoch]);
   const openSourceFile = useCallback(async (file: string, line?: number, runId?: string | null) => {
     if (!transport?.openWorkspace || !transport.workspaceTargets || !repository?.path) {
       throw new Error("Choose a repository in the desktop app before opening a source file.");
+    }
+    if (runId && file.startsWith("/")) {
+      const link = resolvePatchLink(transcriptRef.current, repository.path, runId, file, line);
+      if (link) { setPatchLink(link); return; }
     }
     const editors = (await transport.workspaceTargets()).filter((target) => target.kind === "editor");
     const preferred = preferredWorkspaceEditor();
@@ -547,7 +627,7 @@ export const App: React.FC<AppProps> = ({
    * whose run has just ended is exactly the point.
    */
   const canQueuePrompts =
-    connected &&
+    connected && projectReady &&
     state.attachingSessionId === null &&
     state.sessionAttachmentConfirmed &&
     state.activeSessionId !== null &&
@@ -574,14 +654,23 @@ export const App: React.FC<AppProps> = ({
     setShortcutsOpen(false);
     setPaletteOpen(true);
   }, [compact, closeSidebar]);
+  const findFile = useCallback((query: string) => {
+    if (!repository || !ide) return openPalette();
+    setPaletteOpen(false);
+    setShortcutsOpen(false);
+    if (openPane("files")) setFileQuery(query);
+  }, [repository, ide, openPane, openPalette]);
+  useEffect(() => { setFileQuery(null); }, [ide, repository?.path]);
   const selectSessionFromNav = useCallback(
     (id: SessionId) => {
       modelRecovery.cancel();
       setFocusDecision(null);
       setCurrentView("sessions");
+      requestView(value => value + 1);
+      revealAgent();
       void selectSession(id);
     },
-    [selectSession],
+    [selectSession, revealAgent],
   );
   const startNewChat = useCallback(() => {
     // The first send may still be loading the agent or checking the model
@@ -612,26 +701,26 @@ export const App: React.FC<AppProps> = ({
   );
   // An accepted local message explicitly returns to the latest turn. Incoming
   // output alone still leaves a reader in the history they chose to inspect.
-  const nativeSubmit = useRef(submit);
-  nativeSubmit.current = submit;
-  const attachedSession = useRef(state.activeSessionId);
-  attachedSession.current = state.activeSessionId;
+  const submitTarget = useMemo(() => ({ sessionId: state.activeSessionId, submit }),
+    [state.activeSessionId, state.connectionEpoch, submit]);
+  const currentTarget = useRef(submitTarget);
+  currentTarget.current = submitTarget;
   const [agentError, setAgentError] = useState<string | null>(null);
   const [agent] = useState(() => new DesktopAgent({ submit: async (text) => {
     if (preparingPlan.current) return false;
-    const session = attachedSession.current;
-    const send = nativeSubmit.current;
+    const target = currentTarget.current;
+    const finishedWaiting = () => currentTarget.current !== target || selectedModel.current !== null;
     pendingObjectives.current++;
     setObjectivePending(true);
     try {
-      if (shellAvailable() && !await modelDiscovery.waitForModel(() => selectedModel.current !== null)) return false;
-      if (attachedSession.current !== session || nativeSubmit.current !== send) return false;
-      return await send(text);
+      if (shellAvailable() && !await modelDiscovery.waitForModel(finishedWaiting)) return false;
+      if (currentTarget.current !== target) return false;
+      return await target.submit(text);
     } finally {
       pendingObjectives.current--;
       if (!pendingObjectives.current) setObjectivePending(false);
     }
-  }, sessionId: () => attachedSession.current }));
+  }, sessionId: () => currentTarget.current.sessionId }));
   useEffect(() => {
     if (connected) agent.observeNative();
     return () => agent.close();
@@ -639,9 +728,10 @@ export const App: React.FC<AppProps> = ({
   const previousAgentSession = useRef(state.activeSessionId);
   useEffect(() => {
     agent.changeSession(previousAgentSession.current, state.activeSessionId);
+    modelDiscovery.notifySelection();
     setAgentError(null);
     previousAgentSession.current = state.activeSessionId;
-  }, [agent, state.activeSessionId]);
+  }, [agent, state.activeSessionId, modelDiscovery.notifySelection]);
   const sendWithAgent = useCallback(async (objective: string): Promise<boolean> => {
     if (preparingPlan.current) return false;
     pendingObjectives.current++;
@@ -680,7 +770,30 @@ export const App: React.FC<AppProps> = ({
     },
   });
   const sendObjective = modelRecovery.submit;
-  const completedPlan = useMemo(() => completedPlanHandoff(state), [state]);
+  const pins = usePins(repository?.path ?? null, state.activeSessionId);
+  const ask = useCallback((text: string) => {
+    revealAgent();
+    changeComposerDraft([liveDraft.current, text].filter(Boolean).join("\n\n"));
+    selectView("sessions");
+    setComposerFocusRequested(true);
+  }, [changeComposerDraft, selectView, revealAgent]);
+  const context = useContextShelf({ repo:repository?.path, id:state.activeSessionId, draft:composerDraft,
+    change:changeComposerDraft, reveal:()=>ask(""), transport, sessions:state.sessions, open:openSourceFile });
+  usePanelActions(repository?.path ?? null, ask, openPane, state.isRunning, state.activeRunId);
+  useChatWindow({
+    repository: repository?.path ?? null,
+    sessionId: connected && !state.attachingSessionId && state.sessionAttachmentConfirmed ? state.activeSessionId : null,
+    title: state.activeSessionTitle ?? "New chat", transcript: state.transcript, running: state.isRunning, ask,
+  });
+  const reply = useMemo(() => completedReply(state), [state]);
+  const completedPlan = reply?.plan ?? null;
+  const feedback = reply?.feedbackItemId && !objectivePending && !modelRecovery.status ? {
+    itemId: reply.feedbackItemId,
+    rate: (rating: "good" | "bad") => {
+      if (!submitTarget.sessionId || currentTarget.current !== submitTarget || pendingObjectives.current || preparingPlan.current) return;
+      void submit(`feedback: ${rating}`, submitTarget.sessionId);
+    },
+  } : undefined;
   useEffect(() => { setPlanPreparationError(null); }, [completedPlan?.runId, state.activeSessionId]);
   const planBoundary = useMemo(() => ({}), [state.connectionEpoch, state.status, state.activeSessionId,
     state.attachingSessionId, state.sessionAttachmentConfirmed, repository?.path, viewIdentity.current]);
@@ -739,9 +852,16 @@ export const App: React.FC<AppProps> = ({
   };
   const desktopTools = useDesktopTools(connected, state.sessionAttachmentConfirmed ? state.activeSessionId : null, desktopContext, {
     context: () => desktopContext,
-    navigate: (view) => {
+    terminal: (request, signal) => {
+      if (!repository || !isTerminalShared(repository.path)) throw new Error("Open Terminal and enable sharing for this repository first.");
+      if (String(desktopContext.mode).toLowerCase() !== "build" && request.action !== "read") throw new Error("Terminal input requires Build mode.");
+      openPane("terminal");
+      return requestTerminal(repository.path, request, signal);
+    },
+    navigate: (view, tool) => {
       if (!NAV_GROUPS.some((group) => group.views.some(([candidate]) => candidate === view))) throw new Error("Unknown workspace page.");
       selectView(view as DesktopView);
+      if (tool) setPane(tool);
     },
     focusComposer: () => { selectView("sessions"); setComposerFocusRequested(true); },
     draft: () => liveDraft.current,
@@ -767,8 +887,12 @@ export const App: React.FC<AppProps> = ({
   useEffect(() => { agent.setState(desktopContext); }, [agent, currentView, appearance, repository?.path, state.activeSessionId, state.activeSessionTitle, state.activeRunId, runDefaultsLabel, composerDraft.length]);
   /** A failure card's Retry: the same objective, a new run. */
   const retryObjective = useCallback(
-    (objective: string) => void sendObjective(objective),
-    [sendObjective],
+    (objective: string, runId?: string, useSelection = false) => {
+      if (runId && state.activeSessionId && state.info?.repository) {
+        void submit(objective, state.activeSessionId, runId, useSelection);
+      } else void sendObjective(objective);
+    },
+    [sendObjective, submit, state.activeSessionId, state.info],
   );
   const reject = useCallback(
     (approvalId: string) => resolveApproval(approvalId, "reject"),
@@ -883,15 +1007,15 @@ export const App: React.FC<AppProps> = ({
     void transport
       .currentRepository()
       .then((selection) => {
-        if (!cancelled) {
-          setRepository(selection);
+        if (!cancelled && !projectChange.current && repositoryRef.current === undefined) {
+          acceptRepository(selection);
         }
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [transport]);
+  }, [transport, acceptRepository]);
 
   useEffect(() => {
     let cancelled = false;
@@ -960,12 +1084,56 @@ export const App: React.FC<AppProps> = ({
     loadPlugins,
   ]);
 
+  const commands = extensionCommands(library);
+  const runExtension = useCallback((slash: string, args = "", replace = false) => {
+    const command = extensionCommands(library).find(c => c.slash === slash);
+    if (!command) return;
+    if (command.pane) {
+      if (replace) changeComposerDraft(args);
+      openPane(command.pane);
+      return;
+    }
+    let prompt: string;
+    try { prompt = expandCommand(command, args); }
+    catch (error) {
+      setAgentError(error instanceof Error ? error.message : "Could not expand this command.");
+      return;
+    }
+    changeComposerDraft([replace ? "" : liveDraft.current, prompt].filter(Boolean).join("\n\n"));
+    selectView("sessions");
+    setComposerFocusRequested(true);
+  }, [changeComposerDraft, library, selectView, openPane]);
+
   // ⌘K / Ctrl-K anywhere; `/` only when the focus is not a text field, so it
   // still types a slash in the composer.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.defaultPrevented) return;
+      if (event.isComposing || event.defaultPrevented || iconPickerOpen) return;
       if ((event.metaKey || event.ctrlKey) && blockingModalOpen()) return;
+      if (event.ctrlKey && event.shiftKey && !event.metaKey && !event.altKey) {
+        const key = "Ctrl+Shift+" + event.code.replace(/^(Key|Digit)/, "");
+        const cmd = extensionCommands(library).find(entry => entry.shortcut === key);
+        if (cmd) {
+          event.preventDefault();
+          if (!event.repeat) runExtension(cmd.slash);
+          return;
+        }
+      }
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.code === "KeyF") {
+        event.preventDefault();
+        if (!event.repeat) openPane("search");
+        return;
+      }
+      if (event.ctrlKey && event.code === "Backquote") {
+        event.preventDefault();
+        if (!event.repeat) openPane(event.shiftKey ? "tui" : "terminal");
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && event.code === "Backslash") {
+        event.preventDefault();
+        setPane(null);
+        return;
+      }
       if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "n") {
         event.preventDefault();
         startNewChat();
@@ -976,10 +1144,19 @@ export const App: React.FC<AppProps> = ({
         toggleSidebar();
         return;
       }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        openPalette();
-        return;
+      if ((event.metaKey || event.ctrlKey) && !event.altKey) {
+        const key = event.key.toLowerCase();
+        const symbols = event.shiftKey && key === "o";
+        if (ide && (symbols || (key === "p" && !event.shiftKey))) {
+          event.preventDefault();
+          if (!event.repeat) findFile(symbols ? "@" : "");
+          return;
+        }
+        if (key === "k" || (event.shiftKey && key === "p")) {
+          event.preventDefault();
+          openPalette();
+          return;
+        }
       }
       if (event.key === "Escape") {
         // Escape closes the TOPMOST thing, and only that. It used to fall
@@ -1034,7 +1211,7 @@ export const App: React.FC<AppProps> = ({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paletteOpen, goBack, cancelPending, currentView, buildingCouncil, shortcutsOpen, openPalette, toggleSidebar, startNewChat]);
+  }, [library, runExtension, iconPickerOpen, paletteOpen, goBack, cancelPending, currentView, buildingCouncil, shortcutsOpen, openPalette, findFile, toggleSidebar, startNewChat, ide, openPane, setPane]);
 
   const handleNavigateInbox = async (deepLink: InboxDeepLink, entry: InboxEntry) => {
     const epoch = liveScope.current.epoch;
@@ -1232,41 +1409,71 @@ export const App: React.FC<AppProps> = ({
       key: "—",
       group: "Models",
     },
+    ...paneCommands,
+    { id: "action:studio-settings", title: "Studio settings", description: "Editor preferences, appearance and profile import or export", key: "—", group: "Appearance" },
+    { id: "editor:discover", title: "Search code by intent", description: "Explore symbols, callers and likely tests using the code graph and local semantic search", key: "—", group: "Workspace" },
+    { id: "editor:everywhere", title: "Search Everywhere", description: "files, classes, symbols and actions across workspace folders", key: "Double Shift", group: "Workspace" },
+    ...(ide && repository ? [
+      { id: "action:zen", title: desktop.zen ? "Exit Zen mode" : "Enter Zen mode", description: "Focus on the editor and hide the surrounding panes", key: "—", group: "Workspace" },
+      { id: "editor:open", title: "Quick Open", description: "find a file by name or path and jump to a line", key: "⌘P / Ctrl-P", group: "Workspace" },
+      { id: "editor:symbols", title: "Go to symbol", description: "search the current file outline", key: "⇧⌘O / Ctrl-Shift-O", group: "Workspace" },
+    ] : []),
+    { id: "appearance:app-icon", title: "Choose app icon", description: "Terminal Cat colours, Midnight and the original Fold logo", key: "—", group: "Appearance" },
+    { id: "layout:workbench", title: "Layout: Workbench", description: "Show editor, terminal and agent together in an open repository", key: "—", group: "Appearance" },
+    { id: "layout:classic", title: "Layout: Chat", description: "Focus on the conversation with one docked tool and a persistent sidebar", key: "—", group: "Appearance" },
+    ...commands.map(cmd => ({ id: "ext:" + cmd.slash, title: cmd.slash, description: cmd.title, key: cmd.shortcut ?? "—", group: cmd.owner })),
+    ...library.installed.filter(x => x.enabled && x.extension.panel).map(({ extension }) => ({
+      id: "mod:" + extension.id, title: extension.panel!.title, description: extension.description, key: "—", group: "Workspace",
+    })),
     { id: "action:sidebar", title: sidebarVisible ? "Hide sidebar" : "Show sidebar", description: "make more room for the current workspace", key: "⌘B / Ctrl-B", group: "Workspace" },
     ...(["system", "light", "dark"] as const).map((theme) => ({ id: `appearance:${theme}`, title: `Appearance: ${theme}`, description: theme === "system" ? "follow your operating system appearance" : `use the ${theme} appearance`, key: "—", group: "Appearance" })),
   ];
 
+  const [layoutRequest, requestLayout] = useState<Layout | null>(null);
+  const switchLayout = (layout: Layout) => {
+    if (layout === desktop.layout) return;
+    if (!canCloseWorkbench()) return;
+    if (desktop.tui) {
+      requestLayout(layout);
+      return;
+    }
+    desktop.switchLayout(layout);
+  };
   const runPaletteCommand = (id: string) => {
     setPaletteOpen(false);
-    if (id === "action:new-session") { startNewChat(); return; }
-    if (id === "action:sidebar") { toggleSidebar(); return; }
-    if (id === "appearance:system" || id === "appearance:light" || id === "appearance:dark") { setAppearance(id.slice(11) as "system" | "light" | "dark"); return; }
-    if (id === "action:steer") {
-      setCurrentView("sessions");
-      setSteeringTarget(runTarget);
-      return;
+    const actions = new Map<string, () => void>([
+      ["editor:everywhere", () => searchEverywhere("all")],
+      ["editor:discover", () => searchEverywhere("code")],
+      ["editor:open", () => findFile("")], ["editor:symbols", () => findFile("@")],
+      ["action:new-session", startNewChat], ["action:sidebar", toggleSidebar],
+      ["action:studio-settings", () => showSettings(true)],
+      ["action:zen", () => { selectView("sessions"); desktop.toggleZen(); }],
+      ["action:steer", () => { selectView("sessions"); setSteeringTarget(runTarget); }],
+      ["action:shortcuts", () => setShortcutsOpen(true)],
+      ["action:cancel", () => { selectView("sessions"); setCancelTarget(runTarget); }],
+      ["appearance:app-icon", () => setIconPickerOpen(true)],
+      ["layout:classic", () => switchLayout("classic")],
+      ["layout:workbench", () => switchLayout("workbench")],
+    ]);
+    const action = actions.get(id);
+    if (action) { action(); return; }
+    if (id.startsWith("ext:")) { runExtension(id.slice(4)); return; }
+    if (id.startsWith("mod:")) { openPane(`mod:${id.slice(4)}`); return; }
+    const tool = panes.find(name => id === "pane:" + name);
+    if (tool) { openPane(tool); return; }
+    if (id === "appearance:system" || id === "appearance:light" || id === "appearance:dark") {
+      setAppearance(id.slice(11) as "system" | "light" | "dark"); return;
     }
-    if (id === "action:shortcuts") {
-      setShortcutsOpen(true);
-      return;
-    }
-    if (id === "action:cancel") {
-      // The palette asks the same question the composer button does. There is
-      // no second path that cancels a run without confirmation.
-      setCurrentView("sessions");
-      setCancelTarget(runTarget);
-      return;
-    }
-    // The palette is a front door to the existing views, never a second code
-    // path: it only ever selects a view this build actually mounts.
     const view = id.startsWith("view:") ? (id.slice("view:".length) as DesktopView) : null;
-    if (view) {
-      selectView(view);
-    }
+    if (view) selectView(view);
   };
+
+  const keys = useStudioKeys(runPaletteCommand, paletteEntries.map(c => c.id), commands.map(c => c.shortcut));
+  const entries = paletteEntries.map(c => keys[c.id] ? { ...c, key: keys[c.id] } : c);
 
   useEffect(() => {
     if (!composerFocusRequested) return;
+    if (ide && desktop.agent !== "split") { revealAgent(); return; }
     // Preparation can commit its draft before the mode-read promise unwinds.
     if (planPreparing) return;
     if (currentView !== "sessions" || paletteOpen || shortcutsOpen || blockingModalOpen()) {
@@ -1278,7 +1485,7 @@ export const App: React.FC<AppProps> = ({
     // frame, which WebKit can defer while the window is being activated.
     document.querySelector<HTMLTextAreaElement>(".workspace-composer textarea:not(:disabled)")?.focus();
     setComposerFocusRequested(false);
-  }, [composerFocusRequested, currentView, paletteOpen, shortcutsOpen, planPreparing]);
+  }, [composerFocusRequested, currentView, paletteOpen, shortcutsOpen, planPreparing, ide, desktop.agent, revealAgent]);
 
   useNativeDesktopActions((action) => {
     if (blockingModalOpen()) return;
@@ -1297,8 +1504,119 @@ export const App: React.FC<AppProps> = ({
     }
   });
 
+  useEffect(() => {
+    if (ide && state.activity.kind === "waiting") revealAgent();
+  }, [ide, state.activity.kind, revealAgent]);
+
+  const companion = useCompanion({state,repo:repository?.path,transport,busy:objectivePending,send:sendObjective,
+    steer,approve,reject,answer:answerQuestion,cancelRecovery:modelRecovery.cancel});
+  const threadStatus=useThreadStatus(state);
+  const [activityDisplay,setActivityDisplay]=useState("Standard");
+  const [showSubscriptions,toggleSubscriptions]=useState(false);
+  useEffect(()=>{
+    const refresh=()=>void refreshRunDefaults(()=>true).catch(()=>undefined);
+    window.addEventListener("cody-defaults-updated",refresh);
+    return ()=>window.removeEventListener("cody-defaults-updated",refresh);
+  },[refreshRunDefaults]);
+  const focusProject = () => {
+    selectView("sessions");
+    setComposerFocusRequested(true);
+  };
+  const changeProject = async (
+    choose: () => Promise<RepositorySelection | null>,
+    clear = false,
+  ): Promise<RepositorySelection | null> => {
+    if (projectChange.current || pendingObjectives.current || state.isRunning || state.attachingSessionId) {
+      throw Error("Finish the current run before switching projects.");
+    }
+    if (!canCloseWorkbench()) throw Error("Finish editing the current repository.");
+    projectChange.current = true;
+    setOpeningProject(true);
+    try {
+      const selection = await choose();
+      if (!selection && !clear) return null;
+      if (selection?.path === repositoryRef.current?.path && pendingProject === undefined &&
+          (state.info?.repository === undefined || state.info.repository === (selection?.path ?? null))) return selection;
+      setPendingProject(selection);
+      if (!newSession()) throw Error("Finish the current run before switching projects.");
+      modelRecovery.cancel();
+      setFocusDecision(null);
+      setQueuePanel("auto");
+      setSteeringTarget(null);
+      await reconnect(selection?.path ?? null);
+      acceptRepository(selection);
+      setPendingProject(undefined);
+      return selection;
+    } finally {
+      projectChange.current = false;
+      setOpeningProject(false);
+    }
+  };
+  const pickProject = () => changeProject(async () => {
+    if (!transport?.pickRepository) throw Error("Open the desktop app to choose a repository.");
+    return transport.pickRepository();
+  });
+  const startScratch = shellAvailable() && transport?.setRepository && !state.isRunning &&
+    !objectivePending && state.attachingSessionId === null ? async () => {
+    const selected = await changeProject(async () => {
+      const path = await invoke<string>("scratch_checkout", { pageKey: requirePageKey() });
+      return transport.setRepository!(path);
+    });
+    if (!selected) throw Error("Could not open scratch chat.");
+    return selected;
+  } : undefined;
+
+  const openProject = async (choose: typeof pickProject) => {
+    setAgentError(null);
+    try {
+      if (await choose()) focusProject();
+    } catch (error) {
+      selectView("sessions");
+      setAgentError(error instanceof Error ? error.message : String(error));
+    }
+  };
+  const projectBusy = openingProject || objectivePending || state.isRunning || state.attachingSessionId !== null;
+  const projectStart = repository === null && transport?.pickRepository ? (
+    <div className="project-welcome">
+      <h2>What should we work on?</h2>
+      <p>{startScratch ? "Add a project, or start without one." : "Add a project to get started."}</p>
+      <div className="welcome-actions">
+        <button type="button" className="welcome-primary" disabled={projectBusy} onClick={() => void openProject(pickProject)}>
+          <Plus size={16} aria-hidden />Add project
+        </button>
+        {startScratch && <button type="button" disabled={projectBusy} onClick={() => void openProject(startScratch)}>
+          <MessageSquareDashed size={16} aria-hidden />Start without a project
+        </button>}
+      </div>
+    </div>
+  ) : null;
+  const bar = (
+    <WorkspaceBar
+      desktop={desktop} onLayout={switchLayout} onShowChat={() => selectView("sessions")}
+      view={currentView}
+      sidebarToggleRef={sidebarToggleRef}
+      sessionTitle={state.activeSessionTitle}
+      sessionId={connected ? state.activeSessionId : null}
+      repository={repository?.path}
+      connectionStatus={connectionPresentation}
+      sidebarVisible={sidebarVisible}
+      onToggleSidebar={toggleSidebar}
+      appearance={appearance}
+      onAppearanceChange={setAppearance}
+      onTool={openPane}
+      onOpenPalette={openPalette}
+      onOpenRepository={() => selectView("repository")}
+      onNewSession={startNewChat}
+      newSessionDisabled={objectivePending || state.isRunning || state.attachingSessionId !== null}
+    />
+  );
+
   return (
-    <div className="workspace-shell" data-sidebar={sidebarVisible ? "visible" : "hidden"}>
+    <ActivityPreference.Provider value={activityDisplay}><ThreadStatus.Provider value={threadStatus}><ReviewTurns.Provider value={{items:state.transcript,open:openSourceFile}}><AppIconProvider open={iconPickerOpen} setOpen={setIconPickerOpen}>
+    {patchLink && <RunPatchDialog link={patchLink} onClose={() => setPatchLink(undefined)}
+      onRead={connected && transport?.readArtifact ? readArtifact : undefined}
+      onSave={connected && transport?.saveArtifact ? saveArtifact : undefined} />}
+    <div className="workspace-shell" inert={iconPickerOpen || settingsOpen || !!patchLink} data-ide={ide} data-sidebar={sidebarVisible ? "visible" : "hidden"}>
       <Navigation
         hidden={!sidebarVisible}
         modal={compact && sidebarVisible && !paletteOpen && !shortcutsOpen}
@@ -1321,23 +1639,30 @@ export const App: React.FC<AppProps> = ({
       />
       {sidebarVisible && <button className="workspace-sidebar-scrim" type="button" aria-label="Close sidebar" onClick={toggleSidebar} />}
 
+      {layoutRequest && <div role="alert" className="layout-confirmation">
+        <strong>Switching layouts will close the TUI. Terminal shells will keep running.</strong>
+        <button type="button" onClick={() => requestLayout(null)}>Keep current layout</button>
+        <button type="button" onClick={() => { desktop.switchLayout(layoutRequest); requestLayout(null); }}>
+          Close TUI and switch
+        </button>
+      </div>}
+      <Workbench chatBar={bar} viewKey={currentView + ":" + viewRequest} chatInert={compact && sidebarVisible} conversation={currentView === "sessions"} studio={ide ? {
+        desktop, bar, projectStart, view: currentView, title: state.activeSessionTitle ?? "New chat",
+        status: connectionPresentation, unread: state.unreadInboxCount,
+        transcript: state.transcript, waiting: state.activity.kind === "waiting", running: state.isRunning, inert: sidebarVisible,
+        onView: selectView, onPalette: openPalette,
+        finder: { query: fileQuery, setQuery: setFileQuery, onCommands: openPalette },
+        onNew: startNewChat, newDisabled: objectivePending || state.isRunning || state.attachingSessionId !== null,
+        onAsk: ask,
+      } : undefined} onAsk={ask} running={state.isRunning} runId={state.activeRunId}
+        contextPanel={<PinnedContext key={JSON.stringify([repository?.path, state.activeSessionId])}
+          board={pins} repository={repository?.path ?? null} active={pane === "pins"} transcript={state.transcript}
+          usage={latestContextUsage(state.durableEvents, state.activeRunId)} />}
+        onOpenSession={id => selectSessionFromNav(id as SessionId)} onCommand={runExtension}
+        sessionId={connected && state.sessionAttachmentConfirmed ? state.activeSessionId : null} pane={pane} onChange={openPane} repository={repository?.path ?? null}
+        onPlugins={() => { if (ide || setPane(null)) selectView("plugins"); }}
+        onInspect={url => ask("Use browser.inspect with screenshot: true to check " + url + " and report what you see.")}>
       <main className="workspace-main" id="workspace-main" inert={compact && sidebarVisible}>
-        <WorkspaceBar
-          view={currentView}
-          sidebarToggleRef={sidebarToggleRef}
-          sessionTitle={state.activeSessionTitle}
-          sessionId={connected ? state.activeSessionId : null}
-          repository={repository?.path}
-          connectionStatus={connectionPresentation}
-          sidebarVisible={sidebarVisible}
-          onToggleSidebar={toggleSidebar}
-          appearance={appearance}
-          onAppearanceChange={setAppearance}
-          onOpenPalette={openPalette}
-          onOpenRepository={() => selectView("repository")}
-          onNewSession={startNewChat}
-          newSessionDisabled={objectivePending || state.isRunning || state.attachingSessionId !== null}
-        />
         {/*
           The connection state lives here, across every view, not in a sidebar
           corner: "not connected" changes what everything below can be trusted
@@ -1345,6 +1670,12 @@ export const App: React.FC<AppProps> = ({
           never could before — every first launch used to be a raw socket error
           and a reconnect loop that could not succeed.
         */}
+        {pendingProject !== undefined && (
+          <div role="status" className="layout-confirmation">
+            Sending paused until the workspace reconnects{pendingProject ? " to " + pendingProject.path : ""}.
+            {!openingProject && <button type="button" onClick={() => void reconnect(pendingProject?.path ?? null).catch(() => undefined)}>Reconnect</button>}
+          </div>
+        )}
         <ConnectionBanner
           status={connectionPresentation}
           detail={state.detail}
@@ -1419,6 +1750,7 @@ export const App: React.FC<AppProps> = ({
           <>
             {modelRecovery.status && <div role="status" style={{ padding: "10px 24px", color: "var(--cody-text-muted)", fontSize: 13 }}>{modelRecovery.status}</div>}
             <Transcript
+              feedback={feedback}
               recoveredRuns={modelRecovery.recoveredRuns}
               key={state.activeSessionId}
               commandActions={commandActions}
@@ -1433,7 +1765,8 @@ export const App: React.FC<AppProps> = ({
               onApprove={connected ? approve : undefined}
               onReject={connected ? reject : undefined}
               activity={state.activity}
-              onRetry={connected && !state.isRunning ? retryObjective : undefined}
+              onRetry={connected && projectReady && !state.isRunning ? retryObjective : undefined}
+              projectStart={ide ? null : projectStart}
               onOpenView={selectView}
               onResolveQuestion={connected ? answerQuestion : undefined}
             />
@@ -1474,6 +1807,16 @@ export const App: React.FC<AppProps> = ({
             {completedPlan && !objectivePending && shellAvailable() && preparedPlan !== `${completedPlan.sessionId}:${completedPlan.runId}` && (
               <PlanHandoff preparing={planPreparing} error={planPreparationError} onPrepare={() => void preparePlan()} />
             )}
+            {!!pins.pins.length && <button type="button" className="context-indicator" onClick={() => openPane("pins")}>
+              {pins.pins.length} pinned · ~{estimate(pins.suffix)} tokens · Review
+            </button>}
+            <div className="context-shelf context-bar">
+              <div className="context-tools"><SessionActions state={state} ask={ask} level={activityDisplay} change={setActivityDisplay}/>
+                {shellAvailable() && <><button type="button" aria-expanded={showSubscriptions} onClick={()=>toggleSubscriptions(!showSubscriptions)}>Subscriptions</button>{companion}</>}
+              </div>
+              {showSubscriptions && <SubscriptionPanel/>}
+              {context.shelf}
+            </div>
             <Composer
               approvalPicker={shellAvailable() ? <ApprovalModePicker repository={repository?.path} sessionId={state.activeSessionId} /> : undefined}
               statusLabel={runDefaultsLabel}
@@ -1492,20 +1835,22 @@ export const App: React.FC<AppProps> = ({
                   void refreshRunDefaults(() => modelRevision.current === revision && viewIdentity.current === view).catch(() => undefined);
                 }} /> : undefined}
               onOpenMode={() => selectView("mode")}
+              extensionCommands={commands}
+              onExtension={(slash, args) => runExtension(slash, args, true)}
               draft={composerDraft}
               onDraftChange={changeComposerDraft}
               onDraftAccepted={acceptComposerDraft}
-              onSend={sendObjective}
+              onSend={text => context.send(text, objective => sendObjective(objective + pins.suffix))}
               activity={state.activity}
               usage={state.usage}
-              onQueue={queuePrompt}
+              onQueue={text => context.send(text, objective => queuePrompt(objective + pins.suffix))}
               canQueue={canQueuePrompts}
               queuedCount={state.pendingPrompts.length}
               queueOpen={queueVisible}
               onToggleQueue={connected ? () => setQueuePanel(queueVisible ? "dismissed" : "open") : undefined}
               onRequestCancel={() => setCancelTarget(runTarget)}
               isRunning={state.isRunning}
-              disabled={!connected || state.attachingSessionId !== null || planPreparing}
+              disabled={!connected || !projectReady || state.attachingSessionId !== null || planPreparing}
               canCancel={canControlRun}
               canSteer={canControlRun}
               steeringOpen={steeringOpen}
@@ -1878,48 +2223,24 @@ export const App: React.FC<AppProps> = ({
 
         {currentView === "repository" && (
           <RepoPicker
-            connected={connected}
-            // The prop and its button already existed; nothing ever passed it,
-            // so "Reconnect now" could not render and rebinding the repository
-            // on demand was unreachable.
-            onReconnect={reconnect}
             onLoad={async () => {
-              if (!transport?.currentRepository) {
-                throw new Error(
-                  "the shell does not expose `current_repository`; run the desktop app rather than a browser tab",
-                );
-              }
-              const selection = await transport.currentRepository();
-              setRepository(selection);
-              return selection;
+              if (!transport?.currentRepository) throw Error("Open the desktop app to choose a repository.");
+              if (pendingProject !== undefined) return repository ?? null;
+              return repository ?? await transport.currentRepository();
             }}
-            onPick={async () => {
-              if (!transport?.pickRepository) {
-                throw new Error(
-                  "the shell does not expose `pick_repository`; run the desktop app rather than a browser tab",
-                );
-              }
-              const selection = await transport.pickRepository();
-              if (selection !== null) {
-                setRepository(selection);
-              }
+            onPick={pickProject}
+            onScratchReady={focusProject}
+            onScratch={startScratch}
+            onSetPath={transport?.setRepository && (async path => {
+              const selection = await changeProject(() => transport.setRepository!(path));
+              if (!selection) throw Error("Project was not selected.");
               return selection;
-            }}
-            onSetPath={
-              transport?.setRepository &&
-              (async (path) => {
-                const selection = await transport.setRepository!(path);
-                setRepository(selection);
-                return selection;
-              })
-            }
-            onClear={
-              transport?.clearRepository &&
-              (async () => {
-                await transport.clearRepository!();
-                setRepository(null);
-              })
-            }
+            })}
+            onClear={transport?.clearRepository && (async () => {
+              await changeProject(async () => { await transport.clearRepository!(); return null; }, true);
+            })}
+            activeProject={repository}
+            baseline={projectReady && connected ? transport?.workspaceBaseline : undefined}
           />
         )}
 
@@ -2011,12 +2332,19 @@ export const App: React.FC<AppProps> = ({
         </React.Suspense>
         </ViewBoundary>
       </main>
+      </Workbench>
 
       {shortcutsOpen && <ShortcutsCard onClose={() => setShortcutsOpen(false)} restoreFocusFallback={sidebarToggleRef} />}
+      {settingsOpen && <StudioSettings close={() => showSettings(false)} run={runPaletteCommand}
+        appearance={appearance} setAppearance={setAppearance}/>}
+      {everywhere && <Everywhere discover={everywhere === "code"} ask={ask} key={repository?.path} repository={repository?.path} entries={entries} run={runPaletteCommand}
+        close={() => searchEverywhere(undefined)} open={(root, point) => {
+          if ((ide || canCloseWorkbench()) && openPane("files")) openFile(root, point.path, point.line + 1, point.character + 1);
+        }} />}
       {paletteOpen && <CommandPalette
         open={true}
         restoreFocusFallback={sidebarToggleRef}
-        entries={paletteEntries}
+        entries={entries}
         onRun={runPaletteCommand}
         onClose={() => setPaletteOpen(false)}
       />}
@@ -2028,5 +2356,6 @@ export const App: React.FC<AppProps> = ({
           </React.Suspense>
         </ViewBoundary>}
     </div>
+    </AppIconProvider></ReviewTurns.Provider></ThreadStatus.Provider></ActivityPreference.Provider>
   );
 };

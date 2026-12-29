@@ -6,23 +6,27 @@
       "properties": {
         "actual_byte_length": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "content_hash": {
-          "type": "string"
+          "$ref": "#/definitions/Sha256Digest"
         },
         "object_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/PublishedObjectId"
         }
       },
       "required": [
-        "actual_byte_length",
+        "object_id",
         "content_hash",
-        "object_id"
+        "actual_byte_length"
       ],
       "type": "object"
+    },
+    "DaemonId": {
+      "description": "Stable identity of a paired daemon instance.",
+      "format": "uuid",
+      "type": "string"
     },
     "ObjectEncryption": {
       "description": "Encryption mode for stored objects.",
@@ -35,10 +39,8 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer encryption mode. The object must not be decrypted or served.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -47,41 +49,37 @@
       "description": "Lifecycle state of a published object in object storage.",
       "oneOf": [
         {
+          "const": "uploading",
           "description": "Upload in-flight. Invisible to all read paths and counts until completed.",
-          "enum": [
-            "uploading"
-          ],
           "type": "string"
         },
         {
+          "const": "available",
           "description": "Upload completed and content hash verified. Visible to authorized reads.",
-          "enum": [
-            "available"
-          ],
           "type": "string"
         },
         {
+          "const": "tombstoned",
           "description": "Object tombstoned / deleted.",
-          "enum": [
-            "tombstoned"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer state. Never served and never counted.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "OrganizationId": {
+      "description": "Stable identity of an organization.",
+      "format": "uuid",
+      "type": "string"
     },
     "PresignedDownloadRequest": {
       "description": "Request for a presigned download URL.",
       "properties": {
         "object_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/PublishedObjectId"
         }
       },
       "required": [
@@ -94,11 +92,11 @@
       "properties": {
         "byte_length": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "content_hash": {
-          "type": "string"
+          "$ref": "#/definitions/Sha256Digest"
         },
         "download_url": {
           "type": "string"
@@ -119,11 +117,11 @@
         }
       },
       "required": [
-        "byte_length",
-        "content_hash",
         "download_url",
-        "expires_at",
-        "media_type"
+        "byte_length",
+        "media_type",
+        "content_hash",
+        "expires_at"
       ],
       "type": "object"
     },
@@ -132,14 +130,14 @@
       "properties": {
         "byte_length": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "class": {
           "$ref": "#/definitions/PublicationClass"
         },
         "content_hash": {
-          "type": "string"
+          "$ref": "#/definitions/Sha256Digest"
         },
         "encryption": {
           "allOf": [
@@ -153,18 +151,21 @@
           "type": "string"
         },
         "repository_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RepositoryId"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },
       "required": [
-        "byte_length",
-        "class",
         "content_hash",
-        "media_type"
+        "byte_length",
+        "media_type",
+        "class"
       ],
       "type": "object"
     },
@@ -183,17 +184,16 @@
           "type": "object"
         },
         "object_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/PublishedObjectId"
         },
         "upload_url": {
           "type": "string"
         }
       },
       "required": [
-        "expires_at",
         "object_id",
-        "upload_url"
+        "upload_url",
+        "expires_at"
       ],
       "type": "object"
     },
@@ -201,45 +201,33 @@
       "description": "Publication class hierarchy. Defines how far data may be synchronized or shared.",
       "oneOf": [
         {
+          "const": "private-local",
           "description": "Stays on the local machine only; never sent off-device.",
-          "enum": [
-            "private-local"
-          ],
           "type": "string"
         },
         {
+          "const": "metadata-shared",
           "description": "Bounded operational metadata only (e.g. session counts, run states). No titles/content.",
-          "enum": [
-            "metadata-shared"
-          ],
           "type": "string"
         },
         {
+          "const": "content-shared",
           "description": "Shared session and artifact titles and content summaries within the organization.",
-          "enum": [
-            "content-shared"
-          ],
           "type": "string"
         },
         {
+          "const": "organization-knowledge",
           "description": "Indexed in the shared organization knowledge graph.",
-          "enum": [
-            "organization-knowledge"
-          ],
           "type": "string"
         },
         {
+          "const": "public-marketplace",
           "description": "Signed and publishable to the public marketplace.",
-          "enum": [
-            "public-marketplace"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unknown or newer publication class. Treated as strictly local (strictest rank).",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -249,15 +237,19 @@
       "properties": {
         "byte_length": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "class": {
           "$ref": "#/definitions/PublicationClass"
         },
         "content_hash": {
-          "description": "Content address (SHA-256 digest of object bytes).",
-          "type": "string"
+          "allOf": [
+            {
+              "$ref": "#/definitions/Sha256Digest"
+            }
+          ],
+          "description": "Content address (SHA-256 digest of object bytes)."
         },
         "created_at": {
           "format": "date-time",
@@ -267,46 +259,64 @@
           "$ref": "#/definitions/ObjectEncryption"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/PublishedObjectId"
         },
         "media_type": {
           "type": "string"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "repository_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RepositoryId"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "state": {
           "$ref": "#/definitions/ObjectState"
         },
         "uploaded_by_daemon": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DaemonId"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },
       "required": [
-        "byte_length",
-        "class",
-        "content_hash",
-        "created_at",
-        "encryption",
         "id",
-        "media_type",
         "organization_id",
-        "state"
+        "content_hash",
+        "byte_length",
+        "media_type",
+        "class",
+        "encryption",
+        "state",
+        "created_at"
       ],
       "type": "object"
+    },
+    "PublishedObjectId": {
+      "description": "Stable identity of an object in published object storage.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "RepositoryId": {
+      "description": "Stable identity of a registered repository in the control plane.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "Sha256Digest": {
+      "description": "A 64-character lowercase hexadecimal SHA-256 digest.",
+      "type": "string"
     }
   },
   "properties": {
@@ -336,14 +346,14 @@
     }
   },
   "required": [
-    "complete_upload_request",
-    "encryption",
     "object",
-    "presigned_download_request",
-    "presigned_download_response",
+    "state",
+    "encryption",
     "presigned_upload_request",
     "presigned_upload_response",
-    "state"
+    "complete_upload_request",
+    "presigned_download_request",
+    "presigned_download_response"
   ],
   "title": "ObjectStorageCatalog",
   "type": "object"

@@ -12,6 +12,7 @@ pub mod auto_review;
 mod background_skills;
 pub mod bench;
 pub mod blackboard;
+pub mod build_checks;
 // The real embedding model behind `codypendent_knowledge`'s `SemanticEmbedder`
 // seam (rubric 9) — the same "knowledge stays model-free, the runtime owns the
 // provider call" split as `extractor`, but over a plain `reqwest` call rather
@@ -20,6 +21,7 @@ pub mod desktop_mcp;
 pub mod desktop_tools;
 pub mod docs;
 pub mod embedding;
+mod graph_context;
 // The model-backed `FactExtractor` (M3b, smarter-memory): needs `futures` to
 // drain the streaming `ChatClient` response, which is only pulled in behind
 // `provider-openai` (see Cargo.toml).
@@ -40,6 +42,7 @@ pub mod models_file;
 #[cfg(feature = "provider-openai")]
 mod ollama;
 pub mod prompt_templates;
+pub mod subscription_health;
 mod tool_inspection;
 mod tool_names;
 pub mod tool_retrieval;

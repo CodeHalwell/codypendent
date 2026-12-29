@@ -526,7 +526,7 @@ describe("desktop client connected to a daemon", () => {
     await sendObjective();
 
     expect((await screen.findByRole("alert")).textContent).toContain("StartRun rejected: policy denied");
-    expect(screen.getByRole("heading", { name: "Your workspace. Your agents." })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "What should we work on?" })).toBeTruthy();
   });
 
   it("switches views between sessions, inbox, and analytics", async () => {

@@ -52,45 +52,53 @@ from pathlib import Path
 def load_report(path: Path) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         report = json.load(f)
-    results = report.get("results")
-    if not isinstance(results, list):
-        raise ValueError(f"{path}: not a SuiteReport (no `results` array)")
+    if not isinstance(report, dict) or not isinstance(report.get("results"), list):
+        raise ValueError(f"{path}: not a SuiteReport (no results array)")
+    if not report["results"]:
+        raise ValueError(f"{path}: cannot score an empty suite")
     return report
 
 
+def valid_id(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 def case_results(report: dict) -> dict[str, bool]:
-    """`{case_id: passed}` — mirrors `CaseResult::passed()` exactly: every
-    assertion held, both budgets respected, AND the run actually completed
-    (`run_completed`) — never re-derive a looser definition here."""
+    """Use the same pass criteria and completion default as Rust CaseResult."""
     out: dict[str, bool] = {}
     for entry in report["results"]:
-        passed = (
-            entry.get("run_completed", False)
-            and entry.get("within_cost", False)
-            and entry.get("within_duration", False)
-            and all(a.get("passed", False) for a in entry.get("assertion_results", []))
-        )
-        out[entry["case_id"]] = passed
+        if not isinstance(entry, dict) or not valid_id(entry.get("case_id")):
+            raise ValueError("each result must have a nonblank string case_id")
+        case_id = entry["case_id"]
+        if case_id in out:
+            raise ValueError(f"duplicate case id {case_id!r}")
+        # Validate all flags before combining them. A failed run must not mask
+        # an invalid later assertion, including during a baseline update.
+        flags = (entry.get("run_completed", False), entry.get("within_cost"), entry.get("within_duration"))
+        assertions = entry.get("assertion_results")
+        if not all(isinstance(flag, bool) for flag in flags):
+            raise ValueError(f"{case_id}: expected boolean completion and budget flags")
+        if not isinstance(assertions, list) or not all(
+            isinstance(a, dict) and isinstance(a.get("passed"), bool) for a in assertions
+        ):
+            raise ValueError(f"{case_id}: expected an assertion_results array with boolean passed flags")
+        out[case_id] = all(flags) and bool(assertions) and all(a["passed"] for a in assertions)
     return out
 
 
-def summarize(report: dict) -> dict:
-    results = case_results(report)
-    # `total` is the RESULT COUNT, not `len(results)`: two entries sharing a
-    # case id would collapse in the dict above and silently shrink the corpus.
-    total = len(report["results"])
-    if total != len(results):
-        raise ValueError(
-            f"report contains {total} results but only {len(results)} distinct case ids — "
-            "duplicate ids make every per-case comparison below unsound"
-        )
-    passed = sum(1 for ok in results.values() if ok)
+def score(results: dict[str, bool]) -> dict:
+    total = len(results)
+    passed = sum(results.values())
     return {
         "total": total,
         "passed": passed,
-        "success_rate": (passed / total) if total else 1.0,
+        "success_rate": passed / total if total else 0.0,
         "case_results": results,
     }
+
+
+def summarize(report: dict) -> dict:
+    return score(case_results(report))
 
 
 def corpus_case_ids(corpus_dir: Path) -> set[str]:
@@ -101,12 +109,14 @@ def corpus_case_ids(corpus_dir: Path) -> set[str]:
     than the suite ships (a glob that stopped matching, a parse failure
     swallowed into a skip). The baseline only ever sees what the run
     reported."""
+    if not corpus_dir.is_dir():
+        raise ValueError(f"{corpus_dir}: expected a suite directory")
     ids: set[str] = set()
     for path in sorted(corpus_dir.glob("*.json")):
         with open(path, "r", encoding="utf-8") as f:
             case = json.load(f)
-        case_id = case.get("id")
-        if not case_id:
+        case_id = case.get("id") if isinstance(case, dict) else None
+        if not valid_id(case_id):
             raise ValueError(f"{path}: case file has no `id`")
         if case_id in ids:
             raise ValueError(f"{path}: duplicate case id {case_id!r} in {corpus_dir}")
@@ -134,6 +144,19 @@ def load_baseline_history(path: Path) -> list[dict]:
         history = json.load(f)
     if not isinstance(history, list):
         raise ValueError(f"{path}: baseline file must be a JSON array (the history)")
+    if history:
+        latest = history[-1]
+        cases = latest.get("case_results") if isinstance(latest, dict) else None
+        if not isinstance(cases, dict) or not cases or not all(
+            valid_id(key) and isinstance(value, bool) for key, value in cases.items()
+        ):
+            raise ValueError(f"{path}: invalid latest case_results")
+        expected = score(cases)
+        for key in ("total", "passed", "success_rate"):
+            # True == 1 in Python. Comparing values alone accepts damaged counts.
+            allowed = (int, float) if key == "success_rate" else (int,)
+            if type(latest.get(key)) not in allowed or latest[key] != expected[key]:
+                raise ValueError(f"{path}: inconsistent latest {key}")
     return history
 
 
@@ -303,8 +326,16 @@ def main() -> int:
             )
             return 2
 
-    if args.update_baseline:
+    try:
         history = load_baseline_history(args.baseline)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        print(f"error: could not read baseline {args.baseline}: {error}", file=sys.stderr)
+        return 2
+
+    if args.update_baseline:
+        if corpus_ids is not None and corpus_ids != set(current["case_results"]):
+            print("error: refusing to update baseline because report and corpus IDs differ", file=sys.stderr)
+            return 1
         entry = {
             "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
             "git_sha": git_sha(),
@@ -312,7 +343,11 @@ def main() -> int:
             **current,
         }
         history.append(entry)
-        write_baseline_history(args.baseline, history)
+        try:
+            write_baseline_history(args.baseline, history)
+        except OSError as error:
+            print(f"error: could not update baseline {args.baseline}: {error}", file=sys.stderr)
+            return 2
         print(
             f"baseline updated: {args.baseline} now has {len(history)} entr"
             f"{'y' if len(history) == 1 else 'ies'}; latest is "
@@ -320,11 +355,6 @@ def main() -> int:
         )
         return 0
 
-    try:
-        history = load_baseline_history(args.baseline)
-    except (OSError, ValueError, json.JSONDecodeError) as error:
-        print(f"error: could not read baseline {args.baseline}: {error}", file=sys.stderr)
-        return 2
     if not history:
         print(
             f"error: no baseline recorded at {args.baseline} — run with "

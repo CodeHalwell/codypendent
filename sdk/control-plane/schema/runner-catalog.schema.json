@@ -12,20 +12,19 @@
           "type": "string"
         },
         "lease_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerLeaseId"
         },
         "new_generation": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "cancel_requested",
-        "expires_at",
         "lease_id",
-        "new_generation"
+        "new_generation",
+        "expires_at",
+        "cancel_requested"
       ],
       "type": "object"
     },
@@ -37,14 +36,16 @@
           "type": "boolean"
         },
         "job_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerJobId"
         },
         "lease_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunnerLeaseId"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "reason": {
@@ -55,10 +56,13 @@
           "type": "string"
         },
         "requested_by": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UserId"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },
@@ -79,14 +83,13 @@
           "type": "string"
         },
         "job_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerJobId"
         }
       },
       "required": [
+        "job_id",
         "cancelled",
-        "current_state",
-        "job_id"
+        "current_state"
       ],
       "type": "object"
     },
@@ -101,15 +104,14 @@
         },
         "max_jobs": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
           ]
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "os": {
           "type": "string"
@@ -121,20 +123,19 @@
           ]
         },
         "runner_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerId"
         },
         "sandbox_backend": {
           "$ref": "#/definitions/SandboxBackend"
         }
       },
       "required": [
-        "arch",
-        "capabilities",
+        "runner_id",
         "organization_id",
         "os",
-        "runner_id",
-        "sandbox_backend"
+        "arch",
+        "sandbox_backend",
+        "capabilities"
       ],
       "type": "object"
     },
@@ -158,19 +159,17 @@
       "description": "Execution event streamed by a runner.",
       "properties": {
         "attempt_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerAttemptId"
         },
         "kind": {
           "$ref": "#/definitions/JobExecutionEventKind"
         },
         "lease_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerLeaseId"
         },
         "sequence": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "timestamp": {
@@ -179,11 +178,11 @@
         }
       },
       "required": [
-        "attempt_id",
-        "kind",
         "lease_id",
+        "attempt_id",
         "sequence",
-        "timestamp"
+        "timestamp",
+        "kind"
       ],
       "type": "object"
     },
@@ -196,15 +195,13 @@
               "$ref": "#/definitions/LogChunk"
             },
             "type": {
-              "enum": [
-                "log"
-              ],
+              "const": "log",
               "type": "string"
             }
           },
           "required": [
-            "data",
-            "type"
+            "type",
+            "data"
           ],
           "type": "object"
         },
@@ -228,15 +225,13 @@
               "type": "object"
             },
             "type": {
-              "enum": [
-                "status-update"
-              ],
+              "const": "status-update",
               "type": "string"
             }
           },
           "required": [
-            "data",
-            "type"
+            "type",
+            "data"
           ],
           "type": "object"
         },
@@ -246,15 +241,13 @@
               "$ref": "#/definitions/OutputRegistration"
             },
             "type": {
-              "enum": [
-                "output-declared"
-              ],
+              "const": "output-declared",
               "type": "string"
             }
           },
           "required": [
-            "data",
-            "type"
+            "type",
+            "data"
           ],
           "type": "object"
         },
@@ -279,25 +272,21 @@
               "type": "object"
             },
             "type": {
-              "enum": [
-                "finished"
-              ],
+              "const": "finished",
               "type": "string"
             }
           },
           "required": [
-            "data",
-            "type"
+            "type",
+            "data"
           ],
           "type": "object"
         },
         {
-          "description": "An execution-event kind emitted by a newer runner. Without this arm the whole frame failed to deserialize, which takes the surrounding [`JobExecutionEvent`] — and therefore the attempt's event stream — down with it. `Unknown` carries no state and no terminal result, so it can never be read as a status transition or as a finished-successfully event; a consumer must ignore it and infer no effect from it.",
+          "description": "An execution-event kind emitted by a newer runner. Without this arm the\nwhole frame failed to deserialize, which takes the surrounding\n[`JobExecutionEvent`] — and therefore the attempt's event stream — down\nwith it. `Unknown` carries no state and no terminal result, so it can\nnever be read as a status transition or as a finished-successfully\nevent; a consumer must ignore it and infer no effect from it.",
           "properties": {
             "type": {
-              "enum": [
-                "unknown"
-              ],
+              "const": "unknown",
               "type": "string"
             }
           },
@@ -316,17 +305,16 @@
           "type": "string"
         },
         "attempt_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerAttemptId"
         },
         "attempt_number": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "budget_micro_usd": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -341,15 +329,14 @@
         },
         "generation": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "input_manifest_hash": {
           "type": "string"
         },
         "job_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerJobId"
         },
         "job_spec": {
           "$ref": "#/definitions/JobSpec"
@@ -358,32 +345,30 @@
           "type": "string"
         },
         "lease_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerLeaseId"
         },
         "lease_token": {
           "description": "Opaque, high-entropy lease secret token.",
           "type": "string"
         },
         "runner_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerId"
         }
       },
       "required": [
-        "acquired_at",
+        "lease_id",
+        "job_id",
         "attempt_id",
         "attempt_number",
-        "data_classification",
-        "expires_at",
+        "runner_id",
         "generation",
-        "input_manifest_hash",
-        "job_id",
+        "lease_token",
+        "acquired_at",
+        "expires_at",
         "job_spec",
         "job_spec_hash",
-        "lease_id",
-        "lease_token",
-        "runner_id"
+        "input_manifest_hash",
+        "data_classification"
       ],
       "type": "object"
     },
@@ -409,7 +394,7 @@
         "max_attempts": {
           "default": 1,
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "outputs": {
@@ -441,8 +426,8 @@
       "required": [
         "argv",
         "input_manifest_ref",
-        "resource",
-        "sandbox"
+        "sandbox",
+        "resource"
       ],
       "type": "object"
     },
@@ -459,10 +444,8 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer terminal state. Never treated as success.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -471,13 +454,13 @@
       "description": "Live log chunk streamed from runner to control plane.",
       "properties": {
         "attempt_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerAttemptId"
         },
         "body": {
           "items": {
             "format": "uint8",
-            "minimum": 0.0,
+            "maximum": 255,
+            "minimum": 0,
             "type": "integer"
           },
           "type": [
@@ -487,7 +470,7 @@
         },
         "byte_length": {
           "format": "uint",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "object_key": {
@@ -505,7 +488,7 @@
         },
         "sequence": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "stream": {
@@ -518,9 +501,9 @@
       },
       "required": [
         "attempt_id",
-        "byte_length",
         "sequence",
-        "stream"
+        "stream",
+        "byte_length"
       ],
       "type": "object"
     },
@@ -535,13 +518,16 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer stream name.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "OrganizationId": {
+      "description": "Stable identity of an organization.",
+      "format": "uuid",
+      "type": "string"
     },
     "OutputDeclaration": {
       "description": "Declared output requirement in a JobSpec.",
@@ -558,8 +544,8 @@
         }
       },
       "required": [
-        "media_type",
-        "name"
+        "name",
+        "media_type"
       ],
       "type": "object"
     },
@@ -567,12 +553,11 @@
       "description": "Registered output uploaded by a runner.",
       "properties": {
         "attempt_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerAttemptId"
         },
         "byte_length": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "classification": {
@@ -593,12 +578,12 @@
       },
       "required": [
         "attempt_id",
-        "byte_length",
-        "classification",
-        "content_hash",
-        "media_type",
         "name",
-        "object_key"
+        "content_hash",
+        "byte_length",
+        "media_type",
+        "object_key",
+        "classification"
       ],
       "type": "object"
     },
@@ -607,32 +592,37 @@
       "properties": {
         "cpu_cores": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "disk_mb": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "memory_mb": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "wall_time_secs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
         "cpu_cores",
-        "disk_mb",
         "memory_mb",
+        "disk_mb",
         "wall_time_secs"
       ],
       "type": "object"
+    },
+    "RunnerAttemptId": {
+      "description": "Stable identity of a runner job execution attempt.",
+      "format": "uuid",
+      "type": "string"
     },
     "RunnerAttemptState": {
       "description": "Lifecycle state of a runner job attempt.",
@@ -650,10 +640,8 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer attempt state. Never treated as verified.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -663,7 +651,7 @@
       "properties": {
         "byte_length": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "content_hash": {
@@ -674,9 +662,9 @@
         }
       },
       "required": [
-        "byte_length",
+        "name",
         "content_hash",
-        "name"
+        "byte_length"
       ],
       "type": "object"
     },
@@ -684,12 +672,11 @@
       "description": "Canonical attestation statement structure (M8 §3.5).\n\nMust not contain optional or map-typed fields for deterministic canonical serialization.",
       "properties": {
         "attempt_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerAttemptId"
         },
         "attempt_number": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "ended_at": {
@@ -709,20 +696,18 @@
           "type": "string"
         },
         "job_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerJobId"
         },
         "job_spec_hash": {
           "type": "string"
         },
         "lease_generation": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "lease_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerLeaseId"
         },
         "outputs": {
           "items": {
@@ -734,27 +719,26 @@
           "type": "string"
         },
         "runner_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerId"
         },
         "started_at": {
           "type": "string"
         }
       },
       "required": [
-        "attempt_id",
-        "attempt_number",
-        "ended_at",
-        "image_digest",
-        "input_manifest_hash",
         "job_id",
         "job_spec_hash",
-        "lease_generation",
+        "attempt_id",
+        "attempt_number",
         "lease_id",
-        "outputs",
-        "result",
+        "lease_generation",
         "runner_id",
-        "started_at"
+        "image_digest",
+        "input_manifest_hash",
+        "outputs",
+        "started_at",
+        "ended_at",
+        "result"
       ],
       "type": "object"
     },
@@ -762,20 +746,16 @@
       "description": "Attestation submission from runner to control plane.",
       "properties": {
         "attempt_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerAttemptId"
         },
         "job_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerJobId"
         },
         "lease_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerLeaseId"
         },
         "runner_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerId"
         },
         "scheme": {
           "type": "string"
@@ -798,14 +778,14 @@
         "lease_id",
         "runner_id",
         "scheme",
+        "statement",
         "signature",
-        "signer_pubkey",
-        "statement"
+        "signer_pubkey"
       ],
       "type": "object"
     },
     "RunnerCapabilities": {
-      "description": "Advertised capabilities of a runner.\n\nNote (M8 §4.2): Advertised capabilities are scheduling hints used to filter eligibility; security-relevant facts are verified cryptographically via attestation.",
+      "description": "Advertised capabilities of a runner.\n\nNote (M8 §4.2): Advertised capabilities are scheduling hints used to filter eligibility;\nsecurity-relevant facts are verified cryptographically via attestation.",
       "properties": {
         "image_digest": {
           "description": "Container image digest if fixed ('sha256:<hex>').",
@@ -818,7 +798,7 @@
           "default": 1,
           "description": "Maximum concurrent jobs this runner advertises.",
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "metadata": {
@@ -852,21 +832,23 @@
       "description": "Heartbeat message sent periodically by a runner holding a lease.\n\nHeartbeat IS the lease renewal mechanism (M8 §4.4).",
       "properties": {
         "attempt_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunnerAttemptId"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "generation": {
           "description": "Monotonic lease generation (must match current lease generation).",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "lease_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerLeaseId"
         },
         "lease_token": {
           "description": "Plaintext lease token presented to authenticate the heartbeat.",
@@ -883,8 +865,7 @@
           ]
         },
         "runner_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerId"
         },
         "timestamp": {
           "format": "date-time",
@@ -892,13 +873,23 @@
         }
       },
       "required": [
-        "generation",
         "lease_id",
-        "lease_token",
         "runner_id",
+        "generation",
+        "lease_token",
         "timestamp"
       ],
       "type": "object"
+    },
+    "RunnerId": {
+      "description": "Stable identity of a registered runner.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "RunnerJobId": {
+      "description": "Stable identity of a remote runner job.",
+      "format": "uuid",
+      "type": "string"
     },
     "RunnerKind": {
       "description": "Deployment kind of the runner.",
@@ -913,25 +904,28 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer runner kind. Never eligible for dispatch.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "RunnerLeaseId": {
+      "description": "Stable identity of a runner execution lease.",
+      "format": "uuid",
+      "type": "string"
     },
     "RunnerMetrics": {
       "description": "Runner metrics included in heartbeats.",
       "properties": {
         "active_leases": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "cpu_usage_pct": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -939,7 +933,7 @@
         },
         "memory_used_mb": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -967,10 +961,8 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer quarantine reason. Quarantine still applies.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -1001,15 +993,14 @@
         "max_concurrency": {
           "default": 1,
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "name": {
           "type": "string"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "os": {
           "type": "string"
@@ -1028,8 +1019,7 @@
           ]
         },
         "runner_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RunnerId"
         },
         "sandbox_backend": {
           "$ref": "#/definitions/SandboxBackend"
@@ -1051,15 +1041,15 @@
         }
       },
       "required": [
-        "arch",
-        "attestation_pubkey",
-        "capabilities",
-        "kind",
-        "name",
-        "organization_id",
-        "os",
         "runner_id",
-        "sandbox_backend"
+        "organization_id",
+        "name",
+        "kind",
+        "os",
+        "arch",
+        "sandbox_backend",
+        "capabilities",
+        "attestation_pubkey"
       ],
       "type": "object"
     },
@@ -1078,10 +1068,8 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer status. Never treated as dispatchable.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -1098,10 +1086,8 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer backend. Treated as providing no confinement.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -1122,7 +1108,7 @@
         },
         "cpu_seconds": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "env_allowlist": {
@@ -1134,12 +1120,12 @@
         },
         "maximum_output_mb": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "memory_mb": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "network_allowlist": {
@@ -1158,7 +1144,7 @@
         },
         "wall_seconds": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "write_paths": {
@@ -1170,12 +1156,17 @@
         }
       },
       "required": [
-        "cpu_seconds",
-        "maximum_output_mb",
         "memory_mb",
-        "wall_seconds"
+        "cpu_seconds",
+        "wall_seconds",
+        "maximum_output_mb"
       ],
       "type": "object"
+    },
+    "UserId": {
+      "description": "Stable identity of a human user in the control plane.",
+      "format": "uuid",
+      "type": "string"
     }
   },
   "properties": {
@@ -1262,33 +1253,33 @@
     }
   },
   "required": [
-    "attempt_state",
-    "attestation_output",
-    "attestation_statement",
-    "attestation_submission",
-    "cancellation_request",
-    "cancellation_response",
-    "capabilities",
+    "registration",
+    "lease",
+    "job_spec",
     "claim_request",
     "claim_response",
-    "execution_event",
     "heartbeat_request",
     "heartbeat_response",
-    "job_spec",
-    "lease",
+    "execution_event",
+    "cancellation_request",
+    "cancellation_response",
+    "attestation_submission",
+    "attestation_statement",
+    "attestation_output",
+    "capabilities",
+    "runner_kind",
+    "runner_status",
+    "sandbox_backend",
+    "attempt_state",
+    "terminal_state",
+    "quarantine_reason",
     "log_chunk",
     "log_stream",
     "metrics",
     "output_declaration",
     "output_registration",
-    "quarantine_reason",
-    "registration",
     "resource_spec",
-    "runner_kind",
-    "runner_status",
-    "sandbox_backend",
-    "sandbox_spec",
-    "terminal_state"
+    "sandbox_spec"
   ],
   "title": "RunnerCatalog",
   "type": "object"

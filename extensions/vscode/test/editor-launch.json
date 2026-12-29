@@ -1,0 +1,61 @@
+{
+  "context": {
+    "repository_path": "/path/to/repo",
+    "document_version": 9,
+    "document_sha256": "5e39b3fff9234c7b1b3a8cb5caf35cceaa66e71abd210edfb0d5bbf51cf3874d",
+    "ide": {
+      "active_file": "/path/to/repo/src/app.ts",
+      "selection": {
+        "path": "/path/to/repo/src/app.ts",
+        "range": {
+          "start": {
+            "line": 0,
+            "character": 0
+          },
+          "end": {
+            "line": 0,
+            "character": 11
+          }
+        }
+      },
+      "open_files": [
+        "/path/to/repo/src/app.ts"
+      ],
+      "diagnostics_revision": 1
+    }
+  },
+  "actions": [
+    {
+      "type": "ExplainSelection"
+    },
+    {
+      "type": "FixSelection"
+    },
+    {
+      "type": "FixDiagnostic",
+      "diagnostic": {
+        "path": "/path/to/repo/src/app.ts",
+        "range": {
+          "start": {
+            "line": 0,
+            "character": 0
+          },
+          "end": {
+            "line": 0,
+            "character": 7
+          }
+        },
+        "severity": {
+          "type": "Error"
+        },
+        "message": "Cannot find name 'console'"
+      }
+    },
+    {
+      "type": "GenerateTestsForSelection"
+    },
+    {
+      "type": "ReviewCurrentFile"
+    }
+  ]
+}

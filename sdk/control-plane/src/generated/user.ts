@@ -4,9 +4,21 @@
  */
 
 /**
+ * Stable identity of a linked external identity (e.g. GitHub, OIDC).
+ */
+type IdentityId = string;
+/**
+ * Stable identity of an immutable audit record.
+ */
+type AuditRecordId = string;
+/**
  * Supported external authentication identity providers.
  */
 export type IdentityProvider = ("github" | "oidc") | "unknown";
+/**
+ * Stable identity of a human user in the control plane.
+ */
+type UserId = string;
 /**
  * Lifecycle state of a user account.
  */
@@ -27,13 +39,13 @@ export interface UserCatalog {
  */
 export interface UserIdentity {
   email_at_link?: string | null;
-  id: string;
+  id: IdentityId;
   issuer: string;
-  link_audit_id: string;
+  link_audit_id: AuditRecordId;
   linked_at: string;
   provider: IdentityProvider;
   subject: string;
-  user_id: string;
+  user_id: UserId;
 }
 /**
  * Request to link a new external identity to the current authenticated account.
@@ -49,17 +61,17 @@ export interface IdentityLinkRequest {
  * Result of an identity linking operation.
  */
 export interface IdentityLinkResult {
-  identity_id: string;
+  identity_id: IdentityId;
   linked_at: string;
   provider: IdentityProvider;
-  user_id: string;
+  user_id: UserId;
 }
 /**
  * Compact user summary for team listings and mentions.
  */
 export interface UserSummary {
   display_name: string;
-  id: string;
+  id: UserId;
   primary_email?: string | null;
   state: UserState;
 }
@@ -76,7 +88,7 @@ export interface UpdateUserRequest {
 export interface User {
   created_at: string;
   display_name: string;
-  id: string;
+  id: UserId;
   primary_email?: string | null;
   state: UserState;
   updated_at: string;

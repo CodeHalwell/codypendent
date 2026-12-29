@@ -8,9 +8,10 @@ pub(in crate::codegraph) async fn reconcile_file(
     path: &str,
     source: &str,
 ) -> Result<(), CodeGraphError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let targets = resolve(&mut tx, repository, path, source).await?;
     if targets.calls.is_empty() && targets.imports.is_empty() && targets.relations.is_empty() {
+        tx.commit().await?;
         return Ok(());
     }
     let rows = sqlx::query("SELECT e.id, e.from_node, e.to_node, t.qualified_name AS written, e.relation, e.confidence, e.evidence_artifact, e.revision FROM code_edges e JOIN code_nodes n ON n.id = e.from_node JOIN code_nodes t ON t.id = e.to_node WHERE n.repository = ? AND n.source_path = ? AND e.relation IN ('calls','imports') AND e.evidence_kind = 'syntax_inferred'")

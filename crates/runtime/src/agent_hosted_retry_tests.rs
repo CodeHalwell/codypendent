@@ -11,6 +11,7 @@ enum Trial {
     Failed { rerun: bool },
     Omitted,
     Replaced,
+    ShellEdit,
 }
 
 struct WorktreeSnapshot {
@@ -50,6 +51,13 @@ fn run_unittest() -> ModelStep {
     }
 }
 
+fn shell(script: &str) -> ModelStep {
+    ModelStep::CallTool {
+        tool: Shell::NAME.into(),
+        args: json!({"program":"python3","args":["-B","-c",script]}),
+    }
+}
+
 fn finish() -> ModelStep {
     ModelStep::Finish {
         summary: "done".into(),
@@ -76,6 +84,11 @@ async fn hosted_retry_restores_replaced_supplied_tests_despite_a_green_suite() {
     exercise_hosted_retry(Trial::Replaced).await;
 }
 
+#[tokio::test]
+async fn hosted_retry_invalidates_shell_writes_but_keeps_passes_after_reads() {
+    exercise_hosted_retry(Trial::ShellEdit).await;
+}
+
 async fn exercise_hosted_retry(trial: Trial) {
     let (mut runtime, mut events, session) = test_runtime();
     let temp = tempfile::tempdir().unwrap();
@@ -94,7 +107,7 @@ async fn exercise_hosted_retry(trial: Trial) {
     let run_id = RunId::new();
     let objective = match trial {
         Trial::Failed { .. } => "Repair answer() and run its unittest suite.",
-        Trial::Omitted | Trial::Replaced => EXPLICIT_CHECK,
+        Trial::Omitted | Trial::Replaced | Trial::ShellEdit => EXPLICIT_CHECK,
     };
     ledger::create_session(&pool, session, "hosted retry test")
         .await
@@ -163,6 +176,22 @@ async fn exercise_hosted_retry(trial: Trial) {
                 1,
             )
         }
+        Trial::ShellEdit => (
+            vec![
+                edit_answer(0, 2),
+                run_unittest(),
+                shell(
+                    r"from pathlib import Path; Path('answer.py').write_text('def answer():\n    return 4\n')",
+                ),
+            ],
+            vec![
+                edit_answer(4, 2),
+                run_unittest(),
+                shell("print(open('answer.py').read())"),
+            ],
+            "passed on a different workspace tree",
+            4,
+        ),
         Trial::Omitted => (
             vec![edit_answer(0, 2)],
             vec![run_unittest()],
@@ -209,6 +238,7 @@ async fn exercise_hosted_retry(trial: Trial) {
         }
     );
     if !matches!(trial, Trial::Failed { rerun: false }) {
+        assert_eq!(result.verification, VerificationStatus::Verified);
         assert!(matches!(
             result.disposition,
             RunDisposition::Completed { .. }
@@ -248,6 +278,12 @@ async fn exercise_hosted_retry(trial: Trial) {
         Trial::Failed { rerun: true } => vec![(&initial, false), (&stronger, true)],
         Trial::Omitted => vec![(&stronger, true)],
         Trial::Replaced => vec![(&initial, true), (&stronger, true)],
+        Trial::ShellEdit => vec![
+            (&initial, true),
+            (&initial, true),
+            (&stronger, true),
+            (&stronger, true),
+        ],
     };
     assert_eq!(receipts, expected);
     assert_eq!(
@@ -259,4 +295,123 @@ async fn exercise_hosted_retry(trial: Trial) {
         vec![(2, format!("def answer():\n    return {checkpoint_value}\n"))]
     );
     assert_eq!(std::fs::read_to_string(test_file).unwrap(), SUPPLIED_TEST);
+}
+
+#[tokio::test]
+async fn ordinary_and_workflow_builds_bind_receipts_to_the_final_tree() {
+    use VerificationStatus::*;
+    let suite = |name: &str| ModelStep::CallTool {
+        tool: Shell::NAME.into(),
+        args: json!({"program":"python3","args":["-B","-m","unittest",name]}),
+    };
+    for (label, goal, mut steps, expected, workflow) in [
+        (
+            "missing",
+            EXPLICIT_CHECK,
+            vec![edit_answer(0, 2)],
+            Unverified,
+            false,
+        ),
+        (
+            "changed after pass",
+            EXPLICIT_CHECK,
+            vec![
+                edit_answer(0, 2),
+                run_unittest(),
+                shell("open('changed.py','w').write('x=1')"),
+            ],
+            Unverified,
+            false,
+        ),
+        (
+            "failed A then passed B",
+            "Fix the answer",
+            vec![edit_answer(0, 1), suite("test_answer"), suite("test_other")],
+            Failed,
+            false,
+        ),
+        (
+            "failed then repaired A",
+            EXPLICIT_CHECK,
+            vec![
+                edit_answer(0, 1),
+                run_unittest(),
+                edit_answer(1, 2),
+                run_unittest(),
+            ],
+            Verified,
+            false,
+        ),
+        (
+            "weakened test",
+            EXPLICIT_CHECK,
+            vec![
+                edit_answer(0, 1),
+                edit_supplied_test(
+                    "self.assertEqual(answer(), 2)",
+                    "self.assertEqual(answer(), 1)",
+                ),
+                run_unittest(),
+            ],
+            Failed,
+            false,
+        ),
+        (
+            "workflow failed A then passed B",
+            "Fix the answer",
+            vec![edit_answer(0, 1), suite("test_answer"), suite("test_other")],
+            Failed,
+            true,
+        ),
+        (
+            "workflow passed",
+            EXPLICIT_CHECK,
+            vec![edit_answer(0, 2), run_unittest()],
+            Verified,
+            true,
+        ),
+    ] {
+        let (mut runtime, _events, session) = test_runtime();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("worktree");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("answer.py"), "def answer():\n    return 0\n").unwrap();
+        std::fs::write(root.join("test_answer.py"), SUPPLIED_TEST).unwrap();
+        std::fs::write(root.join("test_other.py"),"import unittest\nclass Other(unittest.TestCase):\n    def test_other(self): self.assertTrue(True)\n").unwrap();
+        let policy = temp.path().join("policy.toml");
+        std::fs::write(&policy, "[shell]\nallowed_programs = [\"python3\"]\n").unwrap();
+        runtime.policy = PolicyEngine::load(None, Some(&policy)).unwrap();
+        let run_id = RunId::new();
+        super::hosted_critique_tests::enable_approvals(
+            &mut runtime,
+            &temp.path().join("state.db"),
+            session,
+            run_id,
+        )
+        .await;
+        let mut run = RunContext::new(session, run_id, goal, AgentMode::Build, &root, &root);
+        if workflow {
+            run = run.with_workflow(WorkflowContext {
+                workflow_run_id: "trial".into(),
+                node_id: "implement".into(),
+                agent_role: "implementer".into(),
+            });
+        }
+        steps.push(finish());
+        let result = runtime
+            .execute_run(&ScriptedDriver::new(steps), run, CancellationToken::never())
+            .await
+            .unwrap();
+        assert_eq!(
+            result.verification, expected,
+            "{label}: {:?}",
+            result.disposition
+        );
+        assert_eq!(
+            matches!(result.disposition, RunDisposition::Failed { .. }),
+            expected == Failed,
+            "{label}"
+        );
+    }
 }

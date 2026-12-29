@@ -11,6 +11,7 @@ use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use agent_framework_acp::providers;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -381,6 +382,20 @@ impl AcpRegistryStore {
             specs.entry(spec.registry_id.clone()).or_insert(spec);
         }
         specs.into_values().collect()
+    }
+
+    /// Prefer Google's current adapter for a new Gemini connection. Explicit
+    /// CLI names, versions, and model pins keep their original meaning.
+    #[must_use]
+    pub fn preferred_agent<'a>(&self, requested: &'a str) -> &'a str {
+        if requested.trim().eq_ignore_ascii_case("gemini")
+            && (self.can_prepare_launch("antigravity-acp")
+                || self.launch_spec("antigravity-acp").is_ok())
+        {
+            "antigravity-acp"
+        } else {
+            requested
+        }
     }
 
     /// The installed Google CLI can use its official ACP companion on first use.
@@ -807,18 +822,19 @@ pub fn local_kimi_code_spec() -> Option<AcpLaunchSpec> {
 pub fn local_acp_agent_spec(id: &str) -> Option<AcpLaunchSpec> {
     let id = canonical_agent_id(id);
     match id.as_str() {
+        // Use the preset's installed command, without an unpinned npx fallback.
         "claude-acp" => local_binary_spec(
-            "claude-acp",
-            "Claude Code",
-            &["claude-agent-acp", "claude-code-acp"],
-            &[],
+            &id,
+            providers::CLAUDE_CODE.name,
+            &[providers::CLAUDE_CODE.binary, "claude-code-acp"],
+            providers::CLAUDE_CODE.args,
         ),
-        "codex-acp" => local_binary_spec("codex-acp", "Codex", &["codex-acp"], &[]),
+        "codex-acp" => local_preset(&id, providers::CODEX),
         "amp-acp" => local_binary_spec("amp-acp", "Amp", &["amp-acp"], &[]),
         "zcode" => local_zcode_spec(),
-        "gemini" => local_binary_spec("gemini", "Gemini CLI", &["gemini"], &["--acp"]),
+        "gemini" => local_preset(&id, providers::GEMINI),
         "opencode" => local_binary_spec("opencode", "OpenCode", &["opencode"], &["acp"]),
-        "copilot" => local_binary_spec("copilot", "GitHub Copilot", &["copilot"], &["--acp"]),
+        "copilot" => local_preset(&id, providers::COPILOT),
         "cline" => local_binary_spec("cline", "Cline", &["cline"], &["--acp"]),
         "kimi-code" => local_kimi_code_spec(),
         "junie" => local_binary_spec("junie", "Junie", &["junie"], &["--acp=true"]),
@@ -832,9 +848,11 @@ pub fn local_acp_agent_spec(id: &str) -> Option<AcpLaunchSpec> {
         "crow-cli" => local_binary_spec("crow-cli", "Crow CLI", &["crow-cli"], &["acp"]),
         "devin" => local_binary_spec("devin", "Devin", &["devin"], &["acp"]),
         "stakpak" => local_binary_spec("stakpak", "Stakpak", &["stakpak"], &["acp"]),
+        // The pinned Google adapter has a companion and its own flags.
+        // The framework preset's agy binary is a different launcher.
         "antigravity-acp" => local_binary_spec(
-            "antigravity-acp",
-            "Google Antigravity",
+            &id,
+            providers::ANTIGRAVITY.name,
             &["agy_acp_server.par", "agy_acp_server.exe", "agy_acp_server"],
             if cfg!(target_os = "linux") {
                 &["--uid="]
@@ -891,17 +909,21 @@ pub fn local_acp_agent_specs() -> Vec<AcpLaunchSpec> {
 #[must_use]
 pub fn supported_agent_names() -> &'static [(&'static str, &'static str)] {
     &[
-        ("codex-acp", "Codex"),
-        ("claude-acp", "Claude Code"),
-        ("gemini", "Gemini CLI"),
-        ("antigravity-acp", "Google Antigravity"),
-        ("copilot", "GitHub Copilot"),
+        ("codex-acp", providers::CODEX.name),
+        ("claude-acp", providers::CLAUDE_CODE.name),
+        ("gemini", providers::GEMINI.name),
+        ("antigravity-acp", providers::ANTIGRAVITY.name),
+        ("copilot", providers::COPILOT.name),
         ("opencode", "OpenCode"),
         ("cline", "Cline"),
         ("amp-acp", "Amp"),
         ("zcode", "ZCode"),
         ("kimi-code", "Kimi Code"),
     ]
+}
+
+fn local_preset(id: &str, preset: providers::Provider) -> Option<AcpLaunchSpec> {
+    local_binary_spec(id, preset.name, &[preset.binary], preset.args)
 }
 
 fn local_binary_spec(
@@ -1990,6 +2012,28 @@ mod tests {
         assert!(AcpRegistry::parse(option_injection.as_bytes()).is_err());
         let unpinned = FIXTURE.replace("@acp/codex@1.2.3", "@acp/codex");
         assert!(AcpRegistry::parse(unpinned.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn gemini_shortcut_preserves_named_and_versioned_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AcpRegistryStore::new(dir.path());
+        for id in [
+            "gemini-cli",
+            "gemini@1.0",
+            "gemini#manual",
+            "antigravity-community",
+        ] {
+            assert_eq!(store.preferred_agent(id), id);
+        }
+        let expected = if store.can_prepare_launch("antigravity-acp")
+            || store.launch_spec("antigravity-acp").is_ok()
+        {
+            "antigravity-acp"
+        } else {
+            "gemini"
+        };
+        assert_eq!(store.preferred_agent("gemini"), expected);
     }
 
     #[test]

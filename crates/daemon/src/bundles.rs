@@ -175,12 +175,29 @@ pub async fn export_session_lifecycle(
     session_id: SessionId,
     options: &SessionExportOptions,
 ) -> Result<ArtifactRef, CodypendentError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal_error)?;
+    let artifact =
+        export_session_lifecycle_in(&mut tx, artifacts, owner_uid, session_id, options).await?;
+    tx.commit().await.map_err(internal_error)?;
+    Ok(artifact)
+}
+
+pub(crate) async fn export_session_lifecycle_in(
+    conn: &mut sqlx::SqliteConnection,
+    artifacts: &ArtifactStore,
+    owner_uid: u32,
+    session_id: SessionId,
+    options: &SessionExportOptions,
+) -> Result<ArtifactRef, CodypendentError> {
     let row = sqlx::query(
         "SELECT id, title, state, created_at, updated_at, revision, internal, repository \
          FROM sessions WHERE id = ? AND tombstoned_at IS NULL",
     )
     .bind(session_id.to_string())
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(internal_error)?
     .ok_or_else(|| {
@@ -216,7 +233,7 @@ pub async fn export_session_lifecycle(
          FROM events WHERE session_id = ? ORDER BY sequence ASC",
     )
     .bind(session_id.to_string())
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(internal_error)?;
 
@@ -334,8 +351,8 @@ pub async fn export_session_lifecycle(
     };
 
     artifacts
-        .put_owned(
-            pool,
+        .put_owned_in(
+            conn,
             owner_uid,
             media_type,
             DataClassification::Internal,

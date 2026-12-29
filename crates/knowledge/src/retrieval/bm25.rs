@@ -151,7 +151,7 @@ impl Bm25Index {
             }
             None => parsed,
         };
-        let hits = searcher.search(&parsed, &TopDocs::with_limit(top_k))?;
+        let hits = searcher.search(&parsed, &TopDocs::with_limit(top_k).order_by_score())?;
 
         let mut out = Vec::with_capacity(hits.len());
         for (score, address) in hits {

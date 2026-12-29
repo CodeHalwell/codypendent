@@ -1,15 +1,19 @@
 {
   "id": "018-clean-dead-exports",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Remove deprecated internal functions without breaking API",
+  "repository_revision": "f56f80ce1726b17fb7d201aa013a080e974a41f191e76e7bec8c78f80cd24e60",
+  "prompt": "Remove deprecated internal functions without breaking API. Remove _legacy entirely while keeping add(x) public.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
       "assert": "patch-scope-limit",
-      "max_files": 2
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

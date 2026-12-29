@@ -3,7 +3,6 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context;
-use fs4::FileExt;
 
 pub use codypendent_daemon::policy::{ApprovalMode, ApprovalSettings};
 
@@ -27,7 +26,7 @@ pub fn set_approval_mode(config_dir: &Path, mode: ApprovalMode) -> anyhow::Resul
         .read(true)
         .write(true)
         .open(config_dir.join(".policy.toml.lock"))?;
-    lock.lock_exclusive()?;
+    lock.lock()?;
     let path = config_dir.join("policy.toml");
     approval_settings(config_dir, None)?;
     let mut document = match std::fs::read_to_string(&path) {
@@ -45,7 +44,7 @@ pub fn set_approval_mode(config_dir: &Path, mode: ApprovalMode) -> anyhow::Resul
         let _ = std::fs::remove_file(&temporary);
     }
     result?;
-    FileExt::unlock(&lock)?;
+    lock.unlock()?;
     Ok(())
 }
 

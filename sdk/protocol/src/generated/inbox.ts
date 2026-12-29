@@ -40,6 +40,10 @@ export type InboxDeepLink =
       type: "Unknown";
     };
 /**
+ * Stable identity of one durable owner-scoped inbox entry.
+ */
+type InboxEntryId = string;
+/**
  * The human work or notification represented by an inbox entry.
  */
 export type InboxEntryKind =
@@ -129,16 +133,20 @@ export type InboxEntryState =
  */
 export type InboxMutation =
   | {
-      entry_id: string;
+      entry_id: InboxEntryId;
       type: "Acknowledge";
     }
   | {
-      entry_id: string;
+      entry_id: InboxEntryId;
       type: "Dismiss";
     }
   | {
       type: "Unknown";
     };
+/**
+ * An opaque continuation token issued by the daemon.
+ */
+type PageCursor = string;
 
 interface InboxCatalog {
   entry: InboxEntry;
@@ -149,18 +157,20 @@ interface InboxCatalog {
 /**
  * Repository-authorized client projection of an inbox row.
  *
- * There is intentionally no `owner_id`: authorization and owner scoping are repository concerns and cannot be selected or asserted by a client.
+ * There is intentionally no `owner_id`: authorization and owner scoping are
+ * repository concerns and cannot be selected or asserted by a client.
  */
 export interface InboxEntry {
   acknowledged_at?: string | null;
   created_at: string;
   deep_link: InboxDeepLink;
   dismissed_at?: string | null;
-  id: string;
+  id: InboxEntryId;
   kind: InboxEntryKind;
   repository_id: string;
   /**
-   * Set only when the authoritative source operation resolves. Inbox acknowledgement and dismissal never decide an approval or question.
+   * Set only when the authoritative source operation resolves. Inbox
+   * acknowledgement and dismissal never decide an approval or question.
    */
   resolved_at?: string | null;
   source: InboxSource;
@@ -186,13 +196,13 @@ export interface InboxSource {
  */
 export interface InboxPage {
   items: InboxEntry[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
 }
 /**
  * Cursor-based inbox list request.
  */
 export interface InboxListQuery {
-  cursor?: string | null;
+  cursor?: PageCursor | null;
   filters?: InboxListFilters;
   limit?: number | null;
 }

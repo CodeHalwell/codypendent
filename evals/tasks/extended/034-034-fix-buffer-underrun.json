@@ -1,15 +1,19 @@
 {
   "id": "034-fix-buffer-underrun",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Fix buffer underrun when parsing empty frames",
+  "repository_revision": "898c73236ef27a0c366094446c2daecaee07a3891dcab8df0eac9b1c8dab6fda",
+  "prompt": "Fix buffer underrun when parsing empty frames. Return None on empty input. Preserve the first byte integer and remaining payload otherwise.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
-      "assert": "file-changed",
-      "path": "src/lib.rs"
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

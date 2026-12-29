@@ -8,14 +8,13 @@ import { UI_CONFORMANCE_STORY } from "@codypendent/ui/tooling";
 import { createWebviewCapabilities, WEB_PRIMITIVES } from "../src/webview/remote-ui/capabilities.js";
 import { RemoteUiRenderer, type RemoteUiRecoveryRequest } from "../src/webview/remote-ui/renderer.js";
 import { WEB_CONTRIBUTION_POINTS, WEB_SLOT_DEFINITIONS } from "../src/webview/remote-ui/slot-registry.js";
-import { RemoteUiStore } from "../src/webview/remote-ui/store.js";
+import { RemoteUiStore, type RemoteUiPlacement } from "../src/webview/remote-ui/store.js";
 import { applyThemeTokens, applyWireTheme } from "../src/webview/remote-ui/theme.js";
 
 const ATTESTED_PLACEMENT = { point: "panel", extensionId: "test.plugin" } as const;
 
 declare global {
   // React uses this opt-in to make test scheduling deterministic.
-  // eslint-disable-next-line no-var
   var IS_REACT_ACT_ENVIRONMENT: boolean;
 }
 
@@ -75,6 +74,10 @@ describe("RemoteUiRenderer DOM", () => {
 
   function render(): void {
     act(() => root.render(<RemoteUiRenderer store={store} capabilities={capabilities} dispatch={(event) => events.push(event)} recover={(request) => recoveries.push(request)} showTerminalFallback />));
+  }
+
+  function updateSnapshot(document: UiDocument, placement: RemoteUiPlacement = ATTESTED_PLACEMENT): void {
+    act(() => { store.apply({ type: "snapshot", document }, placement); });
   }
 
   it("renders every built-in primitive without falling into unknown handling", () => {
@@ -191,8 +194,7 @@ describe("RemoteUiRenderer DOM", () => {
       expect(container.scrollWidth).toBeGreaterThanOrEqual(0);
     }
 
-    store.apply({ type: "snapshot", document: documentWith(primitive("Button", 999), 1) }, { point: "command-palette", extensionId: "overlay.story" });
-    render();
+    updateSnapshot(documentWith(primitive("Button", 999), 1), { point: "command-palette", extensionId: "overlay.story" });
     expect(container.querySelector('[data-ui-host-region="overlay"] [role="dialog"]')).not.toBeNull();
     expect(document.activeElement?.tagName).toBe("BUTTON");
   });
@@ -357,12 +359,11 @@ describe("RemoteUiRenderer DOM", () => {
       .map((entry) => Number(entry.querySelector("rect")?.getAttribute("x")));
     expect(columns[0]).toBeLessThan(columns[1]);
 
-    store.apply({ type: "snapshot", document: documentWith({
+    updateSnapshot(documentWith({
       kind: "element", id: "graph", type: "Graph",
       props: { accessibleLabel: "Unlinked", nodes: [{ id: "a", label: "a" }], edges: [] },
       children: [],
-    }, 2) }, ATTESTED_PLACEMENT);
-    render();
+    }, 2));
     expect(container.querySelector("svg.ui-graph-canvas")).toBeNull();
     expect(container.querySelector(".ui-graph .ui-graph-nodes")?.textContent).toContain("a");
   });
@@ -378,12 +379,10 @@ describe("RemoteUiRenderer DOM", () => {
     const style = (): string => container.querySelector<HTMLElement>('[data-ui-primitive="Grid"] > div')?.style.gridTemplateColumns ?? "";
     expect(style()).toBe("repeat(3, minmax(0px, 1fr))");
 
-    store.apply({ type: "snapshot", document: grid(["2fr", "40%", 120, "url(evil)"], 2) }, ATTESTED_PLACEMENT);
-    render();
+    updateSnapshot(grid(["2fr", "40%", 120, "url(evil)"], 2));
     expect(style()).toBe("2fr minmax(0px, 40%) 120px");
 
-    store.apply({ type: "snapshot", document: grid(undefined, 3) }, ATTESTED_PLACEMENT);
-    render();
+    updateSnapshot(grid(undefined, 3));
     expect(style()).toBe("repeat(2, minmax(0px, 1fr))");
   });
 });

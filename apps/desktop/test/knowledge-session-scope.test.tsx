@@ -64,8 +64,9 @@ it("keeps a completed correction's notice in its originating session", async () 
   await screen.findByText("Memory workspace");
   // Finish attaching before opening an editor: attachment clears the previous
   // knowledge scope, including any card briefly loaded during the transition.
+  const sessionA = await screen.findByLabelText("Session A");
   await act(async () => {
-    fireEvent.click(await screen.findByLabelText("Session A"));
+    fireEvent.click(sessionA);
   });
   open("Memory");
   await screen.findByText("Memory A");

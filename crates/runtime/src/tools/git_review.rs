@@ -1,4 +1,4 @@
-//! Capture new files for a native run's review. The writer supplies the paths,
+//! Capture touched untracked files for a native run's review. The writer supplies the paths,
 //! Git filters out tracked and ignored entries, and the scoped reader supplies
 //! the bytes. Git formats the patch from private copies without touching the index.
 
@@ -10,7 +10,7 @@ use crate::tools::secure_fs;
 
 /// Git's own patch parser emits NUL-terminated numstat rows relative to the
 /// repository root, including when invoked in a subdirectory.
-pub(super) async fn new_patch_destinations(
+pub(super) async fn patch_destinations(
     cwd: &Path,
     scope: &PathScope,
     numstat: &[u8],
@@ -21,7 +21,7 @@ pub(super) async fn new_patch_destinations(
     let Ok(root) = super::worktree_root(cwd).await else {
         return Vec::new();
     };
-    let mut created = Vec::new();
+    let mut touched = Vec::new();
     for row in numstat.split(|byte| *byte == 0) {
         let Some(name) = row
             .splitn(3, |byte| *byte == b'\t')
@@ -38,24 +38,22 @@ pub(super) async fn new_patch_destinations(
             continue;
         }
         let path = root.join(relative);
-        if scope.allows(&path)
-            && std::fs::symlink_metadata(&path)
-                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        {
-            created.push(path);
+        if !name.is_empty() && scope.allows(&path) {
+            touched.push(path);
         }
     }
-    created
+    touched
 }
 
-pub(super) async fn append_created(
+pub(super) async fn append_untracked(
     patch: &mut Vec<u8>,
     cwd: &Path,
     read_scope: &PathScope,
-    created: &[PathBuf],
+    touched: &[PathBuf],
     omissions: &mut Vec<String>,
+    index: Option<&Path>,
 ) -> Result<Vec<String>, ToolError> {
-    let candidates: BTreeSet<&str> = created
+    let candidates: BTreeSet<&str> = touched
         .iter()
         .filter_map(|path| {
             let relative = path.strip_prefix(cwd).ok()?;
@@ -87,7 +85,8 @@ pub(super) async fn append_created(
                 "--",
             ])
             .args(chunk);
-        let paths = capture_git(command, MAX_GIT_DIFF_BYTES, &[0]).await?;
+        let paths =
+            super::capture_git_inner(command, MAX_GIT_DIFF_BYTES, &[0], index, None).await?;
         for path in paths.split(|byte| *byte == 0) {
             // A former file might now be a directory. Its descendants were never
             // attributed to this writer, even when Git accepts its directory pathspec.
@@ -202,6 +201,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_patch_round_trips_committed_staged_unstaged_new_and_binary_files() {
+        use super::super::{CommandScope, GitDiff, GitDiffInput};
+        use crate::tools::ClosureSink;
+        use codypendent_protocol::{ArtifactId, ArtifactRef, DataClassification, RunId};
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git_in(&root, &["init", "-q"]);
+        git_in(&root, &["config", "user.email", "test@example.invalid"]);
+        git_in(&root, &["config", "user.name", "test"]);
+        for name in ["committed", "staged", "unstaged"] {
+            fs::write(root.join(name), "before\n").unwrap();
+        }
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-qm", "base"]);
+        let launch = std::process::Command::new(GIT)
+            .current_dir(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let base = String::from_utf8(launch.stdout).unwrap();
+        fs::write(root.join("committed"), "first\n").unwrap();
+        git_in(&root, &["commit", "-qam", "agent commit"]);
+        fs::write(root.join("staged"), "second\n").unwrap();
+        git_in(&root, &["add", "staged"]);
+        fs::write(root.join("unstaged"), "third\n").unwrap();
+        fs::write(root.join("new"), "fourth\n").unwrap();
+        fs::write(root.join("binary"), [0, 255, 0, 1]).unwrap();
+        let index = root.join(".git/index");
+        let before = fs::read(&index).unwrap();
+        let full = PathScope::new(vec![root.clone()], vec![root.join(".git")]);
+        let commands = CommandScope {
+            allowed_programs: vec!["git".into()],
+            maximum_seconds: 0,
+        };
+        let sink = ClosureSink(|media_type: String, _, bytes: Vec<u8>| async move {
+            Ok(ArtifactRef {
+                id: ArtifactId::new(),
+                media_type,
+                byte_length: bytes.len() as u64,
+                sha256: hex::encode(Sha256::digest(&bytes)),
+                sensitivity: DataClassification::Internal,
+            })
+        });
+        let (outcome, tree) = GitDiff::capture_workflow(
+            &GitDiffInput { cwd: root.clone() },
+            &full,
+            &full,
+            &commands,
+            &sink,
+            RunId::new(),
+            base.trim(),
+        )
+        .await
+        .unwrap();
+        for expected in ["+first", "+second", "+third", "+fourth", "GIT binary patch"] {
+            assert!(outcome.diff.contains(expected), "missing {expected}");
+        }
+        assert_eq!(fs::read(index).unwrap(), before);
+        assert_eq!(
+            codypendent_daemon::worktrees::working_review_tree(&root)
+                .await
+                .unwrap(),
+            tree
+        );
+    }
+
+    #[tokio::test]
     async fn tracked_review_requires_coverage_of_the_real_git_root() {
         use super::super::{CommandScope, GitDiff, GitDiffInput};
         use crate::tools::ClosureSink;
@@ -247,14 +314,31 @@ mod tests {
         let index = root.join(".git/index");
         let initial_index = fs::read(&index).unwrap();
         assert!(matches!(
-            GitDiff::capture_workflow(&repo, &full, &custom, &commands, &sink, RunId::new()).await,
+            GitDiff::capture_workflow(
+                &repo,
+                &full,
+                &custom,
+                &commands,
+                &sink,
+                RunId::new(),
+                "unread"
+            )
+            .await,
             Err(ToolError::PartialDiffReadScope)
         ));
         assert_eq!(fs::read(index).unwrap(), initial_index);
-        let (tracked_only, _, omissions) =
-            GitDiff::review(&repo, &full, &custom, &commands, &sink, RunId::new(), &[])
-                .await
-                .unwrap();
+        let (tracked_only, _, omissions) = GitDiff::review(
+            &repo,
+            &full,
+            &custom,
+            &commands,
+            &sink,
+            RunId::new(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
         assert!(tracked_only.is_empty);
         assert_eq!(
             omissions,
@@ -278,6 +362,7 @@ mod tests {
             &sink,
             RunId::new(),
             &[root.join("src/new")],
+            None,
         )
         .await
         .unwrap();
@@ -293,7 +378,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_created_regular_nonignored_files_enter_an_applicable_patch() {
+    async fn only_touched_regular_nonignored_files_enter_an_applicable_patch() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let clean = tempfile::tempdir().unwrap();
@@ -341,9 +426,10 @@ mod tests {
         let tracked = patch.clone();
         assert!(String::from_utf8_lossy(&tracked).contains("+modified after staging"));
         let mut omissions = Vec::new();
-        let captured = append_created(&mut patch, &root, &scope, &candidates, &mut omissions)
-            .await
-            .unwrap();
+        let captured =
+            append_untracked(&mut patch, &root, &scope, &candidates, &mut omissions, None)
+                .await
+                .unwrap();
         assert!(omissions.iter().any(|reason| reason.starts_with("denied:")));
         assert!(omissions
             .iter()

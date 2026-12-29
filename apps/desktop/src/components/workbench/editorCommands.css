@@ -1,0 +1,33 @@
+.ide-options-menu.ide-command-list {
+  width: min(350px, calc(100% - 20px));
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ide-command-list > input {
+  box-sizing: border-box;
+  flex: none;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--ide-file-accent);
+  border-radius: 5px;
+  background: var(--cody-canvas);
+  color: var(--cody-text);
+  font: inherit;
+}
+.ide-command-list [role=listbox] { overflow-y: auto; max-height: 285px; scrollbar-width: thin; }
+.ide-command-list button[role=option] {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  gap: 8px;
+  padding: 6px 10px;
+  white-space: normal;
+  text-align: left;
+}
+.ide-command-list kbd { white-space: nowrap; }
+.ide-command-list button[aria-selected=true], .ide-command-list > button {
+  background: var(--ide-file-active);
+  color: var(--ide-file-accent);
+}
+.ide-command-list p { margin: 4px 10px; color: var(--cody-text-muted); font-size: 12px; }

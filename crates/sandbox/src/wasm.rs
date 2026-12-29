@@ -704,10 +704,10 @@ impl WasmHost {
         config.consume_fuel(true);
         // Proposals a skill has no need for, switched off so their
         // implementations are not reachable from guest bytes at all.
-        // SIMD and relaxed-SIMD are not compiled in at all (wasmi's `simd`
-        // feature is off), which is stronger than switching them off here.
+        // Memory64 and SIMD are disabled at compile time. Reject start
+        // sections during validation, before instantiation can run any code.
         config
-            .wasm_memory64(false)
+            .allow_start_fn(false)
             .wasm_multi_memory(false)
             .wasm_custom_page_sizes(false)
             .wasm_wide_arithmetic(false)
@@ -738,8 +738,19 @@ impl WasmHost {
         origin: &str,
     ) -> Result<WasmOutcome, WasmError> {
         let started = Instant::now();
-        let module =
-            Module::new(&self.engine, wasm).map_err(|e| WasmError::Compile(e.to_string()))?;
+        let module = Module::new(&self.engine, wasm).map_err(|error| {
+            // Wasmi keeps TranslationError private. Only the diagnostic
+            // depends on this wording, enforcement is in allow_start_fn.
+            match error.kind() {
+                wasmi::errors::ErrorKind::Translation(reason)
+                    if reason.to_string()
+                        == "configuration disallows start functions but found one" =>
+                {
+                    WasmError::StartFunction
+                }
+                _ => WasmError::Compile(error.to_string()),
+            }
+        })?;
 
         // Name the offending import rather than letting the linker fail
         // generically: an operator debugging a refused skill needs to see that
@@ -791,19 +802,9 @@ impl WasmHost {
         };
         link(&mut linker).map_err(|e| WasmError::Runtime(e.to_string()))?;
 
-        // `Linker::instantiate` is deprecated in favour of
-        // `instantiate_and_start`, whose suggested way to suppress a `start`
-        // section is to pre-set fuel to zero and let it trap. That is weaker
-        // than what is wanted here: a module carrying start code is *refused*,
-        // legibly, rather than run-until-it-runs-out. `ensure_no_start` is only
-        // reachable through the deprecated call, so the deprecation is taken
-        // deliberately.
-        #[allow(deprecated)]
         let instance = linker
-            .instantiate(&mut store, &module)
-            .map_err(|e| WasmError::Compile(e.to_string()))?
-            .ensure_no_start(&mut store)
-            .map_err(|_| WasmError::StartFunction)?;
+            .instantiate_and_start(&mut store, &module)
+            .map_err(|e| WasmError::Compile(e.to_string()))?;
 
         let entry = instance
             .get_func(&store, "codypendent_run")
@@ -918,7 +919,7 @@ impl WasmHost {
                 wall: self.limits.wall,
             };
         }
-        if matches!(error.as_trap_code(), Some(wasmi::core::TrapCode::OutOfFuel)) {
+        if matches!(error.as_trap_code(), Some(wasmi::TrapCode::OutOfFuel)) {
             return WasmError::FuelExhausted {
                 fuel: self.limits.fuel,
             };
@@ -1078,6 +1079,19 @@ mod tests {
             }
             other => panic!("expected a named forbidden import, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_module_using_memory64_is_refused_at_validation() {
+        let err = run(
+            r#"(module
+                 (memory (export "memory") i64 1)
+                 (func (export "codypendent_run") (param i32) (result i32) i32.const 0))"#,
+            b"",
+            &profile(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, WasmError::Compile(_)));
     }
 
     #[test]

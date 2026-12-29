@@ -4,6 +4,10 @@
  */
 
 /**
+ * Stable identity of a human user in the control plane.
+ */
+type UserId = string;
+/**
  * Lifecycle state of a user account.
  */
 type UserState = ("active" | "suspended" | "deleted") | "unknown";
@@ -36,7 +40,7 @@ export interface AuthTokenResponse {
 interface User {
   created_at: string;
   display_name: string;
-  id: string;
+  id: UserId;
   primary_email?: string | null;
   state: UserState;
   updated_at: string;

@@ -8,15 +8,16 @@ import { ModelRecovery, useModelRecovery, type RecoverySnapshot } from "../src/u
 
 afterEach(resetFrameBus);
 const chronicle = { id: "a", sha256: "a".repeat(64), byte_length: 1, media_type: "application/json", sensitivity: { type: "Public" as const } };
-function setup() {
+function setup(alternative = "acp/codex") {
   const snapshot: RecoverySnapshot = { connected: true, epoch: 1, sessionId: "chat", attached: true, attaching: false,
     running: false, draftRevision: 0, modelRevision: 0, model: "broken", repository: "/repo", mode: "Build", view: "sessions" };
-  const models: ModelsView = { models: ["broken", "acp/codex", "ollama/coder"].map((id) => ({ id, provider: "acp", base_url: "", model: id, provider_id: null, context_tokens: null, key: { state: "missing" } })), pinned: "broken", configured: true, models_path: "", warnings: [] };
+  const ids = ["broken", alternative, "ollama/coder"];
+  const models: ModelsView = { models: ids.map((id) => ({ id, provider: id.startsWith("acp/") ? "acp" : "openai-compatible", base_url: "", model: id, provider_id: null, context_tokens: null, key: { state: "missing" } })), pinned: "broken", configured: true, models_path: "", warnings: [] };
   const options = {
     snapshot: () => snapshot,
     submit: vi.fn(async (_objective: string) => true),
     models: vi.fn(async () => models),
-    discover: vi.fn(async () => ({ added: [], default_model: null, detected: [], warnings: [], available_default_profiles: ["broken", "acp/codex", "ollama/coder"] })),
+    discover: vi.fn(async () => ({ added: [], default_model: null, detected: [], warnings: [], available_default_profiles: ids })),
     stage: vi.fn(async (model: string, current: () => boolean) => { if (current()) { snapshot.model = model; models.pinned = model; } }),
     status: vi.fn(), recovered: vi.fn(),
   };
@@ -30,11 +31,11 @@ function setup() {
 }
 
 it("retries the same accepted objective with at most two untried available defaults", async () => {
-  const s = setup();
+  const s = setup("remote/coder");
   await s.recovery.submit("Do the task");
   s.started(); s.failed();
   await waitFor(() => expect(s.options.submit).toHaveBeenCalledTimes(2));
-  expect(s.options.stage.mock.calls[0][0]).toBe("acp/codex");
+  expect(s.options.stage.mock.calls[0][0]).toBe("remote/coder");
   s.started("r2"); s.failed("r2");
   await waitFor(() => expect(s.options.submit).toHaveBeenCalledTimes(3));
   expect(s.options.stage.mock.calls[1][0]).toBe("ollama/coder");
@@ -89,6 +90,39 @@ it("tries an available route after provider billing refusal", async () => {
   s.failed("r1", "model driver error: API error 402 Payment Required: provider billing required");
   await waitFor(() => expect(s.options.submit).toHaveBeenCalledTimes(2));
   expect(s.options.stage.mock.calls[0][0]).toBe("acp/codex");
+});
+
+it.each([
+  ["acp/claude-acp#sonnet", "acp/claude-acp#sonnet"],
+  ["acp/codex-acp", null],
+  [null, "acp/claude-acp#sonnet"],
+  ["custom-subscription", "custom-subscription"],
+] as const)("keeps a failed subscription prompt on its selected route (%s, %s)", async (model, pinned) => {
+  const s = setup("vllm/osrt-ostinato-v7");
+  s.snapshot.model = model;
+  s.models.pinned = pinned;
+  s.models.models.push({ ...s.models.models[0], id: "custom-subscription", provider: "acp" });
+  await s.recovery.submit("Do the task");
+  s.started();
+  s.failed("r1", "ACP agent login required");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(s.options.discover).not.toHaveBeenCalled();
+  expect(s.options.stage).not.toHaveBeenCalled();
+  expect(s.options.submit).toHaveBeenCalledTimes(1);
+});
+
+it.each(["acp/claude-acp#sonnet", "hosted-auto"])("honours %s selected while discovery was running", async (id) => {
+  const s = setup();
+  s.options.discover.mockImplementationOnce(async () => {
+    s.models.pinned = id;
+    return { added: [], default_model: null, detected: [], warnings: [], available_default_profiles: ["ollama/coder"] };
+  });
+  await s.recovery.submit("Do the task");
+  s.started();
+  s.failed();
+  await waitFor(() => expect(s.options.models).toHaveBeenCalledTimes(2));
+  expect(s.options.stage).not.toHaveBeenCalled();
+  expect(s.options.submit).toHaveBeenCalledTimes(1);
 });
 
 it.each([

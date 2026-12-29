@@ -47,6 +47,8 @@
 //! `Completed`/`Cancelled`/`Failed` once the decision is known so an operator
 //! inspecting it sees a sensible outcome.
 
+mod binding;
+use binding::Publication as BoundPlan;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -62,7 +64,7 @@ use codypendent_integrations::github::model::NewPullRequest;
 use codypendent_integrations::github::{GitHubApi, GitHubError, RepoId};
 use codypendent_knowledge::{
     pending_pull_request_publications, plan_publication, record_publication,
-    record_pull_request_merge, DocStoreError, DocumentStatus, DocumentStore, PublishPlan,
+    record_publication_merge, DocStoreError, DocumentStatus, DocumentStore, PublishPlan,
     PublishTarget as KnowledgeTarget, PullRequestHandle,
 };
 use codypendent_protocol::document::PublishTarget as WireTarget;
@@ -78,12 +80,11 @@ use tracing::warn;
 const FALLBACK_BASE_BRANCH: &str = "main";
 
 /// Computes a `PublishDocument` plan, parks its approval, and (only once
-/// approved) executes the plan's Git action against `repository_root`.
+/// approved) executes it against the checkout pinned by the approval.
 #[derive(Clone)]
 pub struct KnowledgePublisher {
     pool: SqlitePool,
     approvals: ApprovalBroker,
-    repository_root: PathBuf,
     artifacts: ArtifactStore,
     /// The GitHub client the documentation-PR target calls, if a personal-mode
     /// token was discovered at startup (mirrors [`RuntimeExecutor::github`]).
@@ -102,13 +103,12 @@ impl KnowledgePublisher {
     pub fn new(
         pool: SqlitePool,
         approvals: ApprovalBroker,
-        repository_root: PathBuf,
+        _startup_repository: PathBuf,
         artifacts: ArtifactStore,
     ) -> Self {
         Self {
             pool,
             approvals,
-            repository_root,
             artifacts,
             github: None,
         }
@@ -141,13 +141,22 @@ impl KnowledgePublisher {
             let approval_id = ApprovalId::from_str(&approval)?;
             let run_id = RunId::from_str(&run)?;
             let document_id = DocumentId::from_str(&document)?;
-            let plan: PublishPlan = match serde_json::from_str(&plan_json) {
+            let plan: BoundPlan = match serde_json::from_str(&plan_json) {
                 Ok(plan) => plan,
                 Err(error) => {
-                    warn!(%approval_id, %error, "stored publish plan is corrupt");
+                    warn!(%approval_id, %error, "stored publish plan lacks valid checkout evidence, request a new approval");
                     set_publish_job_state(&self.pool, approval_id, "failed").await?;
-                    projections::set_run_state_with_outbox(&self.pool, run_id, RunState::Failed)
+                    self.approvals
+                        .expire_for_run(&self.pool, run_id, chrono::Utc::now())
                         .await?;
+                    finish(
+                        &self.pool,
+                        &self.artifacts,
+                        &self.approvals,
+                        run_id,
+                        RunState::Failed,
+                    )
+                    .await?;
                     continue;
                 }
             };
@@ -157,7 +166,6 @@ impl KnowledgePublisher {
                     tokio::spawn(execute_after_decision(
                         self.pool.clone(),
                         self.approvals.clone(),
-                        self.repository_root.clone(),
                         self.artifacts.clone(),
                         self.github.clone(),
                         approval_id,
@@ -170,7 +178,7 @@ impl KnowledgePublisher {
                 Some("approved") => {
                     tokio::spawn(execute_approved_plan(
                         self.pool.clone(),
-                        self.repository_root.clone(),
+                        self.approvals.clone(),
                         self.artifacts.clone(),
                         self.github.clone(),
                         approval_id,
@@ -182,14 +190,26 @@ impl KnowledgePublisher {
                 }
                 Some("rejected" | "expired") => {
                     set_publish_job_state(&self.pool, approval_id, "cancelled").await?;
-                    projections::set_run_state_with_outbox(&self.pool, run_id, RunState::Cancelled)
-                        .await?;
+                    finish(
+                        &self.pool,
+                        &self.artifacts,
+                        &self.approvals,
+                        run_id,
+                        RunState::Cancelled,
+                    )
+                    .await?;
                 }
                 Some(other) => {
                     warn!(%approval_id, state = other, "publish approval has invalid state");
                     set_publish_job_state(&self.pool, approval_id, "failed").await?;
-                    projections::set_run_state_with_outbox(&self.pool, run_id, RunState::Failed)
-                        .await?;
+                    finish(
+                        &self.pool,
+                        &self.artifacts,
+                        &self.approvals,
+                        run_id,
+                        RunState::Failed,
+                    )
+                    .await?;
                 }
                 None => {
                     // A crash can occur after the continuation is persisted but
@@ -198,8 +218,14 @@ impl KnowledgePublisher {
                     // leaving an unresolvable synthetic run forever.
                     warn!(%approval_id, "publish continuation has no approval row");
                     set_publish_job_state(&self.pool, approval_id, "failed").await?;
-                    projections::set_run_state_with_outbox(&self.pool, run_id, RunState::Failed)
-                        .await?;
+                    finish(
+                        &self.pool,
+                        &self.artifacts,
+                        &self.approvals,
+                        run_id,
+                        RunState::Failed,
+                    )
+                    .await?;
                 }
             }
         }
@@ -213,12 +239,7 @@ impl KnowledgePublisher {
         // built-and-unused. Never affects `recovered`'s count or fails
         // recovery: a poll failure here is a display concern, not a lost
         // write — the publication itself already landed.
-        let synced = sync_pull_request_merge_status(
-            &self.pool,
-            &self.repository_root,
-            self.github.as_deref(),
-        )
-        .await;
+        let synced = sync_pull_request_merge_status(&self.pool, self.github.as_deref()).await;
         if synced > 0 {
             tracing::info!(
                 updated = synced,
@@ -232,7 +253,7 @@ impl KnowledgePublisher {
 
 /// Poll GitHub for every OPEN documentation-PR publication's merge status
 /// (across every document) and reflect a merged one back via
-/// [`record_pull_request_merge`] (2026-08-13 review F9: "nothing reads PR
+/// [`record_publication_merge`] (2026-08-13 review F9: "nothing reads PR
 /// merge status back into a document" — this is that read-back; pairs with
 /// [`open_documentation_pr`] now persisting the handle there is something to
 /// read back). Best-effort throughout: a poll or write failure for one PR is
@@ -240,7 +261,6 @@ impl KnowledgePublisher {
 /// it never gates it. Returns how many publication rows were updated.
 async fn sync_pull_request_merge_status(
     pool: &SqlitePool,
-    repository_root: &Path,
     github: Option<&dyn GitHubApi>,
 ) -> usize {
     let Some(github) = github else {
@@ -256,21 +276,39 @@ async fn sync_pull_request_merge_status(
     if pending.is_empty() {
         return 0;
     }
-    let Some(repo) = crate::executor::resolve_github_repo(repository_root).await else {
-        return 0; // no GitHub remote to poll against
-    };
     let mut updated = 0usize;
     for publication in pending {
         let Some(pr_number) = publication.pr_number else {
             continue;
         };
+        // PR numbers are scoped to a GitHub repository. A daemon may have
+        // served many repositories, so only use the persisted PR URL.
+        let Some(slug) = publication
+            .pr_url
+            .as_deref()
+            .and_then(|url| url.strip_prefix("https://github.com/"))
+            .and_then(|path| path.strip_suffix(&format!("/pull/{pr_number}")))
+        else {
+            continue;
+        };
+        let Some((owner, name)) = slug.split_once('/') else {
+            continue;
+        };
+        if [owner, name].iter().any(|s| {
+            s.is_empty()
+                || matches!(*s, "." | "..")
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        }) {
+            continue;
+        }
+        let repo = RepoId::new(owner, name);
         match github.get_pull_request(&repo, pr_number).await {
             Ok(pr) if pr.merged => {
-                match record_pull_request_merge(
+                match record_publication_merge(
                     pool,
-                    publication.document_id,
-                    pr_number,
-                    true,
+                    &publication,
                     pr.merged_at.as_deref(),
                     pr.merge_commit_sha.as_deref(),
                 )
@@ -301,11 +339,11 @@ impl DocumentPublisher for KnowledgePublisher {
     fn publish(&self, request: PublishDocumentRequest) -> PublishDocumentFuture<'_> {
         let pool = self.pool.clone();
         let approvals = self.approvals.clone();
-        let repository_root = self.repository_root.clone();
         let artifacts = self.artifacts.clone();
         let github = self.github.clone();
         Box::pin(async move {
             let PublishDocumentRequest {
+                repository,
                 document_id,
                 target,
                 session_id,
@@ -326,7 +364,18 @@ impl DocumentPublisher for KnowledgePublisher {
             validate_target(&domain_target)
                 .map_err(|reason| CodypendentError::new("document.unsafe-target", reason, false))?;
             let plan = plan_publication(&doc, domain_target);
-            let target_description = describe_target(&plan.target);
+            let root = binding::checkout(&pool, session_id, repository)
+                .await
+                .map_err(internal_error)?;
+            if let codypendent_knowledge::Scope::Repository(id) = &doc.scope {
+                if *id != codypendent_knowledge::stable_repository_id(&root) {
+                    return Err(internal_error("Document belongs to a different repository"));
+                }
+            }
+            let bound = BoundPlan::bind(root, plan.clone())
+                .await
+                .map_err(internal_error)?;
+            let target_description = bound.description().map_err(internal_error)?;
             let (risk, capabilities) = risk_and_capabilities(&plan.target);
 
             // A document has no run of its own. Mint one in the caller's attached
@@ -349,27 +398,31 @@ impl DocumentPublisher for KnowledgePublisher {
             // If the process exits after either commit, startup can distinguish
             // a resumable approval from an incomplete request.
             let approval_id = ApprovalId::new();
-            persist_publish_job(&pool, approval_id, run_id, document_id, &plan)
-                .await
-                .map_err(internal_error)?;
+            if let Err(error) =
+                persist_publish_job(&pool, approval_id, run_id, document_id, &bound).await
+            {
+                finish(&pool, &artifacts, &approvals, run_id, RunState::Failed)
+                    .await
+                    .map_err(internal_error)?;
+                return Err(internal_error(error));
+            }
             if let Err(error) = approvals
                 .request_with_id_and_reuse(
                     &pool,
                     approval_id,
                     session_id,
                     run_id,
-                    None,
+                    bound.repository.to_str(),
                     action,
                     risk,
                     capabilities,
                     None,
-                    true,
+                    false,
                 )
                 .await
             {
                 let _ = set_publish_job_state(&pool, approval_id, "failed").await;
-                let _ =
-                    projections::set_run_state_with_outbox(&pool, run_id, RunState::Failed).await;
+                let _ = finish(&pool, &artifacts, &approvals, run_id, RunState::Failed).await;
                 return Err(internal_error(error));
             }
 
@@ -378,13 +431,12 @@ impl DocumentPublisher for KnowledgePublisher {
             tokio::spawn(execute_after_decision(
                 pool,
                 approvals,
-                repository_root,
                 artifacts,
                 github,
                 approval_id,
                 run_id,
                 document_id,
-                plan.clone(),
+                bound,
             ));
 
             Ok(PublishParked {
@@ -406,20 +458,19 @@ impl DocumentPublisher for KnowledgePublisher {
 async fn execute_after_decision(
     pool: SqlitePool,
     approvals: ApprovalBroker,
-    repository_root: PathBuf,
     artifacts: ArtifactStore,
     github: Option<Arc<dyn GitHubApi>>,
     approval_id: ApprovalId,
     run_id: RunId,
     document_id: DocumentId,
-    plan: PublishPlan,
+    plan: BoundPlan,
 ) {
     let decision = match approvals.await_decision(approval_id).await {
         Ok(decision) => decision,
         Err(error) => {
             warn!(%approval_id, %error, "publish approval waiter ended without a decision");
             let _ = set_publish_job_state(&pool, approval_id, "failed").await;
-            let _ = projections::set_run_state_with_outbox(&pool, run_id, RunState::Failed).await;
+            let _ = finish(&pool, &artifacts, &approvals, run_id, RunState::Failed).await;
             return;
         }
     };
@@ -427,13 +478,13 @@ async fn execute_after_decision(
     if decision != ApprovalDecision::Approve {
         // Reject (or an unrecognised future decision): zero writes.
         let _ = set_publish_job_state(&pool, approval_id, "cancelled").await;
-        let _ = projections::set_run_state_with_outbox(&pool, run_id, RunState::Cancelled).await;
+        let _ = finish(&pool, &artifacts, &approvals, run_id, RunState::Cancelled).await;
         return;
     }
 
     execute_approved_plan(
         pool,
-        repository_root,
+        approvals,
         artifacts,
         github,
         approval_id,
@@ -447,20 +498,28 @@ async fn execute_after_decision(
 #[allow(clippy::too_many_arguments)]
 async fn execute_approved_plan(
     pool: SqlitePool,
-    repository_root: PathBuf,
+    approvals: ApprovalBroker,
     artifacts: ArtifactStore,
     github: Option<Arc<dyn GitHubApi>>,
     approval_id: ApprovalId,
     run_id: RunId,
     document_id: DocumentId,
-    plan: PublishPlan,
+    plan: BoundPlan,
 ) {
     if let Err(error) = set_publish_job_state(&pool, approval_id, "executing").await {
         warn!(%approval_id, %error, "could not mark publish job executing");
-        let _ = projections::set_run_state_with_outbox(&pool, run_id, RunState::Failed).await;
+        let _ = finish(&pool, &artifacts, &approvals, run_id, RunState::Failed).await;
         return;
     }
 
+    if let Err(error) = plan.validate(&pool, approval_id, run_id, document_id).await {
+        warn!(%approval_id, %error, "publication changed after parking, fresh approval required");
+        let _ = set_publish_job_state(&pool, approval_id, "failed").await;
+        let _ = finish(&pool, &artifacts, &approvals, run_id, RunState::Failed).await;
+        return;
+    }
+    let repository_root = plan.repository;
+    let plan = plan.plan;
     match execute_plan(
         &repository_root,
         &pool,
@@ -483,8 +542,7 @@ async fn execute_approved_plan(
             {
                 warn!(%document_id, %error, "publish executed but recording it failed");
                 let _ = set_publish_job_state(&pool, approval_id, "failed").await;
-                let _ =
-                    projections::set_run_state_with_outbox(&pool, run_id, RunState::Failed).await;
+                let _ = finish(&pool, &artifacts, &approvals, run_id, RunState::Failed).await;
                 return;
             }
             // The status lifecycle was decorative: nothing ever left `Draft`.
@@ -500,15 +558,36 @@ async fn execute_approved_plan(
                 warn!(%document_id, %error, "published, but the status stayed draft");
             }
             let _ = set_publish_job_state(&pool, approval_id, "completed").await;
-            let _ =
-                projections::set_run_state_with_outbox(&pool, run_id, RunState::Completed).await;
+            let _ = finish(&pool, &artifacts, &approvals, run_id, RunState::Completed).await;
         }
         Err(error) => {
             warn!(%document_id, %error, "publish approved but execution failed");
             let _ = set_publish_job_state(&pool, approval_id, "failed").await;
-            let _ = projections::set_run_state_with_outbox(&pool, run_id, RunState::Failed).await;
+            let _ = finish(&pool, &artifacts, &approvals, run_id, RunState::Failed).await;
         }
     }
+}
+
+async fn finish(
+    pool: &SqlitePool,
+    artifacts: &ArtifactStore,
+    approvals: &ApprovalBroker,
+    run_id: RunId,
+    state: RunState,
+) -> anyhow::Result<()> {
+    codypendent_daemon::recovery::complete_system_run(
+        pool,
+        artifacts,
+        approvals.subscriptions(),
+        run_id,
+        state,
+        match state {
+            RunState::Completed => "Document publication completed",
+            RunState::Cancelled => "Document publication declined",
+            _ => "Document publication failed. Check the checkout and request a new approval.",
+        },
+    )
+    .await
 }
 
 async fn persist_publish_job(
@@ -516,7 +595,7 @@ async fn persist_publish_job(
     approval_id: ApprovalId,
     run_id: RunId,
     document_id: DocumentId,
-    plan: &PublishPlan,
+    plan: &BoundPlan,
 ) -> anyhow::Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
     sqlx::query(
@@ -745,6 +824,9 @@ async fn commit_on_docs_branch(
     }
 
     let result: Result<String, PublishExecError> = async {
+        binding::inspect_path(&scratch, path)
+            .await
+            .map_err(|e| PublishExecError::UnsafeTarget(e.to_string()))?;
         let full = scratch.join(path);
         if let Some(parent) = full.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -867,7 +949,17 @@ async fn run_git<S: AsRef<std::ffi::OsStr>>(
     args: &[S],
 ) -> Result<String, PublishExecError> {
     let mut command = tokio::process::Command::new("git");
-    command.current_dir(dir);
+    command.current_dir(dir).env("GIT_LITERAL_PATHSPECS", "1");
+    for key in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_WORK_TREE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        command.env_remove(key);
+    }
     for arg in args {
         command.arg(arg);
     }
@@ -1143,8 +1235,13 @@ mod tests {
         }
     }
 
-    fn publish_request(document_id: DocumentId, target: WireTarget) -> PublishDocumentRequest {
+    fn publish_request(
+        repository: &Path,
+        document_id: DocumentId,
+        target: WireTarget,
+    ) -> PublishDocumentRequest {
         PublishDocumentRequest {
+            repository: Some(repository.to_string_lossy().into_owned()),
             document_id,
             target,
             client_id: ClientId::new(),
@@ -1257,10 +1354,11 @@ mod tests {
         let subscriptions = SubscriptionHub::new();
         let mut live = subscriptions.subscribe(session_id);
         let approvals = ApprovalBroker::new().with_subscriptions(subscriptions);
-        let publisher = build_publisher(pool.clone(), approvals, repo, dir.path());
+        let publisher = build_publisher(pool.clone(), approvals, repo.clone(), dir.path());
 
         let parked = publisher
             .publish(PublishDocumentRequest {
+                repository: Some(repo.to_string_lossy().into_owned()),
                 document_id,
                 target: wire_target("docs/reachable.md"),
                 client_id: ClientId::new(),
@@ -1297,6 +1395,7 @@ mod tests {
 
         let parked = publisher
             .publish(publish_request(
+                &repo,
                 document_id,
                 wire_target("docs/architecture.md"),
             ))
@@ -1347,19 +1446,35 @@ mod tests {
         init_repo(&repo);
         let document_id = seed_document(&pool, "Architecture").await;
 
+        let startup = dir.path().join("startup");
+        let restart = dir.path().join("restart");
+        init_repo(&startup);
+        init_repo(&restart);
+        let session = SessionId::new();
+        ledger::create_session(&pool, session, "workspace")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE sessions SET repository=? WHERE id=?")
+            .bind(repo.to_string_lossy().as_ref())
+            .bind(session.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+
         // Daemon instance one parks the request and disappears before a
         // decision. Its in-memory waiter is deliberately not used again.
         let old_publisher = build_publisher(
             pool.clone(),
             ApprovalBroker::new(),
-            repo.clone(),
+            startup.clone(),
             dir.path(),
         );
         let parked = old_publisher
-            .publish(publish_request(
-                document_id,
-                wire_target("docs/recovered.md"),
-            ))
+            .publish(PublishDocumentRequest {
+                session_id: Some(session),
+                repository: None,
+                ..publish_request(&repo, document_id, wire_target("docs/recovered.md"))
+            })
             .await
             .expect("publish parks before restart");
 
@@ -1369,7 +1484,7 @@ mod tests {
         let recovered_publisher = build_publisher(
             pool.clone(),
             recovered_approvals.clone(),
-            repo.clone(),
+            restart.clone(),
             dir.path(),
         );
         assert_eq!(recovered_publisher.recover_pending().await.unwrap(), 1);
@@ -1383,7 +1498,137 @@ mod tests {
 
         wait_for_publication_count(&pool, document_id, 1).await;
         assert!(repo.join("docs/recovered.md").exists());
+        assert!(!startup.join("docs/recovered.md").exists());
+        assert!(!restart.join("docs/recovered.md").exists());
+        wait_for_terminal(&pool, session).await;
         wait_for_publish_job_state(&pool, parked.approval_id, "completed").await;
+    }
+
+    async fn wait_for_terminal(pool: &SqlitePool, session: SessionId) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let events = ledger::load_events(pool, session).await.unwrap();
+                let completed = events
+                    .iter()
+                    .filter(|e| matches!(&e.body, EventBody::RunCompleted { .. }))
+                    .count();
+                if completed > 0 {
+                    assert_eq!(completed, 1);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        use codypendent_daemon::commands::{ApplyContext, CommandProcessor};
+        use codypendent_daemon::principal::PeerPrincipal;
+        use codypendent_protocol::{ClientRole, Command, CommandBody, CommandId};
+        sqlx::query("UPDATE sessions SET owner_uid=42 WHERE id=?")
+            .bind(session.to_string())
+            .execute(pool)
+            .await
+            .unwrap();
+        CommandProcessor::default()
+            .apply(
+                pool,
+                ApplyContext {
+                    client_id: ClientId::new(),
+                    role: ClientRole::Controller,
+                    principal: PeerPrincipal::from_uid(42),
+                },
+                Command {
+                    command_id: CommandId::new(),
+                    idempotency_key: format!("close-{session}"),
+                    expected_revision: None,
+                    body: CommandBody::CloseSession {
+                        session_id: session,
+                    },
+                },
+            )
+            .await
+            .expect("the attached session closes immediately after publication");
+    }
+
+    #[tokio::test]
+    async fn missing_checkout_and_legacy_approval_cannot_write_to_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = temp_pool(dir.path()).await;
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let id = seed_document(&pool, "Legacy").await;
+        let publisher = build_publisher(
+            pool.clone(),
+            ApprovalBroker::new(),
+            repo.clone(),
+            dir.path(),
+        );
+        let target = wire_target("legacy.md");
+        assert!(publisher
+            .publish(PublishDocumentRequest {
+                repository: None,
+                ..publish_request(&repo, id, target.clone())
+            })
+            .await
+            .is_err());
+        let session = SessionId::new();
+        ledger::create_session(&pool, session, "legacy")
+            .await
+            .unwrap();
+        let parked = publisher
+            .publish(PublishDocumentRequest {
+                session_id: Some(session),
+                ..publish_request(&repo, id, target)
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE document_publish_jobs SET plan_json=json_extract(plan_json, '$.plan') WHERE approval_id=?")
+            .bind(parked.approval_id.to_string()).execute(&pool).await.unwrap();
+        let restarted = build_publisher(
+            pool.clone(),
+            ApprovalBroker::new(),
+            repo.clone(),
+            dir.path(),
+        );
+        assert_eq!(restarted.recover_pending().await.unwrap(), 0);
+        wait_for_terminal(&pool, session).await;
+        assert!(!repo.join("legacy.md").exists());
+    }
+
+    #[tokio::test]
+    async fn approval_cannot_overwrite_a_changed_preimage() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = temp_pool(dir.path()).await;
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let session = SessionId::new();
+        ledger::create_session(&pool, session, "workspace")
+            .await
+            .unwrap();
+        let document_id = seed_document(&pool, "Architecture").await;
+        let approvals = ApprovalBroker::new();
+        let publisher = build_publisher(pool.clone(), approvals.clone(), repo.clone(), dir.path());
+        let parked = publisher
+            .publish(PublishDocumentRequest {
+                session_id: Some(session),
+                ..publish_request(&repo, document_id, wire_target("notes.md"))
+            })
+            .await
+            .unwrap();
+        std::fs::write(repo.join("notes.md"), "user update").unwrap();
+        resolve(
+            &pool,
+            &approvals,
+            parked.approval_id,
+            ApprovalDecision::Approve,
+        )
+        .await;
+        wait_for_publish_job_state(&pool, parked.approval_id, "failed").await;
+        wait_for_terminal(&pool, session).await;
+        assert_eq!(
+            std::fs::read_to_string(repo.join("notes.md")).unwrap(),
+            "user update"
+        );
     }
 
     #[tokio::test]
@@ -1397,7 +1642,11 @@ mod tests {
         let publisher = build_publisher(pool.clone(), approvals.clone(), repo.clone(), dir.path());
 
         let error = publisher
-            .publish(publish_request(document_id, wire_target("../outside.md")))
+            .publish(publish_request(
+                &repo,
+                document_id,
+                wire_target("../outside.md"),
+            ))
             .await
             .expect_err("a path escaping the repository must be rejected");
         assert_eq!(error.code, "document.unsafe-target");
@@ -1422,7 +1671,11 @@ mod tests {
         let publisher = build_publisher(pool.clone(), approvals.clone(), repo.clone(), dir.path());
 
         let error = publisher
-            .publish(publish_request(document_id, wire_target("/etc/passwd")))
+            .publish(publish_request(
+                &repo,
+                document_id,
+                wire_target("/etc/passwd"),
+            ))
             .await
             .expect_err("an absolute path must be rejected");
         assert_eq!(error.code, "document.unsafe-target");
@@ -1440,6 +1693,7 @@ mod tests {
 
         let error = publisher
             .publish(publish_request(
+                &repo,
                 document_id,
                 WireTarget::DocsBranchCommit {
                     branch: "-x".to_string(),
@@ -1462,11 +1716,15 @@ mod tests {
         let publisher = build_publisher(pool.clone(), approvals.clone(), repo.clone(), dir.path());
         let head_before = git_output(&repo, &["rev-parse", "HEAD"]);
 
+        let session = SessionId::new();
+        ledger::create_session(&pool, session, "workspace")
+            .await
+            .unwrap();
         let parked = publisher
-            .publish(publish_request(
-                document_id,
-                wire_target("docs/architecture.md"),
-            ))
+            .publish(PublishDocumentRequest {
+                session_id: Some(session),
+                ..publish_request(&repo, document_id, wire_target("docs/architecture.md"))
+            })
             .await
             .expect("publish parks an approval");
 
@@ -1478,9 +1736,7 @@ mod tests {
         )
         .await;
 
-        // Give the (idle) background task a moment, then assert the repo and
-        // the publication history are both untouched.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_for_terminal(&pool, session).await;
         assert!(
             !repo.join("docs/architecture.md").exists(),
             "no file must land"
@@ -1509,6 +1765,7 @@ mod tests {
 
         let first = publisher
             .publish(publish_request(
+                &repo,
                 document_id,
                 wire_target("docs/architecture.md"),
             ))
@@ -1529,6 +1786,7 @@ mod tests {
         // execution must not create a second commit.
         let second = publisher
             .publish(publish_request(
+                &repo,
                 document_id,
                 wire_target("docs/architecture.md"),
             ))
@@ -1582,6 +1840,7 @@ mod tests {
 
         let parked = publisher
             .publish(publish_request(
+                &repo,
                 document_id,
                 wire_target("docs/architecture.md"),
             ))
@@ -1639,6 +1898,7 @@ mod tests {
 
         let first = publisher
             .publish(publish_request(
+                &repo,
                 document_id,
                 wire_target("docs/architecture.md"),
             ))
@@ -1660,6 +1920,7 @@ mod tests {
 
         let second = publisher
             .publish(publish_request(
+                &repo,
                 document_id,
                 wire_target("docs/architecture.md"),
             ))
@@ -1702,6 +1963,7 @@ mod tests {
 
         let parked = publisher
             .publish(publish_request(
+                &repo,
                 document_id,
                 WireTarget::DocsBranchCommit {
                     branch: "docs/publish".to_string(),
@@ -1775,6 +2037,7 @@ mod tests {
 
         let parked = publisher
             .publish(publish_request(
+                &repo,
                 document_id,
                 WireTarget::DocsBranchCommit {
                     branch: "docs/publish".to_string(),
@@ -1818,6 +2081,7 @@ mod tests {
 
         let parked = publisher
             .publish(publish_request(
+                &repo,
                 document_id,
                 WireTarget::DocsBranchCommit {
                     branch: "docs/publish".to_string(),
@@ -1863,7 +2127,7 @@ mod tests {
         };
 
         let first = publisher
-            .publish(publish_request(document_id, target()))
+            .publish(publish_request(&repo, document_id, target()))
             .await
             .unwrap();
         resolve(
@@ -1878,7 +2142,7 @@ mod tests {
         // A second publish to the SAME branch must reuse it (not fail trying
         // to re-create it) and leave exactly one worktree registered again.
         let second = publisher
-            .publish(publish_request(document_id, target()))
+            .publish(publish_request(&repo, document_id, target()))
             .await
             .unwrap();
         resolve(
@@ -1923,6 +2187,7 @@ mod tests {
 
         let parked = publisher
             .publish(publish_request(
+                &repo,
                 document_id,
                 wire_target("docs/architecture.md"),
             ))
@@ -2346,6 +2611,7 @@ mod tests {
 
         let parked = publisher
             .publish(publish_request(
+                &repo,
                 document_id,
                 WireTarget::DocumentationPr {
                     branch: "docs/publish".to_string(),
@@ -2418,6 +2684,7 @@ mod tests {
 
         let parked = publisher
             .publish(publish_request(
+                &repo,
                 document_id,
                 WireTarget::DocumentationPr {
                     branch: "docs/publish".to_string(),

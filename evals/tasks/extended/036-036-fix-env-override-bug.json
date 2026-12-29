@@ -1,15 +1,19 @@
 {
   "id": "036-fix-env-override-bug",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Allow overriding default port via PORT environment variable",
+  "repository_revision": "7c1876c64d3c696d096886b3d92554077272983ed55e8942bc7f3fbcc817398a",
+  "prompt": "Allow overriding default port via PORT environment variable. Return integer PORT or 8000 if absent. Raise ValueError for values outside 1..65535.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
-      "assert": "file-changed",
-      "path": "src/lib.rs"
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

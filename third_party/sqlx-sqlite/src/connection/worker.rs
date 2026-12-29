@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -6,22 +5,22 @@ use std::thread;
 
 use futures_channel::oneshot;
 use futures_intrusive::sync::{Mutex, MutexGuard};
+use sqlx_core::sql_str::SqlStr;
 use tracing::span::Span;
 
-use sqlx_core::describe::Describe;
 use sqlx_core::error::Error;
 use sqlx_core::transaction::{
     begin_ansi_transaction_sql, commit_ansi_transaction_sql, rollback_ansi_transaction_sql,
 };
 use sqlx_core::Either;
 
-use crate::connection::describe::describe;
 use crate::connection::establish::EstablishParams;
 use crate::connection::execute;
 use crate::connection::ConnectionState;
-use crate::{Sqlite, SqliteArguments, SqliteQueryResult, SqliteRow, SqliteStatement};
+use crate::{SqliteArguments, SqliteQueryResult, SqliteRow, SqliteStatement};
 
-use super::serialize::{deserialize, serialize, SchemaName, SqliteOwnedBuf};
+#[cfg(feature = "deserialize")]
+use crate::connection::deserialize::{deserialize, serialize, SchemaName, SqliteOwnedBuf};
 
 // Each SQLite connection has a dedicated thread.
 
@@ -53,24 +52,27 @@ impl WorkerSharedState {
 
 enum Command {
     Prepare {
-        query: Box<str>,
-        tx: oneshot::Sender<Result<SqliteStatement<'static>, Error>>,
+        query: SqlStr,
+        tx: oneshot::Sender<Result<SqliteStatement, Error>>,
     },
+    #[cfg(feature = "offline")]
     Describe {
-        query: Box<str>,
-        tx: oneshot::Sender<Result<Describe<Sqlite>, Error>>,
+        query: SqlStr,
+        tx: oneshot::Sender<Result<sqlx_core::describe::Describe<crate::Sqlite>, Error>>,
     },
     Execute {
-        query: Box<str>,
-        arguments: Option<SqliteArguments<'static>>,
+        query: SqlStr,
+        arguments: Option<SqliteArguments>,
         persistent: bool,
         tx: flume::Sender<Result<Either<SqliteQueryResult, SqliteRow>, Error>>,
         limit: Option<usize>,
     },
+    #[cfg(feature = "deserialize")]
     Serialize {
         schema: Option<SchemaName>,
         tx: oneshot::Sender<Result<SqliteOwnedBuf, Error>>,
     },
+    #[cfg(feature = "deserialize")]
     Deserialize {
         schema: Option<SchemaName>,
         data: SqliteOwnedBuf,
@@ -79,7 +81,7 @@ enum Command {
     },
     Begin {
         tx: rendezvous_oneshot::Sender<Result<(), Error>>,
-        statement: Option<Cow<'static, str>>,
+        statement: Option<SqlStr>,
     },
     Commit {
         tx: rendezvous_oneshot::Sender<Result<(), Error>>,
@@ -103,258 +105,301 @@ impl ConnectionWorker {
     pub(crate) async fn establish(params: EstablishParams) -> Result<Self, Error> {
         let (establish_tx, establish_rx) = oneshot::channel();
 
-        thread::Builder::new()
-            .name(params.thread_name.clone())
-            .spawn(move || {
-                let (command_tx, command_rx) = flume::bounded(params.command_channel_size);
+        let mut builder = thread::Builder::new().name(params.thread_name.clone());
 
-                let conn = match params.establish() {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        establish_tx.send(Err(e)).ok();
-                        return;
-                    }
-                };
+        // Only set a custom stack size if explicitly configured
+        if let Some(stack_size) = params.thread_stack_size {
+            builder = builder.stack_size(stack_size);
+        }
 
-                let shared = Arc::new(WorkerSharedState {
-                    transaction_depth: AtomicUsize::new(0),
-                    cached_statements_size: AtomicUsize::new(0),
-                    // note: must be fair because in `Command::UnlockDb` we unlock the mutex
-                    // and then immediately try to relock it; an unfair mutex would immediately
-                    // grant us the lock even if another task is waiting.
-                    conn: Mutex::new(conn, true),
-                });
-                let mut conn = shared.conn.try_lock().unwrap();
+        builder.spawn(move || {
+            let (command_tx, command_rx) = flume::bounded(params.command_channel_size);
 
-                if establish_tx
-                    .send(Ok(Self {
-                        command_tx,
-                        shared: Arc::clone(&shared),
-                    }))
-                    .is_err()
-                {
+            let conn = match params.establish() {
+                Ok(conn) => conn,
+                Err(e) => {
+                    establish_tx.send(Err(e)).ok();
                     return;
                 }
+            };
 
-                // If COMMIT or ROLLBACK is processed but not acknowledged, there would be another
-                // ROLLBACK sent when the `Transaction` drops. We need to ignore it otherwise we
-                // would rollback an already completed transaction.
-                let mut ignore_next_start_rollback = false;
+            let shared = Arc::new(WorkerSharedState {
+                transaction_depth: AtomicUsize::new(0),
+                cached_statements_size: AtomicUsize::new(0),
+                // note: must be fair because in `Command::UnlockDb` we unlock the mutex
+                // and then immediately try to relock it; an unfair mutex would immediately
+                // grant us the lock even if another task is waiting.
+                conn: Mutex::new(conn, true),
+            });
+            let mut conn = shared.conn.try_lock().unwrap();
 
-                for (cmd, span) in command_rx {
-                    let _guard = span.enter();
-                    match cmd {
-                        Command::Prepare { query, tx } => {
-                            tx.send(prepare(&mut conn, &query).map(|prepared| {
-                                update_cached_statements_size(
-                                    &conn,
-                                    &shared.cached_statements_size,
-                                );
-                                prepared
-                            }))
+            if establish_tx
+                .send(Ok(Self {
+                    command_tx,
+                    shared: Arc::clone(&shared),
+                }))
+                .is_err()
+            {
+                return;
+            }
+
+            // If COMMIT or ROLLBACK is processed but not acknowledged, there would be another
+            // ROLLBACK sent when the `Transaction` drops. We need to ignore it otherwise we
+            // would rollback an already completed transaction.
+            let mut ignore_next_start_rollback = false;
+
+            for (cmd, span) in command_rx {
+                let _guard = span.enter();
+                match cmd {
+                    Command::Prepare { query, tx } => {
+                        tx.send(prepare(&mut conn, query)).ok();
+
+                        // This may issue an unnecessary write on failure,
+                        // but it doesn't matter in the grand scheme of things.
+                        update_cached_statements_size(&conn, &shared.cached_statements_size);
+                    }
+                    #[cfg(feature = "offline")]
+                    Command::Describe { query, tx } => {
+                        tx.send(crate::connection::describe::describe(&mut conn, query))
                             .ok();
-                        }
-                        Command::Describe { query, tx } => {
-                            tx.send(describe(&mut conn, &query)).ok();
-                        }
-                        Command::Execute {
-                            query,
-                            arguments,
-                            persistent,
-                            tx,
-                            limit
-                        } => {
-                            let iter = match execute::iter(&mut conn, &query, arguments, persistent)
-                            {
-                                Ok(iter) => iter,
-                                Err(e) => {
-                                    tx.send(Err(e)).ok();
-                                    continue;
-                                }
-                            };
-
-                            match limit {
-                                None => {
-                                    for res in iter {
-                                        let has_error = res.is_err();
-                                        if tx.send(res).is_err() || has_error {
-                                            break;
-                                        }
-                                    }
-                                },
-                                Some(limit) => {
-                                    let mut iter = iter;
-                                    let mut rows_returned = 0;
-
-                                    while let Some(res) = iter.next() {
-                                        if let Ok(ok) = &res {
-                                            if ok.is_right() {
-                                                rows_returned += 1;
-                                                if rows_returned >= limit {
-                                                    drop(iter);
-                                                    let _ = tx.send(res);
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        let has_error = res.is_err();
-                                        if tx.send(res).is_err() || has_error {
-                                            break;
-                                        }
-                                    }
-                                },
+                    }
+                    Command::Execute {
+                        query,
+                        arguments,
+                        persistent,
+                        tx,
+                        limit,
+                    } => {
+                        let iter = match execute::iter(&mut conn, query, arguments, persistent) {
+                            Ok(iter) => iter,
+                            Err(e) => {
+                                tx.send(Err(e)).ok();
+                                continue;
                             }
+                        };
 
-                            update_cached_statements_size(&conn, &shared.cached_statements_size);
-                        }
-                        Command::Begin { tx, statement } => {
-                            let depth = shared.transaction_depth.load(Ordering::Acquire);
-
-                            let statement = match statement {
-                                // custom `BEGIN` statements are not allowed if
-                                // we're already in a transaction (we need to
-                                // issue a `SAVEPOINT` instead)
-                                Some(_) if depth > 0 => {
-                                    if tx.blocking_send(Err(Error::InvalidSavePointStatement)).is_err() {
+                        match limit {
+                            None => {
+                                for res in iter {
+                                    let has_error = res.is_err();
+                                    if tx.send(res).is_err() || has_error {
                                         break;
                                     }
-                                    continue;
-                                },
-                                Some(statement) => statement,
-                                None => begin_ansi_transaction_sql(depth),
-                            };
-                            let res =
-                                conn.handle
-                                    .exec(statement)
-                                    .map(|_| {
-                                        shared.transaction_depth.fetch_add(1, Ordering::Release);
-                                    });
-                            let res_ok = res.is_ok();
+                                }
+                            }
+                            Some(limit) => {
+                                let mut iter = iter;
+                                let mut rows_returned = 0;
 
-                            if tx.blocking_send(res).is_err() && res_ok {
-                                // The BEGIN was processed but not acknowledged. This means no
-                                // `Transaction` was created and so there is no way to commit /
-                                // rollback this transaction. We need to roll it back
-                                // immediately otherwise it would remain started forever.
-                                if let Err(error) = conn
-                                    .handle
-                                    .exec(rollback_ansi_transaction_sql(depth + 1))
-                                    .map(|_| {
-                                        shared.transaction_depth.fetch_sub(1, Ordering::Release);
-                                    })
-                                {
-                                    // The rollback failed. To prevent leaving the connection
-                                    // in an inconsistent state we shutdown this worker which
-                                    // causes any subsequent operation on the connection to fail.
-                                    tracing::error!(%error, "failed to rollback cancelled transaction");
-                                    break;
+                                while let Some(res) = iter.next() {
+                                    if let Ok(ok) = &res {
+                                        if ok.is_right() {
+                                            rows_returned += 1;
+                                            if rows_returned >= limit {
+                                                drop(iter);
+                                                let _ = tx.send(res);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    let has_error = res.is_err();
+                                    if tx.send(res).is_err() || has_error {
+                                        break;
+                                    }
                                 }
                             }
                         }
-                        Command::Commit { tx } => {
-                            let depth = shared.transaction_depth.load(Ordering::Acquire);
 
-                            let res = if depth > 0 {
-                                conn.handle
-                                    .exec(commit_ansi_transaction_sql(depth))
+                        update_cached_statements_size(&conn, &shared.cached_statements_size);
+                    }
+                    Command::Begin { tx, statement } => {
+                        let mut depth = shared.transaction_depth.load(Ordering::Acquire);
+
+                        if depth > 0 && !conn.handle.in_transaction() {
+                            shared.transaction_depth.store(0, Ordering::Release);
+                            depth = 0;
+                        }
+
+                        let is_custom_statement = statement.is_some();
+                        let statement = match statement {
+                            // custom `BEGIN` statements are not allowed if
+                            // we're already in a transaction (we need to
+                            // issue a `SAVEPOINT` instead)
+                            Some(_) if depth > 0 => {
+                                if tx
+                                    .blocking_send(Err(Error::InvalidSavePointStatement))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Some(statement) => statement,
+                            None => begin_ansi_transaction_sql(depth),
+                        };
+                        let res = conn.handle.exec(statement.as_str()).and_then(|res| {
+                            if is_custom_statement && !conn.handle.in_transaction() {
+                                return Err(Error::BeginFailed);
+                            }
+
+                            shared.transaction_depth.fetch_add(1, Ordering::Release);
+
+                            Ok(res)
+                        });
+                        let res_ok = res.is_ok();
+
+                        if tx.blocking_send(res).is_err() && res_ok {
+                            // The BEGIN was processed but not acknowledged. This means no
+                            // `Transaction` was created and so there is no way to commit /
+                            // rollback this transaction. We need to roll it back
+                            // immediately otherwise it would remain started forever.
+                            if let Err(error) = conn
+                                .handle
+                                .exec(rollback_ansi_transaction_sql(depth + 1).as_str())
+                                .map(|_| {
+                                    shared.transaction_depth.fetch_sub(1, Ordering::Release);
+                                })
+                            {
+                                if !conn.handle.in_transaction() {
+                                        shared.transaction_depth.store(0, Ordering::Release);
+                                    } else {
+                                        // The rollback failed. To prevent leaving the connection
+                                        // in an inconsistent state we shutdown this worker which
+                                        // causes any subsequent operation on the connection to fail.
+                                        tracing::error!(%error, "failed to rollback cancelled transaction");
+                                        break;
+                                    }
+                            }
+                        }
+                    }
+                    Command::Commit { tx } => {
+                        let depth = shared.transaction_depth.load(Ordering::Acquire);
+
+                        let res = if depth > 0 {
+                            let res = conn.handle
+                                    .exec(commit_ansi_transaction_sql(depth).as_str())
                                     .map(|_| {
                                         shared.transaction_depth.fetch_sub(1, Ordering::Release);
-                                    })
-                            } else {
-                                Ok(())
-                            };
-                            let res_ok = res.is_ok();
+                                    });
 
+                                if res.is_err() && !conn.handle.in_transaction() {
+                                    shared.transaction_depth.store(0, Ordering::Release);
+                                }
+
+                                res
+                        } else {
+                            Ok(())
+                        };
+                        let res_ok = res.is_ok();
+
+                        if tx.blocking_send(res).is_err() && res_ok {
+                            // The COMMIT was processed but not acknowledged. This means that
+                            // the `Transaction` doesn't know it was committed and will try to
+                            // rollback on drop. We need to ignore that rollback.
+                            ignore_next_start_rollback = true;
+                        }
+                    }
+                    Command::Rollback { tx } => {
+                        if ignore_next_start_rollback && tx.is_none() {
+                            ignore_next_start_rollback = false;
+                            continue;
+                        }
+
+                        let depth = shared.transaction_depth.load(Ordering::Acquire);
+
+                        let res = if depth > 0 {
+                            if !conn.handle.in_transaction() {
+                                    shared.transaction_depth.store(0, Ordering::Release);
+                                    Ok(())
+                                } else {
+                                    let res = conn.handle
+                                        .exec(rollback_ansi_transaction_sql(depth).as_str())
+                                        .map(|_| {
+                                            shared.transaction_depth.fetch_sub(1, Ordering::Release);
+                                        });
+
+                                    if res.is_err() && !conn.handle.in_transaction() {
+                                        shared.transaction_depth.store(0, Ordering::Release);
+                                        Ok(())
+                                    } else {
+                                        res
+                                    }
+                                }
+                        } else {
+                            Ok(())
+                        };
+
+                        let res_ok = res.is_ok();
+
+                        if let Some(tx) = tx {
                             if tx.blocking_send(res).is_err() && res_ok {
-                                // The COMMIT was processed but not acknowledged. This means that
-                                // the `Transaction` doesn't know it was committed and will try to
-                                // rollback on drop. We need to ignore that rollback.
+                                // The ROLLBACK was processed but not acknowledged. This means
+                                // that the `Transaction` doesn't know it was rolled back and
+                                // will try to rollback again on drop. We need to ignore that
+                                // rollback.
                                 ignore_next_start_rollback = true;
                             }
                         }
-                        Command::Rollback { tx } => {
-                            if ignore_next_start_rollback && tx.is_none() {
-                                ignore_next_start_rollback = false;
-                                continue;
-                            }
-
-                            let depth = shared.transaction_depth.load(Ordering::Acquire);
-
-                            let res = if depth > 0 {
-                                conn.handle
-                                    .exec(rollback_ansi_transaction_sql(depth))
-                                    .map(|_| {
-                                        shared.transaction_depth.fetch_sub(1, Ordering::Release);
-                                    })
-                            } else {
-                                Ok(())
-                            };
-
-                            let res_ok = res.is_ok();
-
-                            if let Some(tx) = tx {
-                                if tx.blocking_send(res).is_err() && res_ok {
-                                    // The ROLLBACK was processed but not acknowledged. This means
-                                    // that the `Transaction` doesn't know it was rolled back and
-                                    // will try to rollback again on drop. We need to ignore that
-                                    // rollback.
-                                    ignore_next_start_rollback = true;
-                                }
-                            }
-                        }
-                        Command::Serialize { schema, tx } => {
-                            tx.send(serialize(&mut conn, schema)).ok();
-                        }
-                        Command::Deserialize { schema, data, read_only, tx } => {
-                            tx.send(deserialize(&mut conn, schema, data, read_only)).ok();
-                        }
-                        Command::ClearCache { tx } => {
-                            conn.statements.clear();
-                            update_cached_statements_size(&conn, &shared.cached_statements_size);
-                            tx.send(()).ok();
-                        }
-                        Command::UnlockDb => {
-                            drop(conn);
-                            conn = futures_executor::block_on(shared.conn.lock());
-                        }
-                        Command::Ping { tx } => {
-                            tx.send(()).ok();
-                        }
-                        Command::Shutdown { tx } => {
-                            // drop the connection references before sending confirmation
-                            // and ending the command loop
-                            drop(conn);
-                            drop(shared);
-                            let _ = tx.send(());
-                            return;
-                        }
+                    }
+                    #[cfg(feature = "deserialize")]
+                    Command::Serialize { schema, tx } => {
+                        tx.send(serialize(&mut conn, schema)).ok();
+                    }
+                    #[cfg(feature = "deserialize")]
+                    Command::Deserialize {
+                        schema,
+                        data,
+                        read_only,
+                        tx,
+                    } => {
+                        tx.send(deserialize(&mut conn, schema, data, read_only))
+                            .ok();
+                    }
+                    Command::ClearCache { tx } => {
+                        conn.statements.clear();
+                        update_cached_statements_size(&conn, &shared.cached_statements_size);
+                        tx.send(()).ok();
+                    }
+                    Command::UnlockDb => {
+                        drop(conn);
+                        conn = futures_executor::block_on(shared.conn.lock());
+                    }
+                    Command::Ping { tx } => {
+                        tx.send(()).ok();
+                    }
+                    Command::Shutdown { tx } => {
+                        // drop the connection references before sending confirmation
+                        // and ending the command loop
+                        drop(conn);
+                        drop(shared);
+                        let _ = tx.send(());
+                        return;
                     }
                 }
-            })?;
+            }
+        })?;
 
         establish_rx.await.map_err(|_| Error::WorkerCrashed)?
     }
 
-    pub(crate) async fn prepare(&mut self, query: &str) -> Result<SqliteStatement<'static>, Error> {
-        self.oneshot_cmd(|tx| Command::Prepare {
-            query: query.into(),
-            tx,
-        })
-        .await?
+    pub(crate) async fn prepare(&mut self, query: SqlStr) -> Result<SqliteStatement, Error> {
+        self.oneshot_cmd(|tx| Command::Prepare { query, tx })
+            .await?
     }
 
-    pub(crate) async fn describe(&mut self, query: &str) -> Result<Describe<Sqlite>, Error> {
-        self.oneshot_cmd(|tx| Command::Describe {
-            query: query.into(),
-            tx,
-        })
-        .await?
+    #[cfg(feature = "offline")]
+    pub(crate) async fn describe(
+        &mut self,
+        query: SqlStr,
+    ) -> Result<sqlx_core::describe::Describe<crate::Sqlite>, Error> {
+        self.oneshot_cmd(|tx| Command::Describe { query, tx })
+            .await?
     }
 
     pub(crate) async fn execute(
         &mut self,
-        query: &str,
-        args: Option<SqliteArguments<'_>>,
+        query: SqlStr,
+        args: Option<SqliteArguments>,
         chan_size: usize,
         persistent: bool,
         limit: Option<usize>,
@@ -364,8 +409,8 @@ impl ConnectionWorker {
         self.command_tx
             .send_async((
                 Command::Execute {
-                    query: query.into(),
-                    arguments: args.map(SqliteArguments::into_static),
+                    query,
+                    arguments: args,
                     persistent,
                     tx,
                     limit,
@@ -378,10 +423,7 @@ impl ConnectionWorker {
         Ok(rx)
     }
 
-    pub(crate) async fn begin(
-        &mut self,
-        statement: Option<Cow<'static, str>>,
-    ) -> Result<(), Error> {
+    pub(crate) async fn begin(&mut self, statement: Option<SqlStr>) -> Result<(), Error> {
         self.oneshot_cmd_with_ack(|tx| Command::Begin { tx, statement })
             .await?
     }
@@ -406,6 +448,7 @@ impl ConnectionWorker {
         self.oneshot_cmd(|tx| Command::Ping { tx }).await
     }
 
+    #[cfg(feature = "deserialize")]
     pub(crate) async fn deserialize(
         &mut self,
         schema: Option<SchemaName>,
@@ -421,6 +464,7 @@ impl ConnectionWorker {
         .await?
     }
 
+    #[cfg(feature = "deserialize")]
     pub(crate) async fn serialize(
         &mut self,
         schema: Option<SchemaName>,
@@ -495,9 +539,9 @@ impl ConnectionWorker {
     }
 }
 
-fn prepare(conn: &mut ConnectionState, query: &str) -> Result<SqliteStatement<'static>, Error> {
+fn prepare(conn: &mut ConnectionState, query: SqlStr) -> Result<SqliteStatement, Error> {
     // prepare statement object (or checkout from cache)
-    let statement = conn.statements.get(query, true)?;
+    let statement = conn.statements.get(query.as_str(), true)?;
 
     let mut parameters = 0;
     let mut columns = None;
@@ -514,7 +558,7 @@ fn prepare(conn: &mut ConnectionState, query: &str) -> Result<SqliteStatement<'s
     }
 
     Ok(SqliteStatement {
-        sql: Cow::Owned(query.to_string()),
+        sql: query,
         columns: columns.unwrap_or_default(),
         column_names: column_names.unwrap_or_default(),
         parameters,

@@ -1,11 +1,19 @@
 {
   "id": "028-refactor-error-types",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Derive thiserror on custom error enum",
+  "repository_revision": "f2700d77e334ebe052e6bdeaa0691f3e740cd8c57a05fa14d54b764b04ab1195",
+  "prompt": "Derive thiserror on custom error enum. Derive Debug and thiserror::Error on ParseError with exact display messages 'missing field' and 'empty field' in variant order. Only edit src/lib.rs.",
   "policy": "coding-balanced",
   "expected": [
     {
+      "assert": "file-changed",
+      "path": "src/lib.rs"
+    },
+    {
       "assert": "tests-pass"
+    },
+    {
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

@@ -7,9 +7,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Error"
-              ],
+              "const": "Error",
               "type": "string"
             }
           },
@@ -21,9 +19,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Warning"
-              ],
+              "const": "Warning",
               "type": "string"
             }
           },
@@ -35,9 +31,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Information"
-              ],
+              "const": "Information",
               "type": "string"
             }
           },
@@ -49,9 +43,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Hint"
-              ],
+              "const": "Hint",
               "type": "string"
             }
           },
@@ -63,9 +55,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -81,18 +71,18 @@
       "properties": {
         "character": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "line": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "character",
-        "line"
+        "line",
+        "character"
       ],
       "type": "object"
     },
@@ -107,8 +97,8 @@
         }
       },
       "required": [
-        "end",
-        "start"
+        "start",
+        "end"
       ],
       "type": "object"
     }
@@ -135,10 +125,10 @@
     }
   },
   "required": [
-    "message",
     "path",
     "range",
-    "severity"
+    "severity",
+    "message"
   ],
   "title": "Diagnostic",
   "type": "object"

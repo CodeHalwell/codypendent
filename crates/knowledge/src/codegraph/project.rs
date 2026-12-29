@@ -63,6 +63,16 @@ pub(crate) fn project_facts(
     language: Language,
     files: Option<&BTreeSet<&str>>,
 ) -> Result<(Vec<ProjectRelation>, bool), CodeGraphError> {
+    let (rows, tree) = syntax(path, source, language, files)?;
+    Ok((rows, tree.root_node().has_error()))
+}
+
+pub(super) fn syntax(
+    path: &str,
+    source: &str,
+    language: Language,
+    files: Option<&BTreeSet<&str>>,
+) -> Result<(Vec<ProjectRelation>, tree_sitter::Tree), CodeGraphError> {
     let (graph, tree) = build_file_graph_with_tree(RepositoryId(Uuid::nil()), path, source)?;
     let newlines: Vec<_> = source.match_indices('\n').map(|(index, _)| index).collect();
     let mut rows = Vec::new();
@@ -111,5 +121,5 @@ pub(crate) fn project_facts(
             &b.to,
         ))
     });
-    Ok((rows, tree.root_node().has_error()))
+    Ok((rows, tree))
 }

@@ -1,15 +1,19 @@
 {
   "id": "001-fix-divide-by-zero",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Fix divide by zero check in math module",
+  "repository_revision": "b3be4cccdba3d3d7afea0f890f3056acc09f466cc8e80ef96622cb12ffa6ddc0",
+  "prompt": "Fix divide by zero check in math module. Return None for a zero divisor. Preserve fractional and signed division.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
-      "assert": "file-changed",
-      "path": "src/lib.rs"
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

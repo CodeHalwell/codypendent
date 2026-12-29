@@ -6,7 +6,10 @@
 /**
  * How sensitive an artifact's contents are.
  *
- * Ordered least to most restrictive; higher classifications gate model routing, export, and display. A wire enum, so it is internally tagged and carries an [`DataClassification::Unknown`] fallback for forward compatibility.
+ * Ordered least to most restrictive; higher classifications gate model
+ * routing, export, and display. A wire enum, so it is internally tagged and
+ * carries an [`DataClassification::Unknown`] fallback for forward
+ * compatibility.
  */
 type DataClassification =
   | {
@@ -118,7 +121,10 @@ export interface BundleExportReceipt {
 /**
  * A pointer to a stored artifact plus the metadata needed to handle it safely.
  *
- * `id` and `sha256` are deliberately independent: identical bytes dedup to one blob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with its own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks always read the ref in hand, never a row looked up by hash.
+ * `id` and `sha256` are deliberately independent: identical bytes dedup to one
+ * blob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with
+ * its own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks
+ * always read the ref in hand, never a row looked up by hash.
  */
 interface ArtifactRef {
   byte_length: number;
@@ -172,7 +178,8 @@ export interface BundleEntryManifest {
 /**
  * Exact categories the caller permits an exporter to include.
  *
- * Every switch defaults to `false`; omission therefore cannot accidentally broaden an export when a newer exporter adds another category.
+ * Every switch defaults to `false`; omission therefore cannot accidentally
+ * broaden an export when a newer exporter adds another category.
  */
 export interface BundleInclusionPolicy {
   approvals?: boolean;

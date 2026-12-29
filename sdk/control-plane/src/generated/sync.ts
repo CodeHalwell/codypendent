@@ -9,6 +9,10 @@
 type PublicationClass =
   "private-local" | "metadata-shared" | "content-shared" | "organization-knowledge" | "public-marketplace" | "unknown";
 /**
+ * Stable identity of a paired daemon instance.
+ */
+type DaemonId = string;
+/**
  * Kind of delta payload contained in an outbound synchronization batch.
  */
 export type SyncDeltaKind =
@@ -24,9 +28,33 @@ export type SyncDeltaKind =
     )
   | "unknown";
 /**
+ * Stable identity of a synchronization delta receipt.
+ */
+type SyncReceiptId = string;
+/**
+ * A 64-character lowercase hexadecimal SHA-256 digest.
+ */
+type Sha256Digest = string;
+/**
+ * Stable identity of a registered repository in the control plane.
+ */
+type RepositoryId = string;
+/**
+ * Stable identity of an organization.
+ */
+type OrganizationId = string;
+/**
+ * Stable identity of a projected shared session.
+ */
+type SharedSessionId = string;
+/**
  * Lifecycle state of a shared session projection.
  */
 export type SharedSessionState = ("running" | "completed" | "failed" | "pending-approval" | "cancelled") | "unknown";
+/**
+ * Stable identity of a tombstone record.
+ */
+type TombstoneId = string;
 /**
  * Reason for a durable tombstone.
  */
@@ -59,18 +87,19 @@ export interface SyncBatchResponse {
 export interface SyncReceipt {
   accepted_at: string;
   /**
-   * The class the control plane actually stored, after intersecting the requested class with the daemon's pairing ceiling. May be narrower than the class the daemon sent.
+   * The class the control plane actually stored, after intersecting the requested class
+   * with the daemon's pairing ceiling. May be narrower than the class the daemon sent.
    */
   class: PublicationClass;
-  daemon_id: string;
+  daemon_id: DaemonId;
   daemon_sequence: number;
   delta_kind: SyncDeltaKind;
   /**
    * True when this sequence had already been durably accepted and the delta was replayed.
    */
   duplicate?: boolean;
-  id: string;
-  payload_hash: string;
+  id: SyncReceiptId;
+  payload_hash: Sha256Digest;
 }
 /**
  * Explicit rejection of a delta during batch synchronization.
@@ -98,11 +127,13 @@ export interface SyncDelta {
   id: string;
   kind: SyncDeltaKind;
   payload: JsonValue;
-  payload_hash: string;
+  payload_hash: Sha256Digest;
   /**
-   * Repository this delta is scoped to, when the delta kind is repository-scoped. The control plane never trusts this value beyond selecting a projection target: the effective organization always comes from the authenticated daemon row.
+   * Repository this delta is scoped to, when the delta kind is repository-scoped.
+   * The control plane never trusts this value beyond selecting a projection target:
+   * the effective organization always comes from the authenticated daemon row.
    */
-  repository_id?: string | null;
+  repository_id?: RepositoryId | null;
   /**
    * Monotonic sequence number per paired daemon instance.
    */
@@ -113,9 +144,9 @@ export interface SyncDelta {
  * Outbound batch synchronization envelope sent by a daemon to the control plane.
  */
 export interface SyncEnvelope {
-  daemon_id: string;
+  daemon_id: DaemonId;
   deltas: SyncDelta[];
-  organization_id: string;
+  organization_id: OrganizationId;
   protocol_version: ProtocolVersion;
   sent_at: string;
 }
@@ -131,12 +162,12 @@ interface ProtocolVersion {
  */
 export interface SharedSession {
   class: PublicationClass;
-  daemon_id: string;
-  id: string;
+  daemon_id: DaemonId;
+  id: SharedSessionId;
   last_activity_at?: string | null;
-  organization_id: string;
+  organization_id: OrganizationId;
   remote_session_key: string;
-  repository_id: string;
+  repository_id: RepositoryId;
   started_at: string;
   state: SharedSessionState;
   /**
@@ -152,8 +183,8 @@ export interface SharedSession {
 export interface Tombstone {
   applied_at?: string | null;
   created_at: string;
-  id: string;
-  organization_id: string;
+  id: TombstoneId;
+  organization_id: OrganizationId;
   reason: TombstoneReason;
   subject_key: string;
   subject_kind: string;

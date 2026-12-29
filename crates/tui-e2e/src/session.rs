@@ -66,7 +66,11 @@ impl TuiSession {
             .take_writer()
             .map_err(|e| E2eError::Pty(e.to_string()))?;
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 1000)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+            rows.try_into().unwrap_or(std::num::NonZeroU16::MIN),
+            cols.try_into().unwrap_or(std::num::NonZeroU16::MIN),
+            1000,
+        )));
         let parser_clone = Arc::clone(&parser);
 
         let reader_handle = std::thread::spawn(move || {

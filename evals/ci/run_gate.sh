@@ -84,8 +84,21 @@ for _ in $(seq 1 50); do
 done
 
 echo "eval-gate: running the core suite against the deterministic stub model..." >&2
+# The deterministic stub is unpriced. A separate smoke manifest keeps its
+# plumbing baseline independent from the spend gate on candidate runs.
+SMOKE="$DATA_DIR/evals/tasks/smoke"
+mkdir -p "$SMOKE"
+ln -s "$REPO_ROOT/evals/fixtures" "$DATA_DIR/evals/fixtures"
+python3 - "$REPO_ROOT/evals/tasks/core" "$SMOKE" <<'PYTHON'
+import json, sys
+from pathlib import Path
+for path in Path(sys.argv[1]).glob("*.json"):
+    case=json.loads(path.read_text())
+    case.pop("maximum_cost_usd",None)
+    (Path(sys.argv[2])/path.name).write_text(json.dumps(case))
+PYTHON
 set +e
-CODYPENDENT_DATA_DIR="$DATA_DIR" "$BIN" eval run --suite core --report "$REPORT_PATH"
+CODYPENDENT_DATA_DIR="$DATA_DIR" "$BIN" eval run --suite "$SMOKE" --report "$REPORT_PATH"
 RUN_EXIT=$?
 set -e
 
@@ -112,7 +125,7 @@ if [ "${1:-}" = "--update-baseline" ]; then
   # an orphaned stub kept the default port bound and the NEXT gate run died
   # with "Address already in use".
   python3 "$REPO_ROOT/evals/ci/compare_baseline.py" "$REPORT_PATH" \
-    --baseline "$BASELINE" --update-baseline --note "$*"
+    --baseline "$BASELINE" --corpus-dir "$REPO_ROOT/evals/tasks/core" --update-baseline --note "$*"
   exit $?
 fi
 
@@ -128,7 +141,7 @@ if [ ! -s "$BASELINE" ] || [ "$(python3 -c "import json,sys; print(len(json.load
   if [ "${EVAL_GATE_ALLOW_BOOTSTRAP:-0}" = "1" ]; then
     echo "eval-gate: no baseline at $BASELINE — establishing one (explicit bootstrap; NOT a comparison)" >&2
     python3 "$REPO_ROOT/evals/ci/compare_baseline.py" "$REPORT_PATH" \
-      --baseline "$BASELINE" --update-baseline \
+      --baseline "$BASELINE" --corpus-dir "$REPO_ROOT/evals/tasks/core" --update-baseline \
       --note "bootstrap: established a baseline on request"
     exit 0
   fi

@@ -20,11 +20,11 @@
     }
   },
   "required": [
-    "left",
+    "title",
     "left_label",
-    "right",
     "right_label",
-    "title"
+    "left",
+    "right"
   ],
   "title": "DiffRequest",
   "type": "object"

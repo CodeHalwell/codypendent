@@ -109,7 +109,10 @@ def verify_image(image: Path, config: dict) -> None:
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=120)
         if result.returncode:
             raise ValueError(f"AppImage extraction failed: {result.stderr[-2000:]}")
-        verify_appdir(Path(temporary) / "squashfs-root", config)
+        appdir = Path(temporary) / "squashfs-root"
+        verify_appdir(appdir, config)
+        apple.run(sys.executable, HERE / "prepare-language-servers.py", "--verify",
+                  appdir / "usr/lib" / config["productName"] / "language-servers")
 
 
 def main() -> int:

@@ -1,11 +1,19 @@
 {
   "id": "037-add-compression-tests",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Add round-trip tests for gzip stream compression",
+  "repository_revision": "0f3d24b2406186ca1e36ccce5eb9c92d535424b3fcb656bff29a71918cd7b694",
+  "prompt": "Add round-trip tests for gzip stream compression. Round-trip binary payloads with embedded NUL bytes and empty streams. Add test_subject.py with executable top-level assert statements, importing from subject. Leave subject.py unchanged.",
   "policy": "coding-balanced",
   "expected": [
     {
+      "assert": "file-changed",
+      "path": "test_subject.py"
+    },
+    {
       "assert": "tests-pass"
+    },
+    {
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

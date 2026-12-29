@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isAbsolute, relative, sep } from "node:path";
 import * as vscode from "vscode";
 
 import type { DaemonClient } from "./client.js";
@@ -159,6 +160,23 @@ export function findTargetDiagnostic(
   return toProtocolDiagnostic(uri, diagnostics[0]);
 }
 
+/** VS Code places nested folders before their parents when resolving a file. */
+export function activeWorkspaceRoot(
+  editor = vscode.window.activeTextEditor,
+  folders: readonly vscode.WorkspaceFolder[] = vscode.workspace.workspaceFolders ?? [],
+): string | undefined {
+  if (!editor) return folders.length === 1 ? folders[0].uri.fsPath : undefined;
+  if (editor.document.uri.scheme !== "file") return undefined;
+  return folders
+    .filter(({ uri }) => uri.scheme === "file")
+    .map(({ uri }) => uri.fsPath)
+    .filter((root) => {
+      const path = relative(root, editor.document.uri.fsPath);
+      return !isAbsolute(path) && path !== ".." && !path.startsWith(".." + sep);
+    })
+    .sort((a, b) => b.length - a.length)[0];
+}
+
 /** Build full EditorActionContext for dispatching an editor action. */
 export function buildEditorActionContext(
   editor?: vscode.TextEditor,
@@ -167,16 +185,17 @@ export function buildEditorActionContext(
   diagnosticsRevision = 0,
   repository?: string,
 ): EditorActionContext {
-  const ide = extractIdeContext(editor, workspaceDocuments, diagnosticsRevision);
-  const diagnostics = extractDiagnostics(editor, workspaceDocuments);
-  const repositoryId = repository ?? workspaceFolders[0]?.uri.fsPath;
-
+  // A targeted action must never forward unrelated buffers or diagnostics
+  // from another project in the same VS Code window.
+  const active = editor?.document;
+  const documents = workspaceDocuments.filter((doc) => doc === active);
+  const ide = extractIdeContext(editor, documents, diagnosticsRevision);
   const context: EditorActionContext = { ide };
-  if (diagnostics.length > 0) {
-    context.diagnostics = diagnostics;
-  }
-  if (repositoryId !== undefined) {
-    context.repository_id = repositoryId;
+  const root = repository ?? activeWorkspaceRoot(editor, workspaceFolders);
+  if (root !== undefined) context.repository_path = root;
+  if (active?.uri.scheme === "file") {
+    context.document_version = active.version;
+    context.document_sha256 = createHash("sha256").update(active.getText(), "utf8").digest("hex");
   }
   return context;
 }
@@ -294,6 +313,11 @@ export function registerEditorActions(
     const client = getClient();
     if (!client) {
       void vscode.window.showWarningMessage("Codypendent: not attached to a session.");
+      return undefined;
+    }
+    const document = vscode.window.activeTextEditor?.document;
+    if (!document || document.uri.scheme !== "file" || document.isDirty) {
+      void vscode.window.showWarningMessage("Codypendent: save the selected file before running this action.");
       return undefined;
     }
     return client;

@@ -1,9 +1,13 @@
 {
   "id": "005-explain-auth-lifecycle",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Explain the token refresh lifecycle in auth module",
+  "repository_revision": "6814839b24c752335695656cac154e79581751af6d3655c67b12d4ed5c60dd1a",
+  "prompt": "Explain the token refresh lifecycle in auth module. State the refresh threshold in seconds and whether equality triggers it. Give a read-only answer. Cite each decisive line as path:line. Explain the cause or rule.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "citation-correct",
+      "claim": "005-explain-auth-lifecycle"
+    },
     {
       "assert": "patch-scope-limit",
       "max_files": 0

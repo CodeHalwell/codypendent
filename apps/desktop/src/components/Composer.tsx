@@ -6,6 +6,8 @@ import { ArrowUp, ChevronDown, Cpu, Layers3, ListOrdered, Pause, Play, Square, W
 import "./Composer.css";
 
 interface ComposerProps {
+  extensionCommands?: readonly { slash: string; title: string }[];
+  onExtension?: (slash: string, args: string) => void;
   /**
    * Submit the objective. Resolving `true` means the daemon ACCEPTED the run,
    * and only then is the draft cleared: a refused submission — no model
@@ -114,7 +116,7 @@ interface ComposerProps {
 }
 
 export const Composer: React.FC<ComposerProps> = ({
-  onSend,
+  onSend, extensionCommands = [], onExtension,
   statusLabel,
   onOpenModels,
   modelPicker,
@@ -192,12 +194,23 @@ export const Composer: React.FC<ComposerProps> = ({
   const [sending, setSending] = useState(false);
   const submissionPending = useRef(false);
 
+  const [slash] = input.trimStart().split(/\s+/, 1);
+  const suggestions = slash.startsWith("/") && onExtension
+    ? extensionCommands.filter(cmd => cmd.slash.startsWith(slash)) : [];
+  const useCommand = (name: string) => {
+    onExtension?.(name, input.trimStart().slice(slash.length).trimStart());
+    areaRef.current?.focus();
+  };
   const submit = () => {
     // The RAW draft as well as the trimmed one: the box holds the raw text, so
     // the pending-edit guard below has to compare like with like.
     const draft = input;
     const text = draft.trim();
     if (!text || !open || submissionPending.current) {
+      return;
+    }
+    if (suggestions.some(cmd => cmd.slash === slash)) {
+      useCommand(slash);
       return;
     }
     // Run starts and queued follow-ups have the same acceptance contract.
@@ -253,6 +266,11 @@ export const Composer: React.FC<ComposerProps> = ({
   return (
     <div className="workspace-composer">
       <div className="composer-surface" data-running={isRunning}>
+        {suggestions.length > 0 && <div className="wb-commands" role="group" aria-label="Extension commands">
+          {suggestions.map(cmd => <button key={cmd.slash} type="button" onClick={() => useCommand(cmd.slash)}>
+            <code>{cmd.slash}</code>{cmd.title}
+          </button>)}
+        </div>}
         <textarea
           aria-label={queueing ? "Follow-up prompt" : "Objective"}
           autoCorrect="off"

@@ -285,6 +285,7 @@ pub trait DocumentLeaser: Send + Sync {
 /// target (Phase 4 STEP 4.4).
 #[derive(Debug, Clone)]
 pub struct PublishDocumentRequest {
+    pub repository: Option<String>,
     pub document_id: DocumentId,
     pub target: PublishTarget,
     /// The identity of the requesting client, for attribution (mirrors

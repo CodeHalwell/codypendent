@@ -29,6 +29,8 @@ pub enum Probe {
     /// its complaint and exits non-zero, so the exit code alone separates the
     /// two.
     VersionExitsZero,
+    /// `gopls version` exits zero while `gopls --version` rejects the flag.
+    VersionSubcommand,
     /// The server has **no** zero-exit invocation, so an exit code cannot
     /// separate "broken" from "working". Prove it the way the manager will
     /// actually use it: spawn it with [`spawn_args`] and require it to still
@@ -68,7 +70,7 @@ pub const GOPLS: ServerSpec = ServerSpec {
     id: "gopls",
     extensions: &[".go"],
     binary: "gopls",
-    probe: Probe::VersionExitsZero,
+    probe: Probe::VersionSubcommand,
 };
 
 pub const CLANGD: ServerSpec = ServerSpec {
@@ -186,10 +188,18 @@ pub fn pyright_root(file: &Path, worktree: &Path) -> Option<PathBuf> {
     Some(worktree_canon)
 }
 
+pub fn rust_initialization() -> serde_json::Value {
+    serde_json::json!({
+        "cargo": {"buildScripts": {"enable": false}},
+        "procMacro": {"enable": false},
+        "checkOnSave": false
+    })
+}
+
 /// pyright initialization options: `{"pythonPath": …}` resolved from
 /// $VIRTUAL_ENV, `<root>/.venv`, `<root>/venv` (`bin/python`, or
 /// `Scripts/python.exe` on Windows) — first that exists wins; `{}` when
-/// none (server.ts line 500). rust-analyzer takes `{}`.
+/// none (server.ts line 500).
 pub fn pyright_initialization(root: &Path) -> serde_json::Value {
     let root_canon = canonical_or_original(root);
 

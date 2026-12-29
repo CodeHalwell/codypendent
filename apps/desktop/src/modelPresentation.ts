@@ -1,6 +1,6 @@
 /** Display names only. Provider IDs and model coordinates remain unchanged. */
 export const HOSTED_AUTO_MODEL_ID = "hosted-auto";
-export const HOSTED_AUTO_DESCRIPTION = "Route by task difficulty. Primary attempts can retry on the stronger tier.";
+export const HOSTED_AUTO_DESCRIPTION = "Route by task difficulty. Subscription routes also consider past checks and your ratings.";
 export const HOSTED_CRITIQUE_MODEL_ID = "hosted-critique";
 export const HOSTED_CRITIQUE_DESCRIPTION = "GPT-6.2 Sol implements the task, then a different hosted model reviews the patch.";
 
@@ -49,6 +49,10 @@ export function modelVersionLabel(value: string): string {
   return [name, ...hints].join(" · ");
 }
 
+// Copilot uses "auto" as Fusion's wire ID. Other agents can use it
+// for an unspecified model, so only recognise the two Copilot adapters.
+const isCopilot = (id: string) => /^acp\/(?:copilot|github-copilot-cli)(?:@[^#]+)?(?:#|$)/.test(id);
+
 export function modelLabel(id: string): string {
   if (!id) return "Choose model";
   if (id === HOSTED_AUTO_MODEL_ID) return "Hosted Auto";
@@ -57,6 +61,10 @@ export function modelLabel(id: string): string {
     const coordinate = id.slice(4);
     const marker = coordinate.indexOf("#");
     const agent = providerLabel(marker < 0 ? coordinate : coordinate.slice(0, marker));
+    if (isCopilot(id)) {
+      if (marker < 0) return `${agent} · Fusion (default)`;
+      if (coordinate.slice(marker + 1) === "auto") return `${agent} · Fusion`;
+    }
     if (marker < 0) return `${agent} · Default`;
     let version = modelVersionLabel(coordinate.slice(marker + 1));
     if (agent === "Claude") version = version.replace(/^Claude\s+/i, "");
@@ -76,6 +84,7 @@ export function modelLabel(id: string): string {
 /** Message attribution is the recorded identity, never the current selection. */
 export function messageModelLabel(id?: string): string {
   if (!id) return "Model not recorded";
+  if (isCopilot(id) && id.endsWith("#auto")) return modelLabel(id);
   if (id.startsWith("acp/") && (!id.includes("#") || /#(?:default|auto)$/i.test(id))) {
     return `${providerLabel(id)} · Model not reported`;
   }

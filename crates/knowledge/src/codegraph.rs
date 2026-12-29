@@ -20,7 +20,7 @@
 //! Persistence mirrors the house conventions ([`crate::outbox`],
 //! `daemon::artifacts`): a stateless free function takes `pool: &SqlitePool`,
 //! (de)serializes rows by binding columns, and does every write inside a single
-//! `pool.begin()` transaction that also appends the index-outbox rows so the
+//! transaction that also appends the index-outbox rows so the
 //! authoritative write and its `SymbolChanged` events are atomic.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -40,12 +40,14 @@ use crate::types::{
     GitRevision, LanguageId, SymbolKey, AGENT_ASSERTED_CONFIDENCE, SYNTAX_CALL_CONFIDENCE,
 };
 
+pub mod discovery;
 mod import_resolution;
 mod project;
 pub(crate) use project::project_facts;
 mod test_syntax;
 pub use test_syntax::python_test_fingerprints;
 mod traversal;
+mod typescript;
 pub use traversal::{
     GraphDirection, GraphTraversal, GraphTraversalKind, GraphTraversalMetadata, TraversalEdge,
     TRAVERSAL_DEFAULT_LIMIT, TRAVERSAL_MAX_LIMIT, TRAVERSAL_MAX_OFFSET,
@@ -321,6 +323,7 @@ where
     // 1. Fold every file in place. Each call is its own transaction and is
     //    authoritative for its own path, so the graph is complete throughout —
     //    a mixture of this scan's rows and the previous one's, never a gap.
+    let mut last_gap = tokio::time::Instant::now();
     let mut folded = Vec::with_capacity(files.len());
     let mut scanned: HashSet<&str> = HashSet::with_capacity(files.len());
     for (path, source) in &files {
@@ -331,6 +334,7 @@ where
             edges: delta.edges.len(),
         });
         scanned.insert(*path);
+        yield_to_foreground(pool, &mut last_gap).await;
     }
 
     // 2. Retire the paths the scan did not see. This is the only job the wipe
@@ -341,6 +345,7 @@ where
     if coverage == ScanCoverage::Truncated {
         for (path, source) in &files {
             import_resolution::reconcile_file(pool, repository, path, source).await?;
+            yield_to_foreground(pool, &mut last_gap).await;
         }
         let after = non_syntax_edge_count(pool, repository).await?;
         return Ok(RepositoryRebuild {
@@ -351,7 +356,7 @@ where
     }
     for path in stored_source_paths(pool, repository).await? {
         match path {
-            Some(path) if scanned.contains(path.as_str()) => {}
+            Some(path) if scanned.contains(path.as_str()) => continue,
             Some(path) => {
                 let nodes = remove_file_graph(pool, repository, &path).await?;
                 if nodes > 0 {
@@ -364,12 +369,14 @@ where
             // the wipe used to take them and nothing else would.
             None => retired.nodes += remove_pathless_nodes(pool, repository).await?,
         }
+        yield_to_foreground(pool, &mut last_gap).await;
     }
 
     // Resolve only after all definitions and retirements are visible, so file
     // ordering cannot hide a target or bind a call to a deleted file.
     for (path, source) in &files {
         import_resolution::reconcile_file(pool, repository, path, source).await?;
+        yield_to_foreground(pool, &mut last_gap).await;
     }
     let after = non_syntax_edge_count(pool, repository).await?;
     Ok(RepositoryRebuild {
@@ -377,6 +384,40 @@ where
         retired,
         edges: CarriedEdges { before, after },
     })
+}
+
+// SQLite's busy handler sleeps between attempts. Immediate reacquisition after
+// each file commit can starve a waiting run even with short transactions. Only
+// pause between transactions, and only if another connection is checked out.
+async fn yield_to_foreground(pool: &SqlitePool, last_gap: &mut tokio::time::Instant) {
+    use tokio::time::{sleep, Duration, Instant};
+    if last_gap.elapsed() < Duration::from_millis(100) {
+        return;
+    }
+    // Let SQLx return this scan's own connection to the pool first.
+    tokio::task::yield_now().await;
+    if pool.num_idle() < pool.size() as usize {
+        sleep(Duration::from_millis(20)).await;
+    }
+    *last_gap = Instant::now();
+}
+
+#[tokio::test]
+async fn graph_rebuild_leaves_a_write_window_for_other_connections() {
+    use tokio::time::{advance, pause, Duration, Instant};
+    let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    let foreground = pool.acquire().await.unwrap();
+    pause();
+    let mut gap = Instant::now();
+    let start = gap;
+    yield_to_foreground(&pool, &mut gap).await;
+    assert_eq!(Instant::now(), start);
+    advance(Duration::from_millis(101)).await;
+    let due = Instant::now();
+    yield_to_foreground(&pool, &mut gap).await;
+    assert!(gap >= due + Duration::from_millis(20));
+    assert_eq!(gap, Instant::now());
+    drop(foreground);
 }
 
 /// How many edges in `repository` no parser could have produced — everything
@@ -829,7 +870,9 @@ async fn upsert_file_graph_inner(
     let now = Utc::now();
     let created_at = now.to_rfc3339();
 
-    let mut tx = pool.begin().await?;
+    // Reserve the writer before reading symbol IDs. A competing WAL commit
+    // would otherwise make our snapshot impossible to upgrade for the write.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
     // 1. Upsert every node, preserving ids for re-seen symbols.
     let mut ids: Vec<CodeNodeId> = Vec::with_capacity(built.nodes.len());
@@ -1201,42 +1244,6 @@ pub fn has_unittest_case(source: &str) -> bool {
     false
 }
 
-#[cfg(test)]
-mod unittest_discovery_tests {
-    use super::has_unittest_case;
-
-    #[test]
-    fn resolves_decorated_cases_and_import_bindings() {
-        for (imports, base) in [
-            ("import os, unittest as ut", "ut.TestCase"),
-            ("from unittest import TestCase, skip", "TestCase"),
-            (
-                "from unittest import (\n    skip,\n    TestCase as Case,\n)",
-                "Case",
-            ),
-        ] {
-            let source = format!(
-                "{imports}\n@dec(True)\nclass Suite({base}):\n    @dec(False)\n    def test_item(self): pass\n"
-            );
-            assert!(has_unittest_case(&source), "{source}");
-        }
-    }
-
-    #[test]
-    fn rejects_unrelated_classes_and_unused_import_names() {
-        for (imports, base) in [
-            ("from .unittest import TestCase", "TestCase"),
-            ("from other import TestCase, skip", "TestCase"),
-            ("import unittest as ut", "unittest.TestCase"),
-            ("from unittest import TestCase as Case", "TestCase"),
-        ] {
-            let source =
-                format!("{imports}\nclass Suite({base}):\n    def test_item(self): pass\n");
-            assert!(!has_unittest_case(&source), "{source}");
-        }
-    }
-}
-
 // --------------------------------------------------------------------------
 // Semantic layer — LSP/compiler edge supersession (STEP 4.5)
 // --------------------------------------------------------------------------
@@ -1462,7 +1469,7 @@ async fn apply_semantic_edges(
     let created_at = now.to_rfc3339();
     let mut results = Vec::with_capacity(edges.len());
 
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     for edge in edges {
         let from = resolve_node_id(&mut *tx, repository, &edge.from_symbol_key).await?;
         let to = resolve_node_id(&mut *tx, repository, &edge.to_symbol_key).await?;
@@ -1858,7 +1865,7 @@ async fn retire_absent_nodes(
             "DELETE FROM code_edges WHERE from_node IN ({placeholders}) \
              OR to_node IN ({placeholders})"
         );
-        let mut edges_query = sqlx::query(&edges_sql);
+        let mut edges_query = sqlx::query(sqlx::AssertSqlSafe(edges_sql));
         for _ in 0..2 {
             for id in chunk {
                 edges_query = edges_query.bind(id.to_string());
@@ -1867,7 +1874,7 @@ async fn retire_absent_nodes(
         edges_query.execute(&mut *conn).await?;
 
         let nodes_sql = format!("DELETE FROM code_nodes WHERE id IN ({placeholders})");
-        let mut nodes_query = sqlx::query(&nodes_sql);
+        let mut nodes_query = sqlx::query(sqlx::AssertSqlSafe(nodes_sql));
         for id in chunk {
             nodes_query = nodes_query.bind(id.to_string());
         }
@@ -1947,7 +1954,7 @@ async fn direct_caller_ids(
              WHERE e.to_node IN ({placeholders}) AND n.repository = ? \
              AND e.relation IN ('calls', 'references')"
         );
-        let mut query = sqlx::query_as::<_, (String,)>(&sql);
+        let mut query = sqlx::query_as::<_, (String,)>(sqlx::AssertSqlSafe(sql));
         for node in chunk {
             query = query.bind(node.to_string());
         }
@@ -1978,7 +1985,8 @@ async fn nodes_by_ids(
             "SELECT id, language, package, source_path, qualified_name, kind, signature_hash, \
              revision, created_at FROM code_nodes WHERE repository = ? AND id IN ({placeholders})"
         );
-        let mut query = sqlx::query_as::<_, NodeRow>(&sql).bind(repository.to_string());
+        let mut query =
+            sqlx::query_as::<_, NodeRow>(sqlx::AssertSqlSafe(sql)).bind(repository.to_string());
         for id in chunk {
             query = query.bind(id.to_string());
         }
@@ -2260,7 +2268,8 @@ pub async fn find_symbols(
              FROM code_nodes WHERE repository = ? AND {predicate} \
              ORDER BY created_at ASC, id ASC LIMIT ?"
         );
-        let mut query = sqlx::query_as::<_, NodeRow>(&sql).bind(repository.to_string());
+        let mut query =
+            sqlx::query_as::<_, NodeRow>(sqlx::AssertSqlSafe(sql)).bind(repository.to_string());
         for pattern in &patterns {
             query = query.bind(pattern);
         }
@@ -2383,7 +2392,7 @@ async fn resolve_path_seeds(
     ] {
         let sql =
             format!("SELECT id, source_path FROM code_nodes WHERE repository = ? AND {predicate}");
-        let rows: Vec<(String, Option<String>)> = sqlx::query_as(&sql)
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(repository.to_string())
             .bind(&pattern)
             .fetch_all(pool)
@@ -2794,6 +2803,25 @@ fn build_file_graph(
     build_file_graph_with_tree(repository, path, source).map(|(graph, _)| graph)
 }
 
+fn parse_tree(parser: &mut Parser, language: Language, source: &str) -> Option<tree_sitter::Tree> {
+    let tree = parser.parse(source, None)?;
+    if matches!(language, Language::TypeScript | Language::Tsx) && tree.root_node().has_error() {
+        return Some(typescript::retry(parser, source, &tree).unwrap_or(tree));
+    }
+    Some(tree)
+}
+
+fn call_function(call: Node<'_>) -> Option<Node<'_>> {
+    let function = call.child_by_field_name("function")?;
+    if function.kind() == "await_expression" && call.child_by_field_name("type_arguments").is_some()
+    {
+        return function
+            .named_children(&mut function.walk())
+            .find(|node| !node.is_extra());
+    }
+    Some(function)
+}
+
 fn build_file_graph_with_tree(
     repository: RepositoryId,
     path: &str,
@@ -2816,8 +2844,7 @@ fn build_file_graph_with_tree(
     parser
         .set_language(&language.grammar())
         .map_err(|e| CodeGraphError::Parse(e.to_string()))?;
-    let tree = parser
-        .parse(source.as_bytes(), None)
+    let tree = parse_tree(&mut parser, language, source)
         .ok_or_else(|| CodeGraphError::Parse("tree-sitter returned no tree".to_owned()))?;
 
     let mut builder = Builder {
@@ -3175,6 +3202,7 @@ impl Builder<'_> {
                     "class_declaration",
                     "abstract_class_declaration",
                     "method_definition",
+                    "type_query",
                 ][..],
             ),
         };
@@ -3184,7 +3212,7 @@ impl Builder<'_> {
                 continue;
             }
             if child.kind() == call_kind {
-                if let Some(function) = child.child_by_field_name("function") {
+                if let Some(function) = call_function(child) {
                     if let (Some(from), Some((simple, written, is_method))) =
                         (ctx.current_fn, self.callee_name(function))
                     {
@@ -3985,4 +4013,40 @@ fn attr_inner(attr: &str) -> &str {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .trim()
+}
+
+#[cfg(test)]
+mod unittest_discovery_tests {
+    use super::has_unittest_case;
+
+    #[test]
+    fn resolves_decorated_cases_and_import_bindings() {
+        for (imports, base) in [
+            ("import os, unittest as ut", "ut.TestCase"),
+            ("from unittest import TestCase, skip", "TestCase"),
+            (
+                "from unittest import (\n    skip,\n    TestCase as Case,\n)",
+                "Case",
+            ),
+        ] {
+            let source = format!(
+                "{imports}\n@dec(True)\nclass Suite({base}):\n    @dec(False)\n    def test_item(self): pass\n"
+            );
+            assert!(has_unittest_case(&source), "{source}");
+        }
+    }
+
+    #[test]
+    fn rejects_unrelated_classes_and_unused_import_names() {
+        for (imports, base) in [
+            ("from .unittest import TestCase", "TestCase"),
+            ("from other import TestCase, skip", "TestCase"),
+            ("import unittest as ut", "unittest.TestCase"),
+            ("from unittest import TestCase as Case", "TestCase"),
+        ] {
+            let source =
+                format!("{imports}\nclass Suite({base}):\n    def test_item(self): pass\n");
+            assert!(!has_unittest_case(&source), "{source}");
+        }
+    }
 }

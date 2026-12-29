@@ -1237,42 +1237,16 @@ pub async fn dispatch_accepted_run(
                 });
             }
             CommandBody::RunEditorAction {
-                session_id,
-                action,
-                model,
-                ..
+                session_id, model, ..
             } => {
-                let objective = match action {
-                    codypendent_protocol::EditorNativeAction::FixSelection => {
-                        Some("Fix selection".to_string())
+                let (objective, mode) = match crate::editor_launch::load(&state.pool, run_id).await
+                {
+                    Ok(input) => input,
+                    Err(error) => {
+                        error!(%run_id, %error, "refusing editor action without its frozen input");
+                        fail_undispatchable_run(state, run_id, *session_id, "Editor action").await;
+                        return;
                     }
-                    codypendent_protocol::EditorNativeAction::ExplainSelection => {
-                        Some("Explain selection".to_string())
-                    }
-                    codypendent_protocol::EditorNativeAction::ReviewCurrentFile => {
-                        Some("Review current file".to_string())
-                    }
-                    codypendent_protocol::EditorNativeAction::GenerateTestsForSelection => {
-                        Some("Generate tests for selection".to_string())
-                    }
-                    codypendent_protocol::EditorNativeAction::FixDiagnostic { diagnostic } => {
-                        Some(format!("Fix diagnostic: {}", diagnostic.message))
-                    }
-                    // `EditorNativeAction` is `#[non_exhaustive]`, so `Unknown` —
-                    // or a variant added to the protocol after this daemon was
-                    // built — lands here. Fail closed: dispatch nothing rather
-                    // than start a real `Build` run against a generic objective
-                    // for an action whose intent this build does not know. The
-                    // write path rejects unknown variants first, so this is
-                    // defence in depth should that ordering ever change.
-                    _ => None,
-                };
-                let Some(objective) = objective else {
-                    warn!(
-                        %run_id,
-                        "unrecognized editor-native action; no run dispatched"
-                    );
-                    return;
                 };
                 let provenance = match crate::commands::run_launch_provenance(
                     &state.pool,
@@ -1297,7 +1271,7 @@ pub async fn dispatch_accepted_run(
                     session_id: *session_id,
                     run_id,
                     objective,
-                    mode: codypendent_protocol::AgentMode::Build,
+                    mode,
                     repository: resolve_run_repository(provenance.repository.as_deref()),
                     model: model.clone().or(provenance.model),
                     prior: Vec::new(),
@@ -1553,7 +1527,9 @@ async fn resolve_voice_input(
 fn admits_run(body: &CommandBody) -> bool {
     matches!(
         body,
-        CommandBody::StartRun { .. } | CommandBody::SubmitUserInput { .. }
+        CommandBody::StartRun { .. }
+            | CommandBody::SubmitUserInput { .. }
+            | CommandBody::RunEditorAction { .. }
     )
 }
 
@@ -2217,6 +2193,7 @@ async fn handle_request(
                 // the ordinary `ResolveApproval` command, which the assembly's
                 // background task is awaiting.
                 CommandBody::PublishDocument {
+                    repository,
                     document_id,
                     target,
                 } => {
@@ -2245,6 +2222,7 @@ async fn handle_request(
                         return Ok(false);
                     };
                     let publish = PublishDocumentRequest {
+                        repository: repository.clone(),
                         document_id: *document_id,
                         target: target.clone(),
                         client_id: conn.client_id_or(request.client_id),
@@ -4631,74 +4609,41 @@ async fn handle_request(
 
                             dispatch_accepted_run(state, &command.body, &outcome).await;
 
-                            match &command.body {
-                                CommandBody::QueuePrompt { session_id, .. }
-                                | CommandBody::UpdateQueuedPrompt { session_id, .. }
-                                | CommandBody::PromoteQueuedPrompt { session_id, .. }
-                                | CommandBody::DeleteQueuedPrompt { session_id, .. } => {
-                                    state.prompt_drainer.notify(*session_id);
-                                }
-                                CommandBody::QueueSteering { run_id, .. } => {
-                                    if let Ok(Some(session_id)) =
-                                        projections::run_session(&state.pool, *run_id).await
-                                    {
-                                        state.prompt_drainer.notify(session_id);
+                            if outcome.newly_applied {
+                                match &command.body {
+                                    CommandBody::CreateSession { repository, .. } => {
+                                        maybe_scan_repository(state, repository.clone()).await;
                                     }
-                                }
-                                CommandBody::CancelRun { run_id } => {
-                                    if let Some(executor) = state.executor.as_ref() {
-                                        executor.cancel_run(*run_id);
+                                    CommandBody::QueuePrompt { session_id, .. }
+                                    | CommandBody::UpdateQueuedPrompt { session_id, .. }
+                                    | CommandBody::PromoteQueuedPrompt { session_id, .. }
+                                    | CommandBody::DeleteQueuedPrompt { session_id, .. } => {
+                                        state.prompt_drainer.notify(*session_id);
                                     }
-                                    if let Ok(Some(session_id)) =
-                                        projections::run_session(&state.pool, *run_id).await
-                                    {
-                                        if let Ok(mut tx) = state.pool.begin().await {
-                                            if let Ok(remaining) =
-                                                crate::prompt_queue::clear(&mut tx, session_id)
-                                                    .await
-                                            {
-                                                let _ = tx.commit().await;
-                                                if let Ok(event) = ledger::append_next_event(
-                                                    &state.pool,
-                                                    session_id,
-                                                    &Actor::System,
-                                                    &EventBody::PendingPromptsChanged {
-                                                        prompts: remaining,
-                                                    },
-                                                    Utc::now(),
-                                                )
-                                                .await
-                                                {
-                                                    state.subscriptions.publish(session_id, event);
-                                                }
-                                            }
+                                    CommandBody::QueueSteering { run_id, .. } => {
+                                        if let Ok(Some(session_id)) =
+                                            projections::run_session(&state.pool, *run_id).await
+                                        {
+                                            state.prompt_drainer.notify(session_id);
                                         }
-                                        state.prompt_drainer.notify(session_id);
                                     }
-                                }
-                                CommandBody::PauseRun { run_id } => {
-                                    if let Some(executor) = state.executor.as_ref() {
-                                        executor.pause_run(*run_id);
+                                    CommandBody::CancelRun { run_id } => {
+                                        if let Some(executor) = state.executor.as_ref() {
+                                            executor.cancel_run(*run_id);
+                                        }
                                     }
-                                }
-                                CommandBody::ResumeRun { run_id } => {
-                                    if let Some(executor) = state.executor.as_ref() {
-                                        executor.resume_run(*run_id);
+                                    CommandBody::PauseRun { run_id } => {
+                                        if let Some(executor) = state.executor.as_ref() {
+                                            executor.pause_run(*run_id);
+                                        }
                                     }
+                                    CommandBody::ResumeRun { run_id } => {
+                                        if let Some(executor) = state.executor.as_ref() {
+                                            executor.resume_run(*run_id);
+                                        }
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
-                            }
-
-                            // A freshly created session that carries its
-                            // repository root warms that repository's code
-                            // graph in the background, so the code-graph
-                            // edges overlay is populated as soon as the
-                            // session opens — not only on the first
-                            // `StartRun`. Guarded/fire-and-forget like the
-                            // executor dispatch above; never blocks this
-                            // reply.
-                            if let CommandBody::CreateSession { repository, .. } = &command.body {
-                                maybe_scan_repository(state, repository.clone()).await;
                             }
                             let lifecycle = if matches!(
                                 command.body,
@@ -7763,7 +7708,7 @@ fn event_run_id(event: &SessionEvent) -> Option<codypendent_protocol::RunId> {
         | ToolCompleted { run_id, .. }
         | PatchProposed { run_id, .. }
         | SteeringQueued { run_id }
-        | SteeringApplied { run_id }
+        | SteeringApplied { run_id, .. }
         | BudgetWarning { run_id, .. }
         | RunCompleted { run_id, .. }
         | RunUsage { run_id, .. }
@@ -8187,7 +8132,7 @@ fn random_secret() -> Vec<u8> {
 mod resume {
     use chrono::{DateTime, Utc};
     use codypendent_protocol::ClientId;
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use serde::{Deserialize, Serialize};
     use sha2::Sha256;
 

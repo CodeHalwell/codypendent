@@ -33,12 +33,12 @@ rand = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 
 # HTTP & WebSockets
-axum = { version = "0.7", features = ["ws", "macros", "json"] }
+axum = { version = "0.8", features = ["ws", "macros", "json"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.5", features = ["trace", "cors"] }
+tower-http = { version = "0.7", features = ["trace", "cors"] }
 
 # PostgreSQL database driver with rustls TLS
-sqlx = { version = "0.8", default-features = false, features = [
+sqlx = { version = "0.9.1", default-features = false, features = [
     "runtime-tokio",
     "postgres",
     "migrate",

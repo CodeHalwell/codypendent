@@ -25,6 +25,18 @@ pub enum ProjectGraphView {
     Overview,
     Files,
     Relationships,
+    Discover,
+    Symbols,
+    References,
+    Dependencies,
+    Diagnostics,
+    Search,
+}
+
+impl ProjectGraphView {
+    pub fn uses_index(self) -> bool {
+        !matches!(self, Self::Overview | Self::Files | Self::Relationships)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -34,6 +46,8 @@ pub struct ProjectGraphQuery {
     pub path: Option<String>,
     pub role: Option<ProjectRole>,
     pub query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
     pub scan_after: Option<String>,
     pub offset: usize,
     pub limit: usize,
@@ -47,6 +61,7 @@ impl Default for ProjectGraphQuery {
             role: None,
             query: None,
             scan_after: None,
+            at: None,
             offset: 0,
             limit: 20,
         }
@@ -430,6 +445,12 @@ pub fn query_with_coverage(
     }
     page.matching_files = focused.len();
     match request.view {
+        ProjectGraphView::Discover
+        | ProjectGraphView::Symbols
+        | ProjectGraphView::References
+        | ProjectGraphView::Dependencies
+        | ProjectGraphView::Diagnostics
+        | ProjectGraphView::Search => return Err("Discovery needs a scoped source reader".into()),
         ProjectGraphView::Files => page.take_entries(
             focused
                 .iter()

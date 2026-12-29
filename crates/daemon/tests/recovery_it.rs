@@ -53,6 +53,30 @@ async fn seed_run(pool: &SqlitePool, session: SessionId, state: &str, objective:
 }
 
 #[tokio::test]
+async fn restart_repairs_terminal_projection_without_worker_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (paths, pool) = setup(&tmp).await;
+    let session = SessionId::new();
+    ledger::create_session(&pool, session, "interrupted callbacks")
+        .await
+        .unwrap();
+    for state in ["Cancelled", "Completed", "Failed"] {
+        seed_run(&pool, session, state, "done").await;
+    }
+    for _ in 0..2 {
+        recovery::recover_on_startup(&pool, &paths).await.unwrap();
+        let events = ledger::load_events(&pool, session).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.body, EventBody::RunCompleted { .. }))
+                .count(),
+            3
+        );
+    }
+}
+
+#[tokio::test]
 async fn live_failure_never_overwrites_a_terminal_or_paused_winner() {
     let tmp = tempfile::tempdir().unwrap();
     let (paths, pool) = setup(&tmp).await;

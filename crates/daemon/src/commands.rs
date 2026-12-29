@@ -371,10 +371,13 @@ impl CommandProcessor {
                 session_id,
                 text,
                 mode,
+                model,
                 delivery,
             } => {
-                self.apply_queue_prompt(pool, &ctx, &command, session_id, text, mode, delivery)
-                    .await
+                self.apply_queue_prompt(
+                    pool, &ctx, &command, session_id, text, mode, model, delivery,
+                )
+                .await
             }
             CommandBody::UpdateQueuedPrompt {
                 session_id,
@@ -710,6 +713,7 @@ impl CommandProcessor {
         match &command.body {
             CommandBody::StartRun { session_id, .. }
             | CommandBody::SubmitUserInput { session_id, .. }
+            | CommandBody::RunEditorAction { session_id, .. }
             | CommandBody::CloseSession { session_id }
             | CommandBody::MutateSessionLifecycle { session_id, .. } => {
                 if !active_session_exists(pool, *session_id)
@@ -832,6 +836,11 @@ impl CommandProcessor {
         parent_run_id: Option<RunId>,
     ) -> Result<CommandOutcome, CodypendentError> {
         let session_id = SessionId::new();
+        let repository = repository.map(|path| {
+            std::fs::canonicalize(&path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(path)
+        });
         let repository_id = repository
             .as_deref()
             .map(Path::new)
@@ -1030,8 +1039,8 @@ impl CommandProcessor {
                 "session tombstoned"
             }
             SessionLifecycleAction::Export { options } => {
-                let artifact = crate::bundles::export_session_lifecycle(
-                    pool,
+                let artifact = crate::bundles::export_session_lifecycle_in(
+                    &mut tx,
                     &self.artifacts_or_default(),
                     ctx.principal.uid(),
                     session_id,
@@ -1532,12 +1541,14 @@ impl CommandProcessor {
         }
 
         let prompts = if !text.trim().is_empty() {
-            crate::prompt_queue::enqueue(
+            crate::prompt_queue::enqueue_submission(
                 &mut tx,
                 session_id,
                 &text,
                 run_mode,
+                None,
                 PromptDelivery::Steer,
+                Some(run_id),
             )
             .await
             .map_err(internal_error)?
@@ -1641,6 +1652,7 @@ impl CommandProcessor {
         session_id: SessionId,
         text: String,
         mode: AgentMode,
+        model: Option<codypendent_protocol::QueuedModel>,
         delivery: PromptDelivery,
     ) -> Result<CommandOutcome, CodypendentError> {
         let now = Utc::now();
@@ -1689,9 +1701,11 @@ impl CommandProcessor {
             }
         }
 
-        let prompts = crate::prompt_queue::enqueue(&mut tx, session_id, &text, mode, delivery)
-            .await
-            .map_err(internal_error)?;
+        let prompts = crate::prompt_queue::enqueue_with_model(
+            &mut tx, session_id, &text, mode, model, delivery,
+        )
+        .await
+        .map_err(internal_error)?;
 
         let seq = next_sequence(&mut *tx, session_id)
             .await
@@ -2427,38 +2441,10 @@ impl CommandProcessor {
         command: &Command,
         session_id: SessionId,
         action: codypendent_protocol::EditorNativeAction,
-        // GAP (not fixable in this file): the editor's active file, selection and
-        // diagnostics arrive here and are dropped. The run launcher in
-        // `server.rs` destructures `RunEditorAction { session_id, action, model,
-        // .. }` and drops it too, so nothing downstream sees the IDE context the
-        // client took the trouble to send. Kept in the signature so the seam is
-        // visible where it needs to be threaded.
-        _context: codypendent_protocol::EditorActionContext,
+        context: codypendent_protocol::EditorActionContext,
     ) -> Result<CommandOutcome, CodypendentError> {
-        let objective = match action {
-            codypendent_protocol::EditorNativeAction::FixSelection => "Fix selection".to_string(),
-            codypendent_protocol::EditorNativeAction::ExplainSelection => {
-                "Explain selection".to_string()
-            }
-            codypendent_protocol::EditorNativeAction::ReviewCurrentFile => {
-                "Review current file".to_string()
-            }
-            codypendent_protocol::EditorNativeAction::GenerateTestsForSelection => {
-                "Generate tests for selection".to_string()
-            }
-            codypendent_protocol::EditorNativeAction::FixDiagnostic { diagnostic } => {
-                format!("Fix diagnostic: {}", diagnostic.message)
-            }
-            // Fail closed: `EditorNativeAction` is `#[non_exhaustive]` and its
-            // `Unknown` arm is the `#[serde(other)]` catch, so an action this
-            // daemon does not implement must be refused — not started as a run
-            // with a generic "Run editor action" objective the model would then
-            // have to guess at.
-            codypendent_protocol::EditorNativeAction::Unknown => {
-                return Err(reserved_unsupported_error())
-            }
-            _ => return Err(reserved_unsupported_error()),
-        };
+        let (objective, mode) =
+            crate::editor_launch::prepare(pool, session_id, &action, &context).await?;
         let run_id = RunId::new();
         let events = vec![(
             Actor::Client {
@@ -2467,7 +2453,7 @@ impl CommandProcessor {
             EventBody::RunStarted {
                 run_id,
                 objective: objective.clone(),
-                mode: AgentMode::Build,
+                mode,
             },
         )];
         self.run_transaction(
@@ -2482,7 +2468,7 @@ impl CommandProcessor {
                 run_id,
                 session_id,
                 objective,
-                mode: AgentMode::Build,
+                mode,
             },
             (None, Some(run_id)),
             RevisionOp::Bump {
@@ -2793,11 +2779,11 @@ impl CommandProcessor {
         .map_err(internal_error)?;
         tx.commit().await.map_err(internal_error)?;
 
-        // 6. Post-commit (persist before publish): wake the parked runtime waiter
-        //    and publish exactly the appended event.
+        // 6. Publish the committed resolution before waking the runtime.
+        // The resumed worker can immediately publish the next sequence.
         if let Some(event) = event {
-            self.approvals.wake(approval_id, decision).await;
             self.subscriptions.publish(session_id, event);
+            self.approvals.wake(approval_id, decision).await;
         }
 
         Ok(outcome)
@@ -2936,15 +2922,15 @@ impl CommandProcessor {
         .map_err(internal_error)?;
         tx.commit().await.map_err(internal_error)?;
 
-        // 6. Post-commit wake + publish.
+        // 6. As with approvals, publish before the resumed worker can reply.
         if let Some(event) = event {
             let reply = match outcome {
                 QuestionOutcome::Answered { answers } => QuestionReply::Answered(answers),
                 QuestionOutcome::Rejected { feedback } => QuestionReply::Rejected { feedback },
                 _ => QuestionReply::Rejected { feedback: None },
             };
-            self.questions.wake(question_id, reply).await;
             self.subscriptions.publish(session_id, event);
+            self.questions.wake(question_id, reply).await;
         }
 
         Ok(outcome_dto)
@@ -3052,6 +3038,35 @@ impl CommandProcessor {
             ensure_session_open(&mut tx, event_session).await?;
         }
 
+        // Bind once under the same lock as run admission. A stale client cannot
+        // redirect a session, including by racing the first StartRun.
+        if let CommandBody::StartRun { repository, .. } = &command.body {
+            let bound: Option<String> =
+                sqlx::query_scalar("SELECT repository FROM sessions WHERE id = ?")
+                    .bind(event_session.to_string())
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if let Some(root) = bound {
+                let matches = repository.as_deref().is_some_and(|path| {
+                    path == root || matches!((std::fs::canonicalize(&root), std::fs::canonicalize(path)), (Ok(a), Ok(b)) if a == b)
+                });
+                if !matches {
+                    return Err(RunTransitionRejected(CodypendentError::new(
+                        "run.repository-mismatch", "The requested project differs from this session. Reconnect and start a new chat.", false
+                    )).into());
+                }
+            } else if let Some(raw) = repository {
+                let canonical = std::fs::canonicalize(raw).ok();
+                let root = canonical.as_deref().and_then(Path::to_str).unwrap_or(raw);
+                sqlx::query("UPDATE sessions SET repository = ?, repository_id = ? WHERE id = ?")
+                    .bind(root)
+                    .bind(codypendent_knowledge::stable_repository_id(Path::new(root)).to_string())
+                    .bind(event_session.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
         // Optimistic-concurrency guard + revision advance, atomic (inside this
         // tx) with the append it protects. `Establish` (CreateSession) inserts a
         // fresh session at revision 0 below and ignores `expected_revision`;
@@ -3134,6 +3149,11 @@ impl CommandProcessor {
                 .await?;
         }
 
+        let mut events = events;
+        if matches!(&command.body, CommandBody::CancelRun { .. }) {
+            let prompts = crate::prompt_queue::clear(&mut tx, event_session).await?;
+            events.push((Actor::System, EventBody::PendingPromptsChanged { prompts }));
+        }
         // Append events, allocating each sequence inside this tx.
         let mut persisted = Vec::with_capacity(events.len());
         for (actor, body) in events {
@@ -4000,11 +4020,32 @@ fn reject_replay_mismatch(
 ) -> Result<(), CodypendentError> {
     if !matches!(
         requested,
-        CommandBody::CloseSession { .. } | CommandBody::MutateSessionLifecycle { .. }
+        CommandBody::CloseSession { .. }
+            | CommandBody::MutateSessionLifecycle { .. }
+            | CommandBody::StartRun { .. }
+            | CommandBody::SubmitUserInput { .. }
+            | CommandBody::CreateSession { .. }
+            | CommandBody::QueuePrompt { .. }
+            | CommandBody::RunEditorAction { .. }
+            | CommandBody::QueueSteering { .. }
+            | CommandBody::CancelRun { .. }
+            | CommandBody::PauseRun { .. }
+            | CommandBody::ResumeRun { .. }
     ) {
         return Ok(());
     }
-    let recorded: CommandBody = serde_json::from_str(recorded_json).map_err(internal_error)?;
+    let mut recorded: CommandBody = serde_json::from_str(recorded_json).map_err(internal_error)?;
+    // The connection receives a new workspace ID after a lost reply. All
+    // durable fields, especially the repository, must still match the receipt.
+    if let (
+        CommandBody::CreateSession { workspace, .. },
+        CommandBody::CreateSession {
+            workspace: current, ..
+        },
+    ) = (&mut recorded, requested)
+    {
+        *workspace = *current;
+    }
     if &recorded == requested {
         Ok(())
     } else {
@@ -4444,6 +4485,15 @@ async fn session_run_provenance_inner(
             return Ok(());
         }
     }
+    if !*repository_found {
+        provenance.repository =
+            sqlx::query_scalar::<_, Option<String>>("SELECT repository FROM sessions WHERE id = ?")
+                .bind(session_id.to_string())
+                .fetch_optional(&mut *connection)
+                .await?
+                .flatten();
+        *repository_found = provenance.repository.is_some();
+    }
     if !*model_found || !*repository_found {
         let parent_row: Option<(Option<String>,)> =
             sqlx::query_as("SELECT forked_from_session_id FROM sessions WHERE id = ?")
@@ -4489,6 +4539,31 @@ pub async fn run_launch_provenance(
     run_launch_provenance_in(&mut connection, run_id, session_id).await
 }
 
+/// Recover the original requested strategy, including automatic routing, without
+/// using the serving model in an agent event as a new pin.
+pub async fn run_retry_defaults(
+    pool: &SqlitePool,
+    run_id: RunId,
+    session_id: SessionId,
+    repository: &str,
+) -> anyhow::Result<(
+    codypendent_protocol::AgentMode,
+    Option<codypendent_protocol::ModelId>,
+)> {
+    let source = run_launch_provenance(pool, run_id, session_id).await?;
+    let Some(original) = source.repository else {
+        anyhow::bail!("The original run has no project.");
+    };
+    anyhow::ensure!(
+        tokio::fs::canonicalize(original).await? == tokio::fs::canonicalize(repository).await?,
+        "Open the original project before retrying."
+    );
+    let mode = crate::projections::load_run_mode(pool, run_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("The original run is unavailable."))?;
+    Ok((mode, source.model))
+}
+
 pub(crate) async fn run_launch_provenance_in(
     connection: &mut sqlx::SqliteConnection,
     run_id: RunId,
@@ -4515,6 +4590,7 @@ pub(crate) async fn run_launch_provenance_in(
         anyhow::anyhow!("originating command for run {run_id} is invalid: {error}")
     })?;
 
+    let editor = matches!(body, CommandBody::RunEditorAction { .. });
     match body {
         CommandBody::StartRun {
             session_id: command_session,
@@ -4545,6 +4621,9 @@ pub(crate) async fn run_launch_provenance_in(
                 &mut repository_found,
             )
             .await?;
+            if inherited.repository.is_none() && editor {
+                anyhow::bail!("editor action has no bound repository");
+            }
             Ok(SessionRunProvenance {
                 repository: inherited.repository,
                 // The run's own override wins. `session_run_provenance` also
@@ -4788,6 +4867,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn launch_boundaries_prevent_wrong_repository_and_replayed_cancel() {
+        let dir = tempdir().unwrap();
+        let pool = test_pool(dir.path()).await;
+        let processor = CommandProcessor::default();
+        let session = create_session(&processor, &pool, "create-bound").await;
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let start = |root: &std::path::Path, key: &str| {
+            command(
+                CommandBody::StartRun {
+                    session_id: session,
+                    repository: Some(root.to_string_lossy().into_owned()),
+                    model: None,
+                    objective: "repair".to_string(),
+                    mode: AgentMode::Build,
+                },
+                key,
+            )
+        };
+        let first = processor
+            .apply(&pool, ctx(ClientRole::Controller), start(&a, "first"))
+            .await
+            .unwrap();
+        let rejected = processor
+            .apply(&pool, ctx(ClientRole::Controller), start(&b, "second"))
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code, "run.repository-mismatch");
+        let rejected = processor
+            .apply(&pool, ctx(ClientRole::Controller), start(&b, "first"))
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code, "command.idempotency-conflict");
+        let run_id = first.created_run.unwrap();
+        let resume = command(CommandBody::ResumeRun { run_id }, "resume");
+        for change in [
+            command(CommandBody::PauseRun { run_id }, "first-pause"),
+            resume.clone(),
+            command(CommandBody::PauseRun { run_id }, "later-pause"),
+        ] {
+            assert!(
+                processor
+                    .apply(&pool, ctx(ClientRole::Controller), change)
+                    .await
+                    .unwrap()
+                    .newly_applied
+            );
+        }
+        let replay = processor
+            .apply(&pool, ctx(ClientRole::Controller), resume)
+            .await
+            .unwrap();
+        assert!(!replay.newly_applied);
+        assert_eq!(
+            projections::load_run_state(&pool, run_id).await.unwrap(),
+            Some(RunState::Paused)
+        );
+        let cancel = command(
+            CommandBody::CancelRun {
+                run_id: first.created_run.unwrap(),
+            },
+            "cancel-bound",
+        );
+        let queue = |text: &str| {
+            command(
+                CommandBody::QueuePrompt {
+                    session_id: session,
+                    text: text.into(),
+                    mode: AgentMode::Build,
+                    model: None,
+                    delivery: PromptDelivery::Queue,
+                },
+                text,
+            )
+        };
+        processor
+            .apply(&pool, ctx(ClientRole::Controller), queue("before"))
+            .await
+            .unwrap();
+        processor
+            .apply(&pool, ctx(ClientRole::Controller), cancel.clone())
+            .await
+            .unwrap();
+        assert!(crate::prompt_queue::snapshot_pool(&pool, session)
+            .await
+            .unwrap()
+            .is_empty());
+        processor
+            .apply(&pool, ctx(ClientRole::Controller), queue("after"))
+            .await
+            .unwrap();
+        assert!(
+            !processor
+                .apply(&pool, ctx(ClientRole::Controller), cancel)
+                .await
+                .unwrap()
+                .newly_applied
+        );
+        let pending = crate::prompt_queue::snapshot_pool(&pool, session)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].text, "after");
+    }
+
+    #[tokio::test]
     async fn duplicate_command_is_idempotent() {
         let dir = tempdir().unwrap();
         let pool = test_pool(dir.path()).await;
@@ -4830,6 +5017,52 @@ mod tests {
         );
         assert_eq!(run_count(&pool, session).await, 1, "exactly one run row");
         assert!(first.created_run.is_some());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_export_records_the_artifact_in_the_command_transaction() {
+        use codypendent_protocol::session::{SessionExportFormat, SessionExportOptions};
+
+        let dir = tempdir().unwrap();
+        let pool = test_pool(dir.path()).await;
+        let artifacts = ArtifactStore::new(dir.path().join("artifacts"));
+        let mut processor = CommandProcessor::default();
+        processor.set_artifacts(artifacts.clone());
+        let session_id = create_session(&processor, &pool, "export-create").await;
+        let export = command(
+            CommandBody::MutateSessionLifecycle {
+                session_id,
+                action: SessionLifecycleAction::Export {
+                    options: SessionExportOptions {
+                        format: SessionExportFormat::Json,
+                        include_artifacts: false,
+                        include_internal_sessions: false,
+                    },
+                },
+            },
+            "export-json",
+        );
+        for first in [true, false] {
+            let outcome = processor
+                .apply(&pool, ctx(ClientRole::Controller), export.clone())
+                .await
+                .expect("export and replay");
+            assert_eq!(outcome.newly_applied, first);
+        }
+        let LifecycleResponse::Exported { artifact } =
+            lifecycle_response(&pool, "export-json").await.unwrap()
+        else {
+            panic!("missing export receipt");
+        };
+        let bytes = artifacts.read_bytes(&pool, artifact.id).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["session_id"], session_id.to_string());
+        assert_eq!(json["events"].as_array().unwrap().len(), 1);
+        let owners: Vec<i64> = sqlx::query_scalar("SELECT owner_uid FROM artifacts")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(owners, [i64::from(TEST_UID)]);
     }
 
     #[tokio::test]
@@ -5581,6 +5814,7 @@ mod tests {
             CommandBody::QueuePrompt {
                 session_id: session,
                 text: "late prompt".into(),
+                model: None,
                 mode: AgentMode::Build,
                 delivery: PromptDelivery::Queue,
             },
@@ -6397,6 +6631,7 @@ mod tests {
                     ide: codypendent_protocol::IdeContextUpdate::default(),
                     diagnostics: None,
                     repository_id: None,
+                    ..Default::default()
                 },
                 model: None,
             },
@@ -7434,6 +7669,7 @@ mod tests {
             body: CommandBody::QueuePrompt {
                 session_id,
                 text: "queued message".to_string(),
+                model: None,
                 mode: AgentMode::Build,
                 delivery: PromptDelivery::Queue,
             },

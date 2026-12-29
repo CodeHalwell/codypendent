@@ -1,4 +1,4 @@
-Monty 1.2.0 — https://github.com/pydantic/monty
+Monty 1.7.0 — https://github.com/pydantic/monty
 
 The MIT License (MIT)
 

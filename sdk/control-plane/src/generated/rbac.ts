@@ -20,12 +20,37 @@ export type RbacAction =
     )
   | "unknown";
 /**
+ * Stable identity of a registered repository in the control plane.
+ */
+type RepositoryId = string;
+/**
  * Standard control-plane roles.
  *
- * Ordering is by privilege, ascending, with `Unknown` lowest — but it is implemented via [`ControlPlaneRole::privilege_rank`] rather than derived. `#[serde(other)]` must sit on the **last** variant, while the fail-closed invariant needs `Unknown` to rank **below** every named role; a derived `Ord` cannot satisfy both, and deriving it after moving `Unknown` last would silently invert the ranking into "unknown outranks everything".
+ * Ordering is by privilege, ascending, with `Unknown` lowest — but it is
+ * implemented via [`ControlPlaneRole::privilege_rank`] rather than derived.
+ * `#[serde(other)]` must sit on the **last** variant, while the fail-closed
+ * invariant needs `Unknown` to rank **below** every named role; a derived `Ord`
+ * cannot satisfy both, and deriving it after moving `Unknown` last would
+ * silently invert the ranking into "unknown outranks everything".
  */
 export type ControlPlaneRole =
   "observer" | "contributor" | "approver" | "maintainer" | "organization-admin" | "unknown";
+/**
+ * Stable identity of a team (or workspace) within an organization.
+ */
+type TeamId = string;
+/**
+ * Stable identity of a human user in the control plane.
+ */
+type UserId = string;
+/**
+ * Stable identity of an RBAC role grant.
+ */
+type GrantId = string;
+/**
+ * Stable identity of an organization.
+ */
+type OrganizationId = string;
 
 export interface RbacCatalog {
   action: RbacAction;
@@ -50,7 +75,7 @@ export interface ActionScope {
   /**
    * Repositories to which this approval grant is restricted.
    */
-  repositories?: string[] | null;
+  repositories?: RepositoryId[] | null;
 }
 /**
  * Request to create a new role grant.
@@ -58,10 +83,10 @@ export interface ActionScope {
 export interface CreateRoleGrantRequest {
   action_scope?: ActionScope | null;
   expires_at?: string | null;
-  repository_id?: string | null;
+  repository_id?: RepositoryId | null;
   role: ControlPlaneRole;
-  team_id?: string | null;
-  user_id?: string | null;
+  team_id?: TeamId | null;
+  user_id?: UserId | null;
 }
 /**
  * Role grant record binding a user or team to a role within an organization (and optional repository scope).
@@ -73,24 +98,24 @@ export interface RoleGrant {
   action_scope?: ActionScope | null;
   expires_at?: string | null;
   granted_at: string;
-  granted_by: string;
-  id: string;
-  organization_id: string;
+  granted_by: UserId;
+  id: GrantId;
+  organization_id: OrganizationId;
   /**
    * Optional repository scope (None = organization-wide).
    */
-  repository_id?: string | null;
+  repository_id?: RepositoryId | null;
   revoked_at?: string | null;
   role: ControlPlaneRole;
-  team_id?: string | null;
+  team_id?: TeamId | null;
   /**
    * Exactly one of user_id or team_id must be set.
    */
-  user_id?: string | null;
+  user_id?: UserId | null;
 }
 /**
  * Request to revoke an existing role grant.
  */
 export interface RevokeRoleGrantRequest {
-  grant_id: string;
+  grant_id: GrantId;
 }

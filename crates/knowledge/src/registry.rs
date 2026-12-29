@@ -138,9 +138,9 @@ impl Registry {
         pool: &SqlitePool,
         id: RegistryItemId,
     ) -> Result<Option<RegistryItem>, RegistryError> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {COLUMNS} FROM registry_items WHERE id = ?"
-        ))
+        )))
         .bind(id.to_string())
         .fetch_optional(pool)
         .await?;
@@ -159,10 +159,10 @@ impl Registry {
         let kind_db = enum_as_db(&kind)?;
         let row = match scope.key() {
             Some(key) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT {COLUMNS} FROM registry_items \
                  WHERE kind = ? AND name = ? AND scope_tier = ? AND scope_key = ?"
-                ))
+                )))
                 .bind(kind_db)
                 .bind(name)
                 .bind(scope.tier())
@@ -171,10 +171,10 @@ impl Registry {
                 .await?
             }
             None => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT {COLUMNS} FROM registry_items \
                  WHERE kind = ? AND name = ? AND scope_tier = ? AND scope_key IS NULL"
-                ))
+                )))
                 .bind(kind_db)
                 .bind(name)
                 .bind(scope.tier())
@@ -187,9 +187,9 @@ impl Registry {
 
     /// Every registered item, oldest first.
     pub async fn list(&self, pool: &SqlitePool) -> Result<Vec<RegistryItem>, RegistryError> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {COLUMNS} FROM registry_items ORDER BY created_at ASC, id ASC"
-        ))
+        )))
         .fetch_all(pool)
         .await?;
         rows.iter().map(from_row).collect()

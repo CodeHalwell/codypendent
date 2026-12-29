@@ -1080,9 +1080,9 @@ pub async fn get_budget(
     principal: PeerPrincipal,
     id: &str,
 ) -> Result<AnalyticsBudget, CodypendentError> {
-    let row: Option<BudgetRow> = sqlx::query_as(&format!(
+    let row: Option<BudgetRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {BUDGET_COLUMNS} FROM analytics_budgets WHERE id = ? AND owner_uid = ?"
-    ))
+    )))
     .bind(id)
     .bind(i64::from(principal.uid()))
     .fetch_optional(pool)

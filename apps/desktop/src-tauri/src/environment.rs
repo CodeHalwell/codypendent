@@ -213,8 +213,6 @@ fn handoff_uri(
     checkout: &Path,
     session: codypendent_protocol::SessionId,
     socket: &Path,
-    file: Option<&str>,
-    line: Option<u32>,
 ) -> anyhow::Result<String> {
     let scheme = match target {
         "vscode" => "vscode",
@@ -238,22 +236,47 @@ fn handoff_uri(
             "socket",
             socket.to_str().context("Socket path is not UTF-8")?,
         );
-        if let Some(file) = file {
-            query.append_pair("file", file);
-        }
-        if let Some(line) = line {
-            query.append_pair("line", &line.to_string());
-        }
     }
     Ok(uri.into())
 }
 
-fn checkout_relative_file(checkout: &Path, file: &Path) -> anyhow::Result<String> {
-    Ok(file
-        .strip_prefix(checkout.canonicalize()?)?
-        .to_str()
-        .context("Source path is not UTF-8")?
-        .to_owned())
+// Use the selected application's own launcher on macOS. PATH may contain
+// another editor's "code" shim, and "open --args" cannot deliver a location
+// to an application that is already running.
+fn source_command(
+    editor: &Target,
+    bundle: Option<&Path>,
+    file: &Path,
+    line: u32,
+) -> anyhow::Result<Command> {
+    let target = editor.info.id;
+    let launcher = if let Some(bundle) = bundle {
+        let relative = match target {
+            "vscode" | "vscode-insiders" => "Contents/Resources/app/bin/code",
+            "cursor" => "Contents/Resources/app/bin/cursor",
+            "windsurf" => "Contents/Resources/app/bin/windsurf",
+            "antigravity" => "Contents/Resources/app/bin/antigravity-ide",
+            "zed" => "Contents/MacOS/cli",
+            "rustrover" => "Contents/MacOS/rustrover",
+            _ => bail!("Choose an editor to open a source location"),
+        };
+        bundle.join(relative)
+    } else {
+        executable(editor.binary)
+            .with_context(|| format!("{} is no longer installed", editor.info.label))?
+    };
+    let mut command = Command::new(launcher);
+    if target == "rustrover" {
+        command.arg("--line").arg(line.to_string()).arg(file);
+    } else {
+        if target != "zed" {
+            command.arg("--goto");
+        }
+        let mut location = file.as_os_str().to_owned();
+        location.push(format!(":{line}"));
+        command.arg(location);
+    }
+    Ok(command)
 }
 
 fn editor_command(
@@ -268,25 +291,26 @@ fn editor_command(
     if line == Some(0) || (line.is_some() && file.is_none()) {
         bail!("A file location needs a positive line number");
     }
-    let absolute = file
-        .map(|file| workspace_file(checkout, file))
-        .transpose()?;
+    // A file click is navigation, even in an attached conversation. The
+    // extension's attach URI can require confirmation, folder switching and
+    // trust, or go unhandled when the extension is absent.
+    if let Some(file) = file {
+        let file = workspace_file(checkout, file)?;
+        let editor = EDITORS
+            .iter()
+            .find(|editor| editor.info.id == target)
+            .context("Choose an editor to open a source location")?;
+        return source_command(
+            editor,
+            app_path(editor.app).as_deref(),
+            &file,
+            line.unwrap_or(1),
+        );
+    }
     if let Some(session) =
         session.filter(|_| matches!(target, "vscode" | "vscode-insiders" | "cursor"))
     {
-        let relative = absolute
-            .as_deref()
-            .map(|file| checkout_relative_file(checkout, file))
-            .transpose()?;
-        let uri = handoff_uri(
-            target,
-            root,
-            checkout,
-            session,
-            socket,
-            relative.as_deref(),
-            line,
-        )?;
+        let uri = handoff_uri(target, root, checkout, session, socket)?;
         let editor = EDITORS
             .iter()
             .find(|editor| editor.info.id == target)
@@ -299,35 +323,6 @@ fn editor_command(
         let mut command =
             Command::new(executable(editor.binary).context("The editor is no longer installed")?);
         command.arg("--open-url").arg(uri);
-        return Ok(command);
-    }
-    if let Some(file) = absolute {
-        let editor = EDITORS
-            .iter()
-            .find(|editor| editor.info.id == target)
-            .context("Choose an editor to open a source location")?;
-        let mut command = if let Some(binary) = executable(editor.binary) {
-            Command::new(binary)
-        } else if let Some(app) = app_path(editor.app) {
-            let mut command = Command::new("/usr/bin/open");
-            command.arg("-a").arg(app).arg("--args");
-            command
-        } else {
-            bail!("The editor is no longer installed");
-        };
-        if matches!(
-            target,
-            "vscode" | "vscode-insiders" | "cursor" | "windsurf" | "antigravity"
-        ) {
-            command.arg("--goto");
-        } else if target == "rustrover" {
-            command
-                .arg("--line")
-                .arg(line.unwrap_or(1).to_string())
-                .arg(&file);
-            return Ok(command);
-        }
-        command.arg(format!("{}:{}", file.display(), line.unwrap_or(1)));
         return Ok(command);
     }
     open_command(target, checkout)
@@ -499,26 +494,67 @@ mod tests {
         }
         let absolute =
             workspace_file(&checkout, checkout.join("src/agent.py").to_str().unwrap()).unwrap();
-        let relative = checkout_relative_file(&checkout, &absolute).unwrap();
-        assert_eq!(relative, "src/agent.py");
-        let uri = handoff_uri(
-            "cursor",
-            parent.path(),
-            &checkout,
-            codypendent_protocol::SessionId::new(),
-            &parent.path().join("d.sock"),
-            Some(&relative),
-            Some(68),
-        )
-        .unwrap();
-        let uri = tauri::Url::parse(&uri).unwrap();
-        let fields: std::collections::HashMap<_, _> = uri.query_pairs().collect();
-        assert_eq!(fields["file"], "src/agent.py");
-        assert_eq!(fields["line"], "68");
+        assert_eq!(absolute, workspace_file(&checkout, "src/agent.py").unwrap());
     }
 
     #[test]
-    fn session_uri_encodes_paths_and_an_exact_line_without_secrets() {
+    fn selected_bundle_owns_the_location_even_with_a_conflicting_path_shim() {
+        let app = Path::new("/Applications/Visual Studio Code - Insiders.app");
+        let file = Path::new("/tmp/run & café/test file.rs");
+        let editor = EDITORS
+            .iter()
+            .find(|e| e.info.id == "vscode-insiders")
+            .unwrap();
+        let command = source_command(editor, Some(app), file, 68).unwrap();
+        assert_eq!(
+            command.get_program(),
+            app.join("Contents/Resources/app/bin/code")
+        );
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["--goto", "/tmp/run & café/test file.rs:68"]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_session_citation_opens_the_authorised_file_directly_at_the_requested_line() {
+        let parent = tempfile::tempdir().unwrap();
+        let checkout = parent.path().join("run & café");
+        std::fs::create_dir(&checkout).unwrap();
+        let file = checkout.join("test file.rs");
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        let session = codypendent_protocol::SessionId::new();
+        let socket = parent.path().join("d.sock");
+        let open = |path: &str, line| {
+            editor_command(
+                "vscode",
+                parent.path(),
+                &checkout,
+                Some(session),
+                &socket,
+                Some(path),
+                line,
+            )
+        };
+        assert!(open("test file.rs", Some(0)).is_err());
+        assert!(open("../elsewhere.rs", Some(3)).is_err());
+        if app_path("Visual Studio Code.app").is_some() || executable("code").is_some() {
+            for path in ["test file.rs", file.to_str().unwrap()] {
+                let command = open(path, Some(3)).unwrap();
+                let args: Vec<_> = command.get_args().collect();
+                assert_eq!(args.len(), 2);
+                assert_eq!(args[0], "--goto");
+                assert_eq!(
+                    args[1],
+                    std::ffi::OsStr::new(&format!("{}:3", file.canonicalize().unwrap().display()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_handoff_still_encodes_session_and_checkout_without_secrets() {
         let session = codypendent_protocol::SessionId::new();
         let uri = handoff_uri(
             "cursor",
@@ -526,8 +562,6 @@ mod tests {
             Path::new("/tmp/run"),
             session,
             Path::new("/tmp/d.sock"),
-            Some("src/hello world.rs"),
-            Some(42),
         )
         .unwrap();
         let uri = tauri::Url::parse(&uri).unwrap();
@@ -536,9 +570,8 @@ mod tests {
         assert_eq!(fields["session"], session.to_string());
         assert_eq!(fields["repository"], "/tmp/repo & café");
         assert_eq!(fields["checkout"], "/tmp/run");
-        assert_eq!(fields["file"], "src/hello world.rs");
-        assert_eq!(fields["line"], "42");
-        assert_eq!(fields.len(), 6);
+        assert_eq!(fields["socket"], "/tmp/d.sock");
+        assert_eq!(fields.len(), 4);
     }
 
     #[tokio::test]

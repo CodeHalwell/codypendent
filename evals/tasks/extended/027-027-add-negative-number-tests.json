@@ -1,11 +1,19 @@
 {
   "id": "027-add-negative-number-tests",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Add tests for negative integer formatting",
+  "repository_revision": "ddc19b20b399e1c67d68d57fca4aba940f38acdaf1e1ffe4f56aca48e8d80819",
+  "prompt": "Add tests for negative integer formatting. Cover a negative number with a thousands separator. Add test_subject.py with executable top-level assert statements, importing from subject. Leave subject.py unchanged.",
   "policy": "coding-balanced",
   "expected": [
     {
+      "assert": "file-changed",
+      "path": "test_subject.py"
+    },
+    {
       "assert": "tests-pass"
+    },
+    {
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

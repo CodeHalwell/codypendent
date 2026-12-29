@@ -17,6 +17,10 @@ export type AnalyticsExportFormat =
       type: "unknown";
     };
 /**
+ * An opaque continuation token issued by the daemon.
+ */
+type PageCursor = string;
+/**
  * Completion outcome used both as a filter and an aggregate dimension.
  */
 export type AnalyticsCompletion =
@@ -69,7 +73,10 @@ export type AnalyticsGrouping =
 /**
  * How sensitive an artifact's contents are.
  *
- * Ordered least to most restrictive; higher classifications gate model routing, export, and display. A wire enum, so it is internally tagged and carries an [`DataClassification::Unknown`] fallback for forward compatibility.
+ * Ordered least to most restrictive; higher classifications gate model
+ * routing, export, and display. A wire enum, so it is internally tagged and
+ * carries an [`DataClassification::Unknown`] fallback for forward
+ * compatibility.
  */
 type DataClassification =
   | {
@@ -151,7 +158,8 @@ export interface MeasurementCoverage {
 export interface AnalyticsExportRequest {
   format: AnalyticsExportFormat;
   /**
-   * Requested row ceiling. The server may impose a smaller ceiling; zero selects the server default.
+   * Requested row ceiling. The server may impose a smaller ceiling; zero
+   * selects the server default.
    */
   max_rows?: number;
   query: AnalyticsQuery;
@@ -160,11 +168,12 @@ export interface AnalyticsExportRequest {
  * A bounded, cursor-paged aggregate query.
  */
 export interface AnalyticsQuery {
-  cursor?: string | null;
+  cursor?: PageCursor | null;
   filters?: AnalyticsFilters;
   group_by?: AnalyticsGrouping[];
   /**
-   * Requested page size. The server applies its own upper bound; zero means the server default.
+   * Requested page size. The server applies its own upper bound; zero means
+   * the server default.
    */
   limit?: number;
 }
@@ -201,7 +210,10 @@ export interface AnalyticsExportResult {
 /**
  * A pointer to a stored artifact plus the metadata needed to handle it safely.
  *
- * `id` and `sha256` are deliberately independent: identical bytes dedup to one blob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with its own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks always read the ref in hand, never a row looked up by hash.
+ * `id` and `sha256` are deliberately independent: identical bytes dedup to one
+ * blob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with
+ * its own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks
+ * always read the ref in hand, never a row looked up by hash.
  */
 interface ArtifactRef {
   byte_length: number;
@@ -218,7 +230,7 @@ interface ArtifactRef {
 }
 export interface AnalyticsPage {
   items: AnalyticsBucket[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
 }
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };

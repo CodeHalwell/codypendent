@@ -243,6 +243,10 @@ pub enum EventBody {
     },
     SteeringApplied {
         run_id: RunId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<crate::ids::PromptId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     BudgetWarning {
         run_id: RunId,
@@ -523,7 +527,11 @@ mod tests {
             decision: ApprovalDecision::Approve,
         });
         round_trip(EventBody::SteeringQueued { run_id });
-        round_trip(EventBody::SteeringApplied { run_id });
+        round_trip(EventBody::SteeringApplied {
+            run_id,
+            prompt_id: None,
+            text: None,
+        });
         round_trip(EventBody::BudgetWarning {
             run_id,
             dimension: BudgetDimension::Tokens,

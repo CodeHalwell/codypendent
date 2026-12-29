@@ -161,7 +161,7 @@ export async function showInboxQuickPick(
     return;
   }
 
-  let entries: InboxEntry[] = [];
+  let entries: InboxEntry[];
   try {
     const page = await client.listInbox();
     entries = page.items;

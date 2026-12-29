@@ -28,7 +28,7 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use zeroize::Zeroize;
 
@@ -137,7 +137,7 @@ impl SecretBackend for WorkloadIdentityBackend {
             ));
         }
 
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(&seed.0).map_err(|_| {
+        let mut mac = HmacSha256::new_from_slice(&seed.0).map_err(|_| {
             SecretError::backend(
                 BackendErrorCode::Internal,
                 "workload identity MAC init failed",

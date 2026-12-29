@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "id": "review",
+  "title": "Review desk",
+  "description": "A review checklist and shortcuts for your current checkout.",
+  "theme": {
+    "light": "#155f86",
+    "dark": "#86d5ff",
+    "canvas": [
+      "#f5faff",
+      "#121e28"
+    ]
+  },
+  "panel": {
+    "title": "Review desk",
+    "description": "Work through the diff before sharing it.",
+    "checklist": [
+      "Check the changed files",
+      "Exercise failure cases",
+      "Read the staged patch"
+    ]
+  },
+  "commands": [
+    {
+      "name": "diff",
+      "title": "Inspect changes",
+      "pane": "changes",
+      "shortcut": "Ctrl+Shift+D"
+    },
+    {
+      "name": "check",
+      "title": "Draft a review",
+      "prompt": "Review the current changes for regressions. Include file and line references. $ARGUMENTS",
+      "shortcut": "Ctrl+Shift+R"
+    }
+  ]
+}

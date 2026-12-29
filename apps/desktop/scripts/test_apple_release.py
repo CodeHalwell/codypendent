@@ -99,6 +99,34 @@ class AppleReleaseTests(unittest.TestCase):
             with patch.object(release, "run", side_effect=unnotarized), self.assertRaisesRegex(ValueError, "notarization requirement failed"):
                 release.verify_runtime(root, True)
 
+    def test_native_server_pins_and_licences(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp) / "kit"
+            app = Path(tmp) / "Codypendent.app"
+            binaries = app / "Contents/MacOS"
+            binaries.mkdir(parents=True)
+            self.assertEqual(release.native_executables(app, binaries, False), [])
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                release.native_executables(app, binaries, True)
+            (kit / "bin").mkdir(parents=True)
+            (kit / "licenses/gopls").mkdir(parents=True)
+            (kit / "licenses/gopls/LICENSE").write_text("licence")
+            server = kit / "bin/gopls"
+            server.write_bytes(b"verified")
+            entry = {"executableSha256": release.file_checksum(server),
+                     "notices": {"LICENSE": release.file_checksum(kit / "licenses/gopls/LICENSE")}}
+            with patch.object(release, "NATIVE_SERVERS", {"gopls": entry}):
+                self.assertEqual(release.native_inputs(kit), [server])
+                release.stage_native(app, kit, binaries)
+                self.assertEqual(release.native_executables(app, binaries, True), [binaries / "gopls"])
+                self.assertEqual((binaries / "gopls").read_bytes(), b"verified")
+                server.write_bytes(b"tampered")
+                with self.assertRaisesRegex(ValueError, "checksum"):
+                    release.native_inputs(kit)
+                (app / "Contents/Resources/licenses/gopls/LICENSE").unlink()
+                with self.assertRaisesRegex(ValueError, "invalid licence"):
+                    release.native_executables(app, binaries, True)
+
     def test_stage_produces_complete_bundle_and_rejects_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -124,7 +152,7 @@ class AppleReleaseTests(unittest.TestCase):
             release.reseal(source / "node-runtime")
             self.embeddings(source)
             def command(*args):
-                return "arm64" if args[0] == "lipo" else "codypendent 0.14.0"
+                return "x86_64" if args[0] == "lipo" else "codypendent 0.14.0"
             with patch.object(release, "run", side_effect=command), patch.object(release.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "unsigned")):
                 release.stage(app, source)
                 release.verify(app, False)

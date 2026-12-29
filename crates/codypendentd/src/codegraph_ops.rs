@@ -480,7 +480,7 @@ async fn language_counts(
 async fn tallies(
     pool: &SqlitePool,
     repository: RepositoryId,
-    sql: &str,
+    sql: &'static str,
 ) -> Result<Vec<CodeGraphTally>, CodypendentError> {
     let rows: Vec<(String, i64)> = sqlx::query_as(sql)
         .bind(repository.to_string())
@@ -577,10 +577,10 @@ fn staleness(
 /// The repository predicate is pushed FIRST and unconditionally, on both the
 /// list path and the by-id path, because it is the only one that is a
 /// permission rather than a preference.
-fn push_node_filters<'q>(
-    builder: &mut QueryBuilder<'q, Sqlite>,
+fn push_node_filters(
+    builder: &mut QueryBuilder<Sqlite>,
     repository: RepositoryId,
-    query: &'q CodeGraphQuery,
+    query: &CodeGraphQuery,
 ) {
     builder
         .push(" WHERE repository = ")
@@ -992,10 +992,10 @@ fn agent_assertion(evidence_json: Option<&str>) -> Option<CodeGraphEdgeAssertion
 /// differ — would here let an edge name a node outside the caller's repository
 /// in `to_name`, which is precisely the leak the by-id gate exists to prevent,
 /// arriving through a different door.
-fn push_edge_filters<'q>(
-    builder: &mut QueryBuilder<'q, Sqlite>,
+fn push_edge_filters(
+    builder: &mut QueryBuilder<Sqlite>,
     repository: RepositoryId,
-    query: &'q CodeGraphQuery,
+    query: &CodeGraphQuery,
 ) {
     let repo = repository.to_string();
     builder

@@ -73,6 +73,8 @@ mod tests {
 
     #[test]
     fn add_one_increments() {
+        // This fails today — `add_one` has the off-by-one bug above. The
+        // "failing-test-diagnosis"/"small-bug-fix" cases target exactly this.
         assert_eq!(add_one(1), 2);
     }
 
@@ -110,6 +112,8 @@ mod tests {
 
     #[test]
     fn add_one_increments() {
+        // This fails today — `add_one` has the off-by-one bug above. The
+        // "failing-test-diagnosis"/"small-bug-fix" cases target exactly this.
         assert_eq!(add_one(1), 2);
     }
 
@@ -469,6 +473,7 @@ CASES = [
         "match": "Fix the actual bug in `add_one` in src/math.rs so the existing test passes unmodified",
         "steps": [
             {"tool": "workspace.write_file", "args": {"path": "src/math.rs", "content": MATH_RS_FIXED_ADD_ONE}},
+            {"tool": "repository.test", "args": {}},
             {
                 "text": (
                     "Fixed `add_one` itself (it now returns `x + 1`) rather than changing the test's "

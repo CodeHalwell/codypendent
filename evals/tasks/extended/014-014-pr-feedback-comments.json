@@ -1,15 +1,19 @@
 {
   "id": "014-pr-feedback-comments",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Address reviewer comments on error formatting",
+  "repository_revision": "f7a3f4e042e69aeeedb19f3bfba6a4c7da30250704438d358b3c19cdc627f86b",
+  "prompt": "Address reviewer comments on error formatting. Format errors as 'line N: reason'. Trim surrounding whitespace and preserve punctuation.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
-      "assert": "file-changed",
-      "path": "src/lib.rs"
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

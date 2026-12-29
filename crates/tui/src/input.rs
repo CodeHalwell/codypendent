@@ -88,7 +88,7 @@ pub struct KeyBinding {
 pub const KEY_BINDINGS: &[KeyBinding] = &[
     KeyBinding {
         keys: "type…",
-        description: "compose a message in the bottom composer",
+        description: "type a task or question directly",
         mouse: None,
     },
     KeyBinding {
@@ -102,9 +102,24 @@ pub const KEY_BINDINGS: &[KeyBinding] = &[
         mouse: None,
     },
     KeyBinding {
-        keys: "/",
-        description: "command palette — every command, searchable",
-        mouse: None,
+        keys: "/ or Ctrl-P",
+        description: "search commands (Ctrl-P also works while drafting)",
+        mouse: Some("Commands"),
+    },
+    KeyBinding {
+        keys: "/model",
+        description: "choose a model for the next run",
+        mouse: Some("model name"),
+    },
+    KeyBinding {
+        keys: "Shift-Tab or /mode",
+        description: "choose a working mode without sending your draft",
+        mouse: Some("mode name"),
+    },
+    KeyBinding {
+        keys: "/resume or /sessions",
+        description: "find and resume a saved conversation",
+        mouse: Some("/resume"),
     },
     KeyBinding {
         keys: "PgUp / PgDn",
@@ -120,6 +135,11 @@ pub const KEY_BINDINGS: &[KeyBinding] = &[
         keys: "F7 / F8 / F9",
         description: "steer the selected run · pause / resume · interrupt with confirmation",
         mouse: Some("click a run-control chip"),
+    },
+    KeyBinding {
+        keys: "/layout",
+        description: "choose a run layout by name or number (1–7)",
+        mouse: Some("click the run layout in the header"),
     },
     KeyBinding {
         keys: "F2",
@@ -240,6 +260,11 @@ pub const KEY_BINDINGS: &[KeyBinding] = &[
         keys: "Alt-Shift-N / P",
         description: "next / previous changed file in the browsed patch preview",
         mouse: None,
+    },
+    KeyBinding {
+        keys: "Alt-Shift-R",
+        description: "retry a failed run using the currently selected model",
+        mouse: Some("the retry with selection chip"),
     },
     KeyBinding {
         keys: "Alt-R / A / M / D",
@@ -671,7 +696,10 @@ fn map_composer_key(key: &KeyEvent) -> Action {
         // Tab focuses the next workspace pane (the keyboard equivalent of
         // clicking one — RULE 3); it was dead here before, which made the
         // advertised "Tab — focus a pane" binding a lie in the base view.
+        KeyCode::BackTab => Action::OpenModePicker,
+        KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => Action::OpenModePicker,
         KeyCode::Tab => Action::CyclePane,
+        KeyCode::Char('p') if ctrl(key) => Action::OpenPalette,
         // Ctrl-↑/↓ switch runs; Alt-↑/↓ walk the transcript's folds (tool
         // cards, diffs, notes); plain ↑/↓ recall composer history, shell-style.
         KeyCode::Up if ctrl(key) => Action::PrevRun,
@@ -686,7 +714,13 @@ fn map_composer_key(key: &KeyEvent) -> Action {
         KeyCode::Right if ctrl(key) || alt(key) => Action::CursorWordRight,
         KeyCode::Char('b') if alt(key) => Action::CursorWordLeft,
         KeyCode::Char('f') if alt(key) => Action::CursorWordRight,
+        KeyCode::Char('q') if alt(key) => Action::QuoteFocusedCard,
+        KeyCode::Char('s') if alt(key) => Action::SwapSavedPrompt,
         KeyCode::Char('y') if alt(key) => Action::CopyFocusedCard,
+        KeyCode::Char('R') if alt(key) => Action::RetryFailedWithSelection,
+        KeyCode::Char('r') if alt(key) && key.modifiers.contains(KeyModifiers::SHIFT) => {
+            Action::RetryFailedWithSelection
+        }
         KeyCode::Char('r') if alt(key) => Action::RetryFailedRun,
         KeyCode::Char('a') if alt(key) => Action::ReauthenticateFailedModel,
         KeyCode::Char('m') if alt(key) => Action::ChooseFailureModel,
@@ -1196,6 +1230,17 @@ mod tests {
     }
 
     #[test]
+    fn home_shortcuts_use_composer_only() {
+        for (event, action) in [
+            (ctrl(KeyCode::Char('p')), Action::OpenPalette),
+            (key(KeyCode::BackTab), Action::OpenModePicker),
+        ] {
+            assert_eq!(map_event(&event, InputMode::Composer, W, &[]), action);
+            assert_ne!(map_event(&event, InputMode::Palette, W, &[]), action);
+        }
+    }
+
+    #[test]
     fn composer_mode_captures_text_and_controls() {
         // Printable keys are text — including `/`, which the reducer (not the
         // mapper) turns into a palette-open only on an empty composer.
@@ -1422,6 +1467,7 @@ mod tests {
         for (key, action) in [
             ('y', Action::CopyFocusedCard),
             ('r', Action::RetryFailedRun),
+            ('R', Action::RetryFailedWithSelection),
             ('a', Action::ReauthenticateFailedModel),
             ('m', Action::ChooseFailureModel),
             ('d', Action::DisableFailureModel),

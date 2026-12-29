@@ -13,25 +13,53 @@
 //!   that is not a repository (or is `$HOME`) can never reach the indexer.
 
 #[cfg(feature = "app")]
+mod agents;
+#[cfg(feature = "app")]
+mod app_icon;
+#[cfg(feature = "app")]
 mod approval_settings;
 #[cfg(feature = "app")]
 mod artifacts;
 #[cfg(feature = "app")]
 pub mod bridge;
+#[cfg(feature = "app")]
+mod companion;
 pub mod council;
 pub mod daemon;
 #[cfg(feature = "app")]
+mod database;
+#[cfg(feature = "app")]
 pub mod desktop_tools;
 #[cfg(feature = "app")]
+mod editor_ai;
+#[cfg(feature = "app")]
 pub mod environment;
+#[cfg(feature = "app")]
+mod git_reviews;
+#[cfg(feature = "app")]
+mod language_servers;
+#[cfg(feature = "app")]
+mod lsp;
 #[cfg(feature = "app")]
 mod model_context;
 #[cfg(feature = "app")]
 mod native_menu;
 #[cfg(feature = "app")]
+mod notebook;
+#[cfg(feature = "app")]
 pub mod python_sandbox;
 #[cfg(feature = "app")]
+mod resources;
+#[cfg(feature = "app")]
+mod rest;
+#[cfg(feature = "app")]
 mod sandbox;
+#[cfg(feature = "app")]
+mod studio;
+#[cfg(feature = "app")]
+mod terminal;
+#[cfg(feature = "app")]
+mod workspace_files;
 // Starting `codypendentd` when nothing is listening: the CLI's `ensure_daemon`
 // for a shell whose own binary is not `codypendent`.
 pub mod knowledge;

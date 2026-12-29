@@ -2,8 +2,8 @@
 //!
 //! Enforces the Chapter 11 / STEP 1.7 rules: a structured request (never an
 //! unparsed shell string), an allow-listed program, a `cwd` inside the granted
-//! path scope, an environment that starts *empty* plus only explicit bindings
-//! (no inherited secrets), a timeout that kills the process group, an output cap
+//! path scope, a cleared environment with explicit bindings and a minimal Unix
+//! Cargo toolchain path, a timeout that kills the process group, an output cap
 //! that spills to the artifact store, and an observation-compacted salient view
 //! as the only thing the model reads.
 
@@ -51,7 +51,8 @@ pub struct CommandRequest {
     pub args: Vec<String>,
     /// Working directory; must be inside the granted path scope.
     pub cwd: PathBuf,
-    /// The *complete* child environment — the process inherits nothing else.
+    /// Caller-supplied bindings. The process inherits no daemon environment.
+    /// On Unix the executor supplies Cargo with its compiler and linker path.
     pub environment: Vec<EnvironmentBinding>,
     /// Wall-clock timeout; clamped down to the command scope's ceiling.
     pub timeout: Duration,
@@ -173,12 +174,19 @@ impl Shell {
         command
             .args(&request.args)
             .current_dir(&cwd)
-            // RULE 2c: empty environment plus only the explicit bindings.
+            // RULE 2c: discard the daemon environment before setting bindings.
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Cargo launches rustc, rustdoc and the platform linker by name.
+        // Reconstruct a minimal search path for that toolchain only. Never
+        // forward the daemon's environment or take PATH from a tool call.
+        #[cfg(unix)]
+        if let Some(path) = cargo_search_path(&request.program, &resolved, path_scope) {
+            command.env("PATH", path);
+        }
         for binding in &request.environment {
             command.env(&binding.name, &binding.value);
         }
@@ -525,6 +533,22 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
+#[cfg(unix)]
+fn cargo_search_path(
+    requested: &Path,
+    resolved: &Path,
+    scope: &PathScope,
+) -> Option<std::ffi::OsString> {
+    if requested != Path::new("cargo") || !resolved.is_absolute() {
+        return None;
+    }
+    let bin = resolved.parent()?.canonicalize().ok()?;
+    if scope.classify(&bin) != ScopeVerdict::OutsideRoots {
+        return None;
+    }
+    std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).ok()
+}
+
 /// Resolve `program` to an absolute path, searching the daemon PATH for a bare
 /// name. Returns `None` when nothing matches. Async so the executable-bit checks
 /// never block the runtime thread.
@@ -569,6 +593,26 @@ async fn is_executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::is_denied_env;
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_finds_its_compiler_and_system_linker_without_inheriting_path() {
+        use super::{cargo_search_path, Path, PathScope};
+        let project = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let bin = tools.path().canonicalize().unwrap();
+        let scope = PathScope::new(vec![project.path().canonicalize().unwrap()], vec![]);
+        let path = cargo_search_path(Path::new("cargo"), &bin.join("cargo"), &scope).unwrap();
+        assert_eq!(
+            std::env::split_paths(&path).collect::<Vec<_>>(),
+            [bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]
+        );
+        assert!(
+            cargo_search_path(Path::new("cargo"), &project.path().join("cargo"), &scope).is_none()
+        );
+        assert!(cargo_search_path(Path::new("env"), &bin.join("env"), &scope).is_none());
+        assert!(cargo_search_path(Path::new("./cargo"), &bin.join("cargo"), &scope).is_none());
+    }
 
     /// The execution-hijacking environment names the shell tool must refuse,
     /// grouped by family. A gap here means an allow-listed interpreter can be

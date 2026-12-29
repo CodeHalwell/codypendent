@@ -1,39 +1,54 @@
 # `agent-framework-rs` Integration
 
-## Current package
+## Current integration
 
-As of 2026-08-13, the workspace (`Cargo.toml`) pins `agent-framework-core`/
-`-openai`/`-anthropic` at version `0.2.0`, requiring Rust 1.88 or newer
-(`Cargo.toml`'s `rust-version = "1.88"` — the maximum declared `rust_version`
-across the whole resolved `--all-features` dependency graph, driven by
-`agent-client-protocol` 2.0.0, which is edition-2024). A reader who installs
-Rust 1.82 (this doc's earlier claim) and pins `rust-version = "1.82"` cannot
-compile the tree.
+Codypendent's workspace and desktop lockfiles resolve the selected
+[agent-framework-rs](https://github.com/CodeHalwell/agent-framework-rs/releases/tag/v0.18.1)
+crates at 0.18.1. The workspace requires Rust 1.94. The integration has four entry points.
 
-The workspace includes core runtime and optional crates for:
+| Crate | Framework libraries | Responsibility |
+| --- | --- | --- |
+| runtime | core, openai, anthropic | Model and tool contracts, with provider dependencies gated by Cargo features |
+| integrations | acp, sandbox | Provider presets, subscription billing exclusions, launch commands and Unix process ownership |
+| codypendentd | router, learning | Hosted Auto subscription ranking and feedback aggregation |
+| knowledge | code | Revision-checked queries over the authorised project index |
 
-- OpenAI;
-- Anthropic;
-- Ollama;
-- Gemini;
-- Mistral;
-- Foundry Local;
-- Bedrock;
-- GitHub Copilot;
-- Azure OpenAI;
-- MCP;
-- A2A;
-- declarative agents/workflows;
-- HTTP hosting;
-- Redis;
-- Mem0;
-- Foundry;
-- Azure AI Search;
-- Cosmos DB;
-- Copilot Studio;
-- Purview.
+### Subscription agents
 
-The core crate exposes agents, clients, tools, sessions, history, context providers, middleware, observability, skills, compaction, workflows, checkpointing, HITL, and orchestration builders.
+The installed registry chooses the executable and exact model. Hosted Auto
+removes billing overrides from the inherited and registry-provided environment
+before starting a subscription agent. Provider sign-in remains the responsibility
+of each CLI. The existing Agent Client Protocol session driver owns streaming,
+MCP handoff, exact permission options and the evidence used for verification.
+Cancelling a prompt and closing the session precede process shutdown.
+On macOS, Codypendent also tracks detached helpers by identity because a
+helper can leave the process group. Windows retains hidden-console launch.
+
+Hosted Auto ranks launchable models in the selected tier with the framework's
+subscription-only policy. It reads the two bounded feedback histories for
+the current data profile, task class and model into an in-memory learning
+store. Replaying a run does not add another signal. A verified result carries
+one point and a human rating carries two, in either direction. Unverified
+results contribute nothing. Scores stay between −4 and +4. Existing model
+skills and selection history remain on disk, including the deterministic
+exploration schedule. The migration requires no history conversion.
+
+A standalone Copilot monthly quota notice fails the run even when ACP
+reports an ordinary end of turn. Hosted Auto skips that subscription
+for 15 minutes on subsequent requests in the same data profile. Manual
+selection remains available. The notice never counts as model feedback,
+and Codypendent does not replay a potentially edited task automatically.
+
+### Project queries
+
+Call `graph.project` with `{"view":"symbols","query":"schedule"}`.
+Use a returned `qualified_name` as the `query` for `references`. Pass the
+returned `revision` as `at` with the same path scope to detect changed
+content. On a stale revision, refresh the symbol search. The other views
+are `dependencies` for inferred cross-file calls, `diagnostics` for the first
+parser error in each file, and `search` for concept-ranked names. Check
+`complete` and scan coverage before interpreting an empty result.
+The syntax index cannot establish that every caller has been found.
 
 ## Ownership boundary
 
@@ -90,38 +105,11 @@ The following are product/daemon concerns:
 
 ## Dependency strategy
 
-Do not enable the umbrella `full` feature in the main binary by default. It increases compile time and attack surface.
-
-Prefer selected dependencies:
-
-This example shows the SHAPE of a selective-dependency `Cargo.toml` — the
-version and crate list below is illustrative, not a description of what the
-shipped workspace actually pins today. The real `Cargo.toml` (verify with
-`grep agent-framework Cargo.toml`) pins exactly three: `agent-framework-core`,
-`agent-framework-openai`, `agent-framework-anthropic`, all `"0.2.0"`, all as
-plain (non-optional) workspace dependencies — no `-ollama`, `-mcp`, or `-a2a`
-crate appears anywhere in `Cargo.lock`, so a reader copying the six-crate
-snippet below verbatim would pin three crates the workspace never uses.
-
-```toml
-[dependencies]
-agent-framework-core = "0.2.0"
-agent-framework-openai = { version = "0.2.0", optional = true }
-agent-framework-anthropic = { version = "0.2.0", optional = true }
-agent-framework-ollama = { version = "0.2.0", optional = true }
-agent-framework-mcp = { version = "0.2.0", optional = true }
-agent-framework-a2a = { version = "0.2.0", optional = true }
-
-[features]
-default = ["provider-openai"]
-provider-openai = ["dep:agent-framework-openai"]
-provider-anthropic = ["dep:agent-framework-anthropic"]
-provider-ollama = ["dep:agent-framework-ollama"]
-mcp = ["dep:agent-framework-mcp"]
-a2a = ["dep:agent-framework-a2a"]
-```
-
-The Codypendent distribution may ship common providers, while less-used integrations are optional packages or plugins.
+Declare the individual framework crates in the root `[workspace.dependencies]`
+table. Each consuming crate opts in with `workspace = true`. When upgrading,
+resolve both `Cargo.lock` and `apps/desktop/src-tauri/Cargo.lock`. Keep the
+router and learning libraries on the same version so their candidate and
+task types agree.
 
 ## Runtime adapter
 
@@ -259,7 +247,7 @@ Features that could improve both projects:
 - structured tool provenance;
 - semantic tool selector;
 - durable workflow event hooks;
-- ACP adapter;
+- ACP access to ordered raw tool updates and exact permission options;
 - artifact-aware compaction;
 - richer model capability metadata;
 - framework-to-daemon event bridge.

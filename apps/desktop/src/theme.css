@@ -1,44 +1,44 @@
-/*
- * The desktop client's stylesheet.
- *
- * Adoption 14 §7 gotcha 4: "Map the TUI's semantic theme tokens to CSS
- * variables from the start, or the surfaces will diverge visually." Every
- * colour a component uses is a token here, named for its ROLE (the TUI's
- * `theme.rs` groups: surface, text, status, focus, selection), so a theme is a
- * block of variable values rather than a search-and-replace across the app.
- *
- * Two themes ship: the dark default, and a light palette that follows the OS
- * (`prefers-color-scheme`) or an explicit `data-theme` on the root element.
- */
+/* Workbench and Chat share the same palette, including menus outside the workspace. */
 :root {
   color-scheme: dark;
 
+  /* Both extension samples are visible together, regardless of the active palette. */
+  --workspace-mod-light: #fafafa;
+  --workspace-mod-dark: #14191f;
+  --workspace-preview-light: #fff;
+  --workspace-preview-dark: #151515;
+
+  /* Midnight cat. Use the mark's ink on its orange fill in either theme. */
+  --brand-orange: #ff6b32;
+  --brand-ink: #141725;
+  --brand-indicator: light-dark(#bd410e, var(--brand-orange));
+
   /* surface */
-  --cody-bg: #141c19;
-  --cody-canvas: #18211d;
-  --cody-panel: #111a16;
-  --cody-panel-raised: #1e2923;
-  --cody-panel-hover: #26342c;
-  --cody-inset: #26332c;
-  --cody-border: #2e3b33;
-  --cody-border-strong: #415247;
+  --cody-bg: #090a0c;
+  --cody-canvas: #050608;
+  --cody-panel: #0f1013;
+  --cody-panel-raised: #18191d;
+  --cody-panel-hover: #262b34;
+  --cody-inset: #252831;
+  --cody-border: #25262a;
+  --cody-border-strong: #393b42;
   --cody-scrim: rgba(1, 4, 9, 0.6);
 
   /* text */
-  --cody-text: #eceee7;
-  --cody-text-secondary: #cad2c8;
-  --cody-text-muted: #a0afa3;
-  --cody-text-faint: #8b9c8f;
-  --cody-text-disabled: #66776a;
+  --cody-text: #e0e5ed;
+  --cody-text-secondary: #c0c5d1;
+  --cody-text-muted: #a3abbd;
+  --cody-text-faint: #929bae;
+  --cody-text-disabled: #6c7585;
 
   /* focus and selection */
-  --cody-accent: #dda84f;
-  --cody-accent-strong: #815819;
-  --cody-link: #e4b970;
-  --cody-link-soft: #efd1a2;
+  --cody-accent: #89b4ff;
+  --cody-accent-strong: #2352a8;
+  --cody-link: var(--cody-accent);
+  --cody-link-soft: #b2ceff;
 
   /* status */
-  --cody-success: #3fb950;
+  --cody-success: #63d7a6;
   --cody-success-strong: #238636;
   --cody-success-bg: #0f2417;
   --cody-warning: #d29922;
@@ -49,7 +49,7 @@
   --cody-danger-text: #ffa198;
   --cody-danger-soft: #ff7b72;
   --cody-danger-bg: #2d1214;
-  --cody-info-bg: #16233b;
+  --cody-info-bg: #1d2b42;
   --cody-attention: #f0883e;
   --cody-success-text: #7ee787;
   --cody-purple: #8957e5;
@@ -66,25 +66,25 @@
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) {
     color-scheme: light;
-    --cody-bg: #f0efe9;
-    --cody-canvas: #fbfaf6;
-    --cody-panel: #f0efe9;
-    --cody-panel-raised: #ffffff;
-    --cody-panel-hover: #e5e7de;
-    --cody-inset: #e5e7de;
-    --cody-border: #daddd1;
-    --cody-border-strong: #b5bfb0;
+    --cody-bg: #f6f7fa;
+    --cody-canvas: #fff;
+    --cody-panel: #f6f7fa;
+    --cody-panel-raised: #fff;
+    --cody-panel-hover: #e8ecf2;
+    --cody-inset: #edf0f5;
+    --cody-border: #dfe3ea;
+    --cody-border-strong: #bec7d6;
     --cody-scrim: rgba(27, 31, 36, 0.5);
-    --cody-text: #24352b;
-    --cody-text-secondary: #415347;
-    --cody-text-muted: #5f7064;
-    --cody-text-faint: #6d7b6f;
-    --cody-text-disabled: #899487;
-    --cody-accent: #815510;
-    --cody-accent-strong: #815510;
-    --cody-link: #815510;
-    --cody-link-soft: #936118;
-    --cody-success: #1a7f37;
+    --cody-text: #1b2330;
+    --cody-text-secondary: #384457;
+    --cody-text-muted: #5d6778;
+    --cody-text-faint: #687388;
+    --cody-text-disabled: #8994a2;
+    --cody-accent: #255bb9;
+    --cody-accent-strong: #2352a8;
+    --cody-link: var(--cody-accent);
+    --cody-link-soft: #365fa0;
+    --cody-success: #137847;
     --cody-success-strong: #1f883d;
     --cody-success-bg: #dafbe1;
     --cody-warning: #9a6700;
@@ -95,7 +95,7 @@
     --cody-danger-text: #a40e26;
     --cody-danger-soft: #cf222e;
     --cody-danger-bg: #ffebe9;
-    --cody-info-bg: #e4efe9;
+    --cody-info-bg: #e5edff;
     --cody-attention: #bc4c00;
     --cody-success-text: #1a7f37;
     --cody-purple: #8250df;
@@ -109,25 +109,25 @@
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --cody-bg: #f0efe9;
-  --cody-canvas: #fbfaf6;
-  --cody-panel: #f0efe9;
-  --cody-panel-raised: #ffffff;
-  --cody-panel-hover: #e5e7de;
-  --cody-inset: #e5e7de;
-  --cody-border: #daddd1;
-  --cody-border-strong: #b5bfb0;
+  --cody-bg: #f6f7fa;
+  --cody-canvas: #fff;
+  --cody-panel: #f6f7fa;
+  --cody-panel-raised: #fff;
+  --cody-panel-hover: #e8ecf2;
+  --cody-inset: #edf0f5;
+  --cody-border: #dfe3ea;
+  --cody-border-strong: #bec7d6;
   --cody-scrim: rgba(27, 31, 36, 0.5);
-  --cody-text: #24352b;
-  --cody-text-secondary: #415347;
-  --cody-text-muted: #5f7064;
-  --cody-text-faint: #6d7b6f;
-  --cody-text-disabled: #899487;
-  --cody-accent: #815510;
-  --cody-accent-strong: #815510;
-  --cody-link: #815510;
-  --cody-link-soft: #936118;
-  --cody-success: #1a7f37;
+  --cody-text: #1b2330;
+  --cody-text-secondary: #384457;
+  --cody-text-muted: #5d6778;
+  --cody-text-faint: #687388;
+  --cody-text-disabled: #8994a2;
+  --cody-accent: #255bb9;
+  --cody-accent-strong: #2352a8;
+  --cody-link: var(--cody-accent);
+  --cody-link-soft: #365fa0;
+  --cody-success: #137847;
   --cody-success-strong: #1f883d;
   --cody-success-bg: #dafbe1;
   --cody-warning: #9a6700;
@@ -138,7 +138,7 @@
   --cody-danger-text: #a40e26;
   --cody-danger-soft: #cf222e;
   --cody-danger-bg: #ffebe9;
-  --cody-info-bg: #e4efe9;
+  --cody-info-bg: #e5edff;
   --cody-attention: #bc4c00;
   --cody-success-text: #1a7f37;
   --cody-purple: #8250df;
@@ -209,17 +209,16 @@ button { -webkit-tap-highlight-color: transparent; }
 button, input, textarea, select { font-size: inherit; }
 ::selection { background: color-mix(in srgb, var(--cody-accent) 28%, transparent); }
 .workspace-shell { display: flex; position: relative; width: 100%; height: 100dvh; overflow: hidden; background: var(--cody-panel); }
-.workspace-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; container-type: inline-size; margin: 8px; border: 1px solid color-mix(in srgb, var(--cody-border) 70%, transparent); border-radius: 14px; background: var(--cody-canvas); box-shadow: 0 2px 12px color-mix(in srgb, var(--cody-scrim) 10%, transparent); }
-.workspace-shell[data-sidebar="visible"] .workspace-main { margin-left: 0; }
-.workspace-sidebar { font-size: 13px; }
+.workspace-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; container-type: inline-size; background: var(--cody-canvas); }
+.workspace-sidebar { font-size: 13px; border-right: 1px solid var(--cody-border); }
 .workspace-brand-mark { object-fit: cover; border-radius: 8px; flex-shrink: 0; }
 .workspace-sidebar-scrim { display: none; }
-.workspace-bar { display: flex; flex: 0 0 auto; align-items: center; gap: 12px; min-height: 68px; padding: 14px 24px; background: var(--cody-canvas); user-select: none; }
+.workspace-bar { display: flex; flex: 0 0 auto; align-items: center; gap: 12px; min-height: 48px; padding: 0 15px 0 10px; background: var(--cody-panel); border-bottom: 1px solid var(--cody-border); color: var(--cody-text-secondary); user-select: none; }
 .workspace-icon-button { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; flex-shrink: 0; padding: 0; border: 1px solid transparent; border-radius: var(--workspace-control-radius); background: transparent; color: var(--cody-text-muted); cursor: pointer; }
 .workspace-icon-button:hover { background: var(--cody-panel-hover); color: var(--cody-text); }
-.workspace-heading { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 3px; }
+.workspace-heading { display: flex; align-items: center; min-width: 0; gap: 9px; max-width: 230px; }
 .workspace-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 550; color: var(--cody-text); }
-.workspace-subtitle { color: var(--cody-text-faint); font-size: 10px; letter-spacing: .03em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
 .workspace-new-chat { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; padding: 7px 9px; border: 1px solid transparent; border-radius: var(--workspace-control-radius); color: var(--cody-text-muted); background: transparent; font: inherit; font-size: 12px; cursor: pointer; }
 .workspace-new-chat:hover:not(:disabled) { background: var(--cody-panel-hover); color: var(--cody-text); }
 .workspace-new-chat:disabled { color: var(--cody-text-faint); cursor: default; }
@@ -244,7 +243,7 @@ button, input, textarea, select { font-size: inherit; }
 }
 @container (max-width: 520px) {
   .workspace-repository { max-width: 128px; }
-  .workspace-subtitle { display: none; }
+
   .workspace-launcher select { max-width: 66px; }
 }
 .workspace-launcher { position: relative; flex-shrink: 0; }
@@ -256,7 +255,7 @@ button, input, textarea, select { font-size: inherit; }
 @media (max-width: 1100px) {
   :root { --workspace-sidebar-width: 240px; }
   .workspace-bar { gap: 7px; padding-inline: 16px; }
-  .workspace-subtitle, .workspace-connection { display: none; }
+  .workspace-connection { display: none; }
   .workspace-repository { max-width: 180px; }
   .workspace-new-chat span { display: none; }
 }
@@ -266,11 +265,9 @@ button, input, textarea, select { font-size: inherit; }
   .workspace-appearance select { position: absolute; inset: 0; width: 100%; opacity: 0; }
   .workspace-appearance:focus-within { outline: 2px solid var(--cody-accent); border-radius: 6px; }
   .workspace-repository { max-width: 148px; }
-  .workspace-bar { min-height: 58px; padding: 10px 12px; }
 }
 @media (max-width: 680px) {
   :root { --workspace-sidebar-width: 264px; }
-  .workspace-shell[data-sidebar] .workspace-main { margin: 0; border: 0; border-radius: 0; box-shadow: none; }
   .workspace-sidebar { position: absolute; inset: 0 auto 0 0; z-index: 40; max-width: calc(100% - 48px); box-shadow: 16px 0 48px var(--cody-scrim); }
   .workspace-sidebar-scrim { display: block; position: absolute; inset: 0; border: 0; background: var(--cody-scrim); z-index: 35; }
   .workspace-heading { min-width: 42px; }
@@ -279,4 +276,117 @@ button, input, textarea, select { font-size: inherit; }
   .workspace-bar > .workspace-new-chat { display: none; }
   .workspace-launcher-control { padding: 6px 4px; }
   .workspace-launcher select { max-width: 70px; }
+}
+
+.command-palette {
+  background: var(--cody-panel-raised);
+  border: 1px solid var(--cody-border-strong);
+  border-radius: 14px;
+  box-shadow: 0 16px 48px var(--cody-scrim);
+}
+
+/* Shared by the editor and chat. Recent files remain separate from the primary actions. */
+.project-welcome { min-width: 0; text-align: center; color: var(--cody-text); }
+.project-welcome h2 {
+  margin: 0;
+  font: 650 clamp(22px, 5cqi, 30px)/1.18 var(--cody-font);
+  letter-spacing: -.035em;
+  text-wrap: balance;
+}
+.project-welcome p {
+  margin: 8px auto 0;
+  font: 14px/1.5 var(--cody-font);
+  color: var(--cody-text-muted);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.project-welcome .welcome-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 24px;
+}
+.project-welcome .welcome-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 6px 11px;
+  font: 500 14px/1.25 var(--cody-font);
+  cursor: pointer;
+  color: var(--cody-text);
+  background: color-mix(in srgb, var(--cody-text) 4%, transparent);
+  border: 1px solid color-mix(in srgb, var(--cody-text) 17%, transparent);
+  border-radius: 8px;
+  box-shadow: inset 0 1px 0 light-dark(#ffffffdb, #ffffff0a), 0 1px 3px #0001;
+}
+.project-welcome .welcome-actions button:hover:enabled { background: var(--cody-panel-hover); }
+.project-welcome .welcome-actions .welcome-primary {
+  background: var(--brand-orange);
+  border-color: color-mix(in srgb, var(--brand-orange) 88%, var(--brand-ink));
+  color: var(--brand-ink);
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 #ffffff47, 0 2px 5px #0002;
+}
+.project-welcome .welcome-actions .welcome-primary:hover:enabled { background: color-mix(in srgb, var(--brand-orange) 87%, white); }
+.project-welcome .welcome-actions button svg { color: inherit; }
+.project-welcome .welcome-actions button:disabled { cursor: not-allowed; }
+@media (prefers-reduced-motion: no-preference) {
+  .welcome-actions button { transition: background-color 140ms ease; }
+}
+
+/* WebKit can report neither value of prefers-reduced-transparency.
+   Enable glass by feature detection and accept the native preference too. */
+@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+  :root {
+    --glass-opacity: 76%;
+    --glass-filter: blur(22px) saturate(145%);
+    --glass-edge: inset 0 1px 0 light-dark(#ffffffed, #ffffff1c);
+    --glass-shade: light-dark(#17294d16, #0000004d);
+    --glass-sheen: linear-gradient(118deg, light-dark(#ffffffb3, #ffffff0f), transparent 48%, light-dark(#ffffff33, #ffffff04));
+    --glass-haze: radial-gradient(ellipse at 0 0, light-dark(#92b9ff3b, #869cda21), transparent 68%);
+  }
+  :root[data-reduce-transparency] { --glass-opacity: 100%; --glass-filter: none; --glass-sheen: none; --glass-haze: none; }
+  @media (prefers-reduced-transparency: reduce) {
+    :root { --glass-opacity: 100%; --glass-filter: none; --glass-sheen: none; --glass-haze: none; }
+  }
+
+  .workspace-shell .workspace-sidebar, .wb-root :is(.ide-project, .ide-rail, .workspace-bar, .chat-window-heading),
+  .wb-root :is(.composer-surface, .chat-window-compose, .ide-options-menu, .layout-confirmation, .lsp-popover),
+  .command-palette {
+    --glass-base: var(--cody-panel);
+    background: var(--glass-sheen), var(--glass-haze),
+      color-mix(in srgb, var(--glass-base) var(--glass-opacity), transparent);
+    -webkit-backdrop-filter: var(--glass-filter);
+    backdrop-filter: var(--glass-filter);
+    box-shadow: var(--glass-edge);
+  }
+  /* Keep the adjoining Workbench panes continuous. Repeating a reflection
+     on each one produces a bright stripe along the left edge. */
+  .wb-root.ide-root :is(.ide-project, .ide-rail, .workspace-bar) {
+    background-image: none;
+    box-shadow: none;
+  }
+  .wb-root .ide-project .ide-project-head { background: transparent; }
+  .wb-root .workspace-bar .ide-command:not(:hover) {
+    background: light-dark(#ffffffad, #00000042);
+    border-color: color-mix(in srgb, var(--cody-border-strong) 72%, transparent);
+    box-shadow: inset 0 1px 2px var(--glass-shade), 0 1px 0 light-dark(#fffc, #ffffff0f);
+  }
+  .wb-root :is(.composer-surface, .chat-window-compose) {
+    --glass-base: var(--cody-panel-raised);
+    --glass-lift: var(--glass-edge), 0 5px 20px var(--glass-shade);
+    border-color: color-mix(in srgb, var(--cody-text) 19%, transparent);
+    box-shadow: var(--glass-lift);
+  }
+  .wb-root :is(.composer-surface, .chat-window-compose):focus-within {
+    border-color: color-mix(in srgb, var(--brand-indicator) 74%, var(--cody-border));
+    box-shadow: var(--glass-lift), 0 0 0 2px color-mix(in srgb, var(--brand-orange) 13%, transparent);
+  }
+  .command-palette, .wb-root :is(.ide-options-menu, .layout-confirmation, .lsp-popover) {
+    --glass-base: var(--cody-panel-raised);
+    box-shadow: var(--glass-edge), 0 12px 36px var(--glass-shade), 0 2px 6px var(--glass-shade);
+  }
 }

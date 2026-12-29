@@ -39,7 +39,7 @@ use codypendent_protocol::{
 // Run lifecycle (`PauseRun`/`ResumeRun`) and the pending-prompt queue
 // (`QueuePrompt` and friends). A fourth additive `use` block, for the same
 // reason as the one above.
-use codypendent_protocol::{PromptDelivery, PromptId};
+use codypendent_protocol::{PromptDelivery, PromptId, QueuedModel};
 // Parked questions (`ResolveQuestion`, adoption 03). A fifth additive block.
 use codypendent_protocol::{QuestionId, QuestionOutcome};
 // The knowledge surfaces' daemon-owned half (memories, documents, Remote UI
@@ -112,6 +112,8 @@ const ARTIFACT_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 /// "connected" state the shell can invent on its own.
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnectionInfo {
+    /// The validated checkout actually bound to this client.
+    pub repository: Option<String>,
     pub socket_path: String,
     pub protocol_version: String,
     pub daemon_version: String,
@@ -281,6 +283,28 @@ impl<S: FrameSink> FrameSink for BoardFrameSink<S> {
     }
 }
 
+/// Identity survives a dropped reply. A deliberate new send gets a new ID.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Submission {
+    pub expected_repository: String,
+    pub submission_id: codypendent_protocol::CommandId,
+    pub retry_run: Option<RunId>,
+    pub selection: Option<SubmissionSelection>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SubmissionSelection {
+    pub mode: AgentMode,
+    pub model: Option<ModelId>,
+}
+
+impl Submission {
+    pub fn key(&self, phase: &str) -> String {
+        format!("desktop:{}:{phase}", self.submission_id)
+    }
+}
+
 /// The run a submitted objective actually created, as reported by the daemon.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunHandle {
@@ -417,6 +441,7 @@ impl DaemonClient {
         })??;
 
         let info = ConnectionInfo {
+            repository: repository.clone(),
             socket_path: socket.display().to_string(),
             protocol_version: hello.selected_protocol.to_string(),
             daemon_version: hello.daemon_version.clone(),
@@ -634,6 +659,31 @@ impl DaemonClient {
         sink: &Arc<S>,
         prepare: impl FnOnce(SessionId) -> anyhow::Result<()>,
     ) -> anyhow::Result<RunHandle> {
+        self.start_identified(objective, mode, model, session_id, sink, None, prepare)
+            .await
+    }
+
+    pub fn require_repository(&self, expected: &str) -> anyhow::Result<()> {
+        if expected.is_empty() || self.repository.as_deref() != Some(expected) {
+            bail!("Project changed. Reconnect to the selected project before sending.");
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_identified<S: FrameSink>(
+        &self,
+        objective: String,
+        mode: AgentMode,
+        model: Option<ModelId>,
+        session_id: Option<SessionId>,
+        sink: &Arc<S>,
+        submission: Option<&Submission>,
+        prepare: impl FnOnce(SessionId) -> anyhow::Result<()>,
+    ) -> anyhow::Result<RunHandle> {
+        if let Some(request) = submission {
+            self.require_repository(&request.expected_repository)?;
+        }
         // A concurrent session selection must not move the connection between
         // validating the requested conversation and sending its continuation.
         let _continuation = if session_id.is_some() {
@@ -648,14 +698,18 @@ impl DaemonClient {
             session_id
         } else {
             let create_reply = self
-                .send_command(CommandBody::CreateSession {
-                    workspace: self.workspace,
-                    title: objective.clone(),
-                    repository: self.repository.clone(),
-                    internal: false,
-                    parent_session_id: None,
-                    parent_run_id: None,
-                })
+                .send_command_with_options(
+                    CommandBody::CreateSession {
+                        workspace: self.workspace,
+                        title: objective.clone(),
+                        repository: self.repository.clone(),
+                        internal: false,
+                        parent_session_id: None,
+                        parent_run_id: None,
+                    },
+                    COMMAND_TIMEOUT,
+                    submission.map(|id| id.key("create")),
+                )
                 .await?;
             let session_id = match &create_reply.payload {
                 Payload::CommandAccepted { .. } => create_reply.session_id.ok_or_else(|| {
@@ -676,13 +730,17 @@ impl DaemonClient {
 
         prepare(session_id)?;
         let start_reply = self
-            .send_command(CommandBody::StartRun {
-                session_id,
-                objective,
-                mode,
-                repository: self.repository.clone(),
-                model,
-            })
+            .send_command_with_options(
+                CommandBody::StartRun {
+                    session_id,
+                    objective,
+                    mode,
+                    repository: self.repository.clone(),
+                    model,
+                },
+                COMMAND_TIMEOUT,
+                submission.map(|id| id.key("start")),
+            )
             .await?;
         let run_id = match start_reply.payload {
             Payload::CommandAccepted { created_run, .. } => created_run,
@@ -1806,7 +1864,7 @@ impl DaemonClient {
         block_id: Option<String>,
     ) -> anyhow::Result<DocumentLeaseGrant> {
         let _selection = self.attach_lock.lock().await;
-        self.ensure_selected_document(document_id).await?;
+        let _ = self.ensure_selected_document(document_id).await?;
         let reply = self
             .send_command(CommandBody::AcquireDocumentLease {
                 lease: DocumentEditLease {
@@ -1854,7 +1912,7 @@ impl DaemonClient {
         mutation: DocumentMutation,
     ) -> anyhow::Result<()> {
         let _selection = self.attach_lock.lock().await;
-        self.ensure_selected_document(document_id).await?;
+        let _ = self.ensure_selected_document(document_id).await?;
         let reply = self
             .send_command(CommandBody::MutateDocument {
                 document_id,
@@ -1883,9 +1941,13 @@ impl DaemonClient {
         target: PublishTarget,
     ) -> anyhow::Result<DocumentPublishPlan> {
         let _selection = self.attach_lock.lock().await;
-        self.ensure_selected_document(document_id).await?;
+        let repository = self
+            .ensure_selected_document(document_id)
+            .await?
+            .context("Select a repository before publishing this document")?;
         let reply = self
             .send_command(CommandBody::PublishDocument {
+                repository: Some(repository),
                 document_id,
                 target,
             })
@@ -2482,19 +2544,44 @@ impl DaemonClient {
         &self,
         text: String,
         mode: AgentMode,
+        model: Option<ModelId>,
         delivery: PromptDelivery,
     ) -> anyhow::Result<()> {
+        self.queue_identified(text, mode, model, delivery, None)
+            .await
+    }
+
+    pub async fn queue_identified(
+        &self,
+        text: String,
+        mode: AgentMode,
+        model: Option<ModelId>,
+        delivery: PromptDelivery,
+        request: Option<(&Submission, SessionId)>,
+    ) -> anyhow::Result<()> {
+        let _lock = self.attach_lock.lock().await;
+        if let Some((submission, session)) = request {
+            self.require_repository(&submission.expected_repository)?;
+            if *self.attached.lock().await != Some(session) {
+                bail!("The conversation changed before this prompt was queued.");
+            }
+        }
         if text.trim().is_empty() {
             bail!("a queued prompt cannot be empty");
         }
         let session_id = self.attached_session("queue a prompt on").await?;
         let reply = self
-            .send_command(CommandBody::QueuePrompt {
-                session_id,
-                text,
-                mode,
-                delivery,
-            })
+            .send_command_with_options(
+                CommandBody::QueuePrompt {
+                    session_id,
+                    text,
+                    mode,
+                    model: Some(model.map_or(QueuedModel::Automatic, QueuedModel::Pinned)),
+                    delivery,
+                },
+                COMMAND_TIMEOUT,
+                request.map(|(id, _)| id.key("queue")),
+            )
             .await?;
         match reply.payload {
             Payload::CommandAccepted { .. } => Ok(()),
@@ -2620,6 +2707,7 @@ mod tests {
     /// objective really put `StartRun` on the wire.
     #[derive(Default)]
     struct Observed {
+        keys: StdMutex<Vec<String>>,
         commands: StdMutex<Vec<CommandBody>>,
         repositories: StdMutex<HashMap<SessionId, Option<String>>>,
     }
@@ -2886,6 +2974,11 @@ mod tests {
                 }
                 Payload::Command(command) => {
                     observed
+                        .keys
+                        .lock()
+                        .unwrap()
+                        .push(command.idempotency_key.clone());
+                    observed
                         .commands
                         .lock()
                         .expect("observed lock")
@@ -3016,7 +3109,7 @@ mod tests {
                         // acceptance is deliberately NOT a claim that the text was
                         // queued — see `Steering.tsx`, which keeps accepted, queued
                         // and applied apart because the daemon does.
-                        CommandBody::QueueSteering { .. } => {
+                        CommandBody::QueueSteering { .. } | CommandBody::QueuePrompt { .. } => {
                             let reply = Envelope::reply_to(
                                 &request,
                                 Payload::CommandAccepted {
@@ -3640,6 +3733,134 @@ mod tests {
         );
         client.shutdown().await;
         server.await.expect("server finished");
+    }
+
+    #[tokio::test]
+    async fn desktop_submission_checks_the_checkout_and_preserves_phase_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = socket_in(&dir);
+        let observed = Arc::new(Observed::default());
+        let server = tokio::spawn(serve(UnixListener::bind(&path).unwrap(), observed.clone()));
+        let sink = Arc::new(Collector::default());
+        let root = dir.path().canonicalize().unwrap().display().to_string();
+        let (client, info) = DaemonClient::connect(&path, Some(root.clone()), sink.clone())
+            .await
+            .unwrap();
+        assert_eq!(info.repository.as_ref(), Some(&root));
+        let mut request = Submission {
+            expected_repository: "/other".to_owned(),
+            submission_id: codypendent_protocol::CommandId::new(),
+            retry_run: None,
+            selection: None,
+        };
+        assert!(client
+            .start_identified(
+                "First".into(),
+                AgentMode::Build,
+                None,
+                None,
+                &sink,
+                Some(&request),
+                |_| Ok(())
+            )
+            .await
+            .is_err());
+        assert!(observed.commands.lock().unwrap().is_empty());
+        request.expected_repository = root;
+        let run = client
+            .start_identified(
+                "First".into(),
+                AgentMode::Build,
+                None,
+                None,
+                &sink,
+                Some(&request),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        assert!(client
+            .queue_identified(
+                "Next".into(),
+                AgentMode::Ask,
+                None,
+                PromptDelivery::Queue,
+                Some((&request, SessionId::new()))
+            )
+            .await
+            .is_err());
+        client
+            .queue_identified(
+                "Next".into(),
+                AgentMode::Ask,
+                None,
+                PromptDelivery::Queue,
+                Some((&request, run.session_id)),
+            )
+            .await
+            .unwrap();
+        let keys: Vec<_> = observed
+            .keys
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|key| key.starts_with("desktop:"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                request.key("create"),
+                request.key("start"),
+                request.key("queue")
+            ]
+        );
+        client.shutdown().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queue_prompt_sends_the_staged_model_or_explicit_automatic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = socket_in(&dir);
+        let observed = Arc::new(Observed::default());
+        let server = tokio::spawn(serve(UnixListener::bind(&path).unwrap(), observed.clone()));
+        let sink = Arc::new(Collector::default());
+        let (client, _) = DaemonClient::connect(&path, None, sink.clone())
+            .await
+            .unwrap();
+        let first = client
+            .start_objective("First".into(), AgentMode::Build, None, None, &sink)
+            .await
+            .unwrap();
+        let pin = ModelId("local".into());
+        for model in [Some(pin.clone()), None] {
+            client
+                .queue_prompt("Next".into(), AgentMode::Ask, model, PromptDelivery::Queue)
+                .await
+                .unwrap();
+        }
+        let selections: Vec<_> = observed
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|cmd| match cmd {
+                CommandBody::QueuePrompt {
+                    session_id,
+                    mode: AgentMode::Ask,
+                    model,
+                    ..
+                } if *session_id == first.session_id => model.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            selections,
+            [QueuedModel::Pinned(pin), QueuedModel::Automatic]
+        );
+        client.shutdown().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]

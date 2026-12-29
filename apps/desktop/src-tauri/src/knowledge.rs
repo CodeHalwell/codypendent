@@ -173,7 +173,7 @@ async fn read_pool_at(path: &Path) -> anyhow::Result<SqlitePool> {
         .with_context(|| format!("opening {} read-only", path.display()))
 }
 
-async fn read_pool() -> anyhow::Result<SqlitePool> {
+pub(crate) async fn read_pool() -> anyhow::Result<SqlitePool> {
     read_pool_at(&database_path()?).await
 }
 

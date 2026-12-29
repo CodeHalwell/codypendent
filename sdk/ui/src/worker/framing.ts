@@ -38,7 +38,7 @@ export async function* decodeUiFrames(
   overrides: Partial<FrameLimits> = {},
 ): AsyncGenerator<unknown> {
   const limits = { ...DEFAULT_FRAME_LIMITS, ...overrides };
-  let buffered = new Uint8Array();
+  let buffered: Uint8Array = new Uint8Array();
   for await (const chunk of chunks) {
     if (chunk.byteLength === 0) continue;
     if (buffered.byteLength + chunk.byteLength > limits.maxBufferedBytes) {

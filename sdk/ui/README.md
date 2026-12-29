@@ -19,7 +19,7 @@ npm install
 npm run check
 ```
 
-React integration is intentionally pinned to the compatible pair `react >=19.0.0 <19.1.0` and `react-reconciler >=0.31.0 <0.32.0`. They are optional peers for consumers that only use pure TSX.
+New React plugins use React 19.3 with `react-reconciler` 0.34. Existing plugins using React 19.0 with `react-reconciler` 0.31 remain supported. Both dependencies are optional for pure TSX plugins.
 
 ## Pure TSX
 

@@ -28,6 +28,9 @@ use crate::commands;
 
 const REPO: &str = "CodeHalwell/codypendent";
 
+#[cfg(target_os = "macos")]
+mod macos_launcher;
+
 /// Whether the installed build already matches the latest release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdatePlan {
@@ -221,6 +224,8 @@ fn install_macos_app(tmp_path: &Path, downloaded: &Path, asset: &str) -> anyhow:
         bail!("desktop bundle {asset} did not contain {APP_BUNDLE_NAME}");
     }
     let signed = verify_macos_app(&app)?;
+    #[cfg(target_os = "macos")]
+    macos_launcher::install(&app, &home_dir()?)?;
     let dest = applications_dir()?.join(APP_BUNDLE_NAME);
     for executable in [
         "codypendent-desktop",
@@ -470,7 +475,7 @@ fn verify_asset_checksum(manifest: &str, asset: &Path) -> anyhow::Result<()> {
         }
         hash.update(&buffer[..read]);
     }
-    if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected) {
+    if !hex::encode(hash.finalize()).eq_ignore_ascii_case(expected) {
         bail!("release asset checksum mismatch: {name}; nothing was installed");
     }
     Ok(())
@@ -885,7 +890,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let asset = temp.path().join("codypendent-test.tar.gz");
         std::fs::write(&asset, b"verified release").unwrap();
-        let digest = format!("{:x}", Sha256::digest(b"verified release"));
+        let digest = hex::encode(Sha256::digest(b"verified release"));
         let manifest = format!("{digest}  codypendent-test.tar.gz\n");
         verify_asset_checksum(&manifest, &asset).unwrap();
         assert!(verify_asset_checksum(&format!("{manifest}{manifest}"), &asset).is_err());

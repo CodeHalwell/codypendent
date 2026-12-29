@@ -296,6 +296,7 @@ describe("editor_actions_start_attributable_daemon_runs (Criterion 16)", () => {
     const doc = {
       uri: vscode.Uri.file("/path/to/repo/src/app.ts"),
       isDirty: false,
+      version: 9,
       getText: () => "console.log('hello');\n",
     } as vscode.TextDocument;
 
@@ -304,7 +305,10 @@ describe("editor_actions_start_attributable_daemon_runs (Criterion 16)", () => {
       selection: new vscode.Selection(new vscode.Position(0, 0), new vscode.Position(0, 11)),
     } as vscode.TextEditor;
 
-    const folders = [{ uri: vscode.Uri.file("/path/to/repo"), name: "repo", index: 0 }];
+    const folders = [
+      { uri: vscode.Uri.file("/path/to/other"), name: "other", index: 0 },
+      { uri: vscode.Uri.file("/path/to/repo"), name: "repo", index: 1 },
+    ];
     const options = {
       workspaceFolders: folders,
       workspaceDocuments: [doc],
@@ -318,7 +322,10 @@ describe("editor_actions_start_attributable_daemon_runs (Criterion 16)", () => {
     expect(dispatchedActions[0].action).toEqual({ type: "ExplainSelection" });
     expect(dispatchedActions[0].context.ide.active_file).toBe("/path/to/repo/src/app.ts");
     expect(dispatchedActions[0].context.ide.selection?.range.end.character).toBe(11);
-    expect(dispatchedActions[0].context.repository_id).toBe("/path/to/repo");
+    expect(dispatchedActions[0].context.repository_id).toBeUndefined();
+    expect(dispatchedActions[0].context.repository_path).toBe("/path/to/repo");
+    expect(dispatchedActions[0].context.document_version).toBe(9);
+    expect(dispatchedActions[0].context.document_sha256).toMatch(/^[a-f0-9]{64}$/);
     expect(dispatchedActions[0].model).toBe("test-model-4");
 
     // 2. Fix / Refactor Selection
@@ -362,6 +369,10 @@ describe("editor_actions_start_attributable_daemon_runs (Criterion 16)", () => {
     expect(dispatchedActions).toHaveLength(5);
     expect(dispatchedActions[4].action).toEqual({ type: "ReviewCurrentFile" });
     expect(dispatchedActions[4].context.ide.active_file).toBe("/path/to/repo/src/app.ts");
+    // The Rust socket integration test decodes this exact fixture.
+    const wire = JSON.parse(readFileSync(join(__dirname, "editor-launch.json"), "utf8"));
+    expect(dispatchedActions.map(entry => entry.action)).toEqual(wire.actions);
+    for (const entry of dispatchedActions) expect(entry.context).toEqual(wire.context);
   });
 });
 

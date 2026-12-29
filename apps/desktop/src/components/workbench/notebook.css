@@ -1,0 +1,33 @@
+.notebook {
+  flex: 1; overflow: auto; padding: 12px clamp(8px, 3%, 32px) 48px;
+  font: 13px/1.5 var(--cody-font); color: var(--cody-text); overflow-wrap: anywhere;
+}
+.notebook .nb-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; }
+.notebook button {
+  display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px;
+  background: var(--cody-panel); color: inherit; font: 12px var(--cody-font);
+  border: 1px solid var(--cody-border); border-radius: 5px; cursor: pointer;
+}
+.notebook button:hover:enabled { background: var(--cody-panel-hover); }
+.notebook button:disabled { cursor: default; opacity: .5; }
+.notebook .nb-row strong { margin-right: auto; font-size: 12px; }
+.notebook .nb-cell { border-top: 1px solid var(--cody-border); margin: 14px 0; padding-top: 6px; }
+.notebook .nb-cell:focus-within { border-color: var(--cody-accent); }
+.wb-editor .notebook textarea {
+  width: 100%; box-sizing: border-box; resize: vertical; min-height: 64px; margin-top: 4px;
+  border-radius: 6px; border: 1px solid var(--cody-border); background: var(--cody-panel);
+}
+.notebook pre {
+  white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto;
+  font: 12px/1.55 var(--cody-mono); padding: 8px; margin-block: 4px;
+}
+.notebook .nb-output { max-height: 48vh; overflow: auto; border-left: 2px solid var(--cody-border); padding: 4px 10px; }
+.notebook .nb-insert { justify-content: center; }
+.notebook .nb-insert button { color: var(--cody-text-muted); border-color: transparent; background: transparent; }
+.notebook .nb-insert button:hover { color: var(--cody-text); }
+.notebook .nb-markdown { padding: 6px 0; }
+.notebook .nb-review { padding: 10px; margin: 10px 0; border-radius: 6px; background: var(--cody-panel); border-left: 3px solid var(--cody-accent); }
+.notebook .nb-reviewed { max-height: 36vh; overflow: auto; }
+.notebook :is(.nb-error, [role=alert]) { color: var(--cody-danger-soft); }
+.notebook small { color: var(--cody-text-muted); }
+.notebook img { display: block; max-width: 100%; height: auto; }

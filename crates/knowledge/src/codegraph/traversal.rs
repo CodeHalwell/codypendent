@@ -93,7 +93,7 @@ struct AdjacentNode {
 
 const COLUMNS: &str = "n.id, n.language, n.package, n.source_path, n.qualified_name, n.kind, n.signature_hash, n.revision, n.created_at";
 
-fn path_clause(query: &mut sqlx::QueryBuilder<'_, sqlx::Sqlite>, path: Option<&str>) {
+fn path_clause(query: &mut sqlx::QueryBuilder<sqlx::Sqlite>, path: Option<&str>) {
     if let Some(path) = path {
         let path = path.trim_end_matches('/');
         let escaped = escape_like(path);
@@ -118,7 +118,7 @@ fn matching_query(
     repository: RepositoryId,
     request: &GraphTraversal,
     tier: usize,
-) -> sqlx::QueryBuilder<'static, sqlx::Sqlite> {
+) -> sqlx::QueryBuilder<sqlx::Sqlite> {
     let mut query = sqlx::QueryBuilder::new(prefix.to_owned());
     query
         .push(" FROM code_nodes n WHERE n.repository = ")

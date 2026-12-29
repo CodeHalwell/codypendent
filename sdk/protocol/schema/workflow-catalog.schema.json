@@ -46,7 +46,7 @@
         },
         "node_count": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "source": {
@@ -54,17 +54,17 @@
         },
         "version": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
         "definition_digest",
         "id",
+        "version",
         "inputs",
         "node_count",
-        "source",
-        "version"
+        "source"
       ],
       "type": "object"
     },
@@ -89,9 +89,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "BuiltIn"
-              ],
+              "const": "BuiltIn",
               "type": "string"
             }
           },
@@ -103,9 +101,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "User"
-              ],
+              "const": "User",
               "type": "string"
             }
           },
@@ -117,9 +113,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Repository"
-              ],
+              "const": "Repository",
               "type": "string"
             }
           },
@@ -131,9 +125,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -172,8 +164,8 @@
     }
   },
   "required": [
-    "diagnostics",
     "items",
+    "diagnostics",
     "truncated"
   ],
   "title": "WorkflowCatalog",

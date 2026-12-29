@@ -1,3 +1,7 @@
+#[path = "desktop_reads.rs"]
+mod reads;
+pub use reads::DesktopReads;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,14 +21,15 @@ const MAX_MESSAGE_BYTES: usize = 512 * 1024;
 pub struct DesktopMcpServer {
     socket: PathBuf,
     instructions: String,
+    reads: DesktopReads,
     worker: tokio::task::JoinHandle<()>,
 }
 
 impl DesktopMcpServer {
     pub fn start(
-        runtime: FrameworkAgentRuntime,
+        runtime: impl Into<Arc<FrameworkAgentRuntime>>,
         tools: DesktopTools,
-        run: RunContext,
+        run: impl Into<Arc<RunContext>>,
         actor: Actor,
         cancellation: CancellationToken,
     ) -> Result<Self, String> {
@@ -38,8 +43,11 @@ impl DesktopMcpServer {
             std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
                 .map_err(|error| error.to_string())?;
         }
+        let runtime = runtime.into();
+        let run = run.into();
         let instructions = instructions(&runtime, &tools, &run);
-        let runtime = Arc::new(runtime);
+        let reads = DesktopReads::offered(definitions(&runtime, &tools, &run));
+        let aliases = reads.clone();
         let worker = tokio::spawn(async move {
             loop {
                 let accepted = tokio::select! {
@@ -49,8 +57,16 @@ impl DesktopMcpServer {
                 let Ok((stream, _)) = accepted else {
                     break;
                 };
-                let result =
-                    serve_connection(stream, &runtime, &tools, &run, &actor, &cancellation).await;
+                let result = serve_connection(
+                    stream,
+                    &runtime,
+                    &tools,
+                    &run,
+                    &actor,
+                    &cancellation,
+                    &aliases,
+                )
+                .await;
                 if let Err(error) = result {
                     tracing::debug!(%error, "desktop MCP connection closed");
                 }
@@ -59,12 +75,17 @@ impl DesktopMcpServer {
         Ok(Self {
             socket,
             instructions,
+            reads,
             worker,
         })
     }
 
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    pub fn reads(&self) -> &DesktopReads {
+        &self.reads
     }
 
     pub fn instructions(&self) -> &str {
@@ -86,6 +107,7 @@ async fn serve_connection(
     run: &RunContext,
     actor: &Actor,
     cancellation: &CancellationToken,
+    reads: &DesktopReads,
 ) -> Result<(), String> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
@@ -111,7 +133,7 @@ async fn serve_connection(
             ),
             "ping" => Ok(json!({})),
             "tools/list" => {
-                let listed: Vec<Value> = definitions(runtime, tools, run).into_iter().map(|tool| json!({"name":crate::tool_names::encode(&tool.name),"description":format!("{} [native tool: {}]",tool.description,tool.name),"inputSchema":tool.parameters})).collect();
+                let listed: Vec<Value> = definitions(runtime, tools, run).into_iter().map(|tool| json!({"name":reads.wire_name(&tool.name),"description":format!("{} [native tool: {}]",tool.description,tool.name),"inputSchema":tool.parameters})).collect();
                 Ok(json!({"tools":listed}))
             }
             "tools/call" => {
@@ -122,7 +144,9 @@ async fn serve_connection(
                 let canonical = definitions(runtime, tools, run)
                     .into_iter()
                     .find(|tool| {
-                        tool.name == requested || crate::tool_names::encode(&tool.name) == requested
+                        tool.name == requested
+                            || reads.wire_name(&tool.name) == requested
+                            || crate::tool_names::encode(&tool.name) == requested
                     })
                     .map(|tool| tool.name);
                 let name = canonical.as_deref().unwrap_or(requested);

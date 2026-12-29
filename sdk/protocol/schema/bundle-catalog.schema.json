@@ -2,11 +2,11 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
     "ArtifactRef": {
-      "description": "A pointer to a stored artifact plus the metadata needed to handle it safely.\n\n`id` and `sha256` are deliberately independent: identical bytes dedup to one blob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with its own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks always read the ref in hand, never a row looked up by hash.",
+      "description": "A pointer to a stored artifact plus the metadata needed to handle it safely.\n\n`id` and `sha256` are deliberately independent: identical bytes dedup to one\nblob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with\nits own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks\nalways read the ref in hand, never a row looked up by hash.",
       "properties": {
         "byte_length": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "id": {
@@ -26,11 +26,11 @@
         }
       },
       "required": [
-        "byte_length",
         "id",
         "media_type",
-        "sensitivity",
-        "sha256"
+        "byte_length",
+        "sha256",
+        "sensitivity"
       ],
       "type": "object"
     },
@@ -41,9 +41,7 @@
           "description": "Reject the complete import without making changes.",
           "properties": {
             "type": {
-              "enum": [
-                "Reject"
-              ],
+              "const": "Reject",
               "type": "string"
             }
           },
@@ -56,9 +54,7 @@
           "description": "Allocate a fresh local identity and preserve the source in provenance.",
           "properties": {
             "type": {
-              "enum": [
-                "Remap"
-              ],
+              "const": "Remap",
               "type": "string"
             }
           },
@@ -71,9 +67,7 @@
           "description": "Skip colliding records while importing independent records.",
           "properties": {
             "type": {
-              "enum": [
-                "Skip"
-              ],
+              "const": "Skip",
               "type": "string"
             }
           },
@@ -85,9 +79,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -104,9 +96,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "TranscriptEvents"
-              ],
+              "const": "TranscriptEvents",
               "type": "string"
             }
           },
@@ -118,9 +108,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "RoutingMetadata"
-              ],
+              "const": "RoutingMetadata",
               "type": "string"
             }
           },
@@ -132,9 +120,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Approvals"
-              ],
+              "const": "Approvals",
               "type": "string"
             }
           },
@@ -146,9 +132,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "ArtifactManifest"
-              ],
+              "const": "ArtifactManifest",
               "type": "string"
             }
           },
@@ -160,9 +144,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Patch"
-              ],
+              "const": "Patch",
               "type": "string"
             }
           },
@@ -174,9 +156,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "EnvironmentDiagnostics"
-              ],
+              "const": "EnvironmentDiagnostics",
               "type": "string"
             }
           },
@@ -188,9 +168,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -206,7 +184,7 @@
       "properties": {
         "byte_length": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "classification": {
@@ -229,12 +207,12 @@
         }
       },
       "required": [
-        "byte_length",
-        "classification",
-        "kind",
-        "media_type",
         "path",
-        "sha256"
+        "kind",
+        "sha256",
+        "byte_length",
+        "media_type",
+        "classification"
       ],
       "type": "object"
     },
@@ -290,9 +268,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Session"
-              ],
+              "const": "Session",
               "type": "string"
             }
           },
@@ -304,9 +280,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Run"
-              ],
+              "const": "Run",
               "type": "string"
             }
           },
@@ -318,9 +292,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Artifact"
-              ],
+              "const": "Artifact",
               "type": "string"
             }
           },
@@ -332,9 +304,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Approval"
-              ],
+              "const": "Approval",
               "type": "string"
             }
           },
@@ -346,9 +316,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "ChangeSet"
-              ],
+              "const": "ChangeSet",
               "type": "string"
             }
           },
@@ -360,9 +328,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -396,9 +362,9 @@
       },
       "required": [
         "kind",
+        "source_id",
         "local_id",
-        "provenance",
-        "source_id"
+        "provenance"
       ],
       "type": "object"
     },
@@ -428,8 +394,8 @@
       },
       "required": [
         "bundle_sha256",
-        "imported_at",
-        "manifest_sha256"
+        "manifest_sha256",
+        "imported_at"
       ],
       "type": "object"
     },
@@ -457,7 +423,7 @@
         "skipped_entries": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -489,7 +455,7 @@
       "type": "object"
     },
     "BundleInclusionPolicy": {
-      "description": "Exact categories the caller permits an exporter to include.\n\nEvery switch defaults to `false`; omission therefore cannot accidentally broaden an export when a newer exporter adds another category.",
+      "description": "Exact categories the caller permits an exporter to include.\n\nEvery switch defaults to `false`; omission therefore cannot accidentally\nbroaden an export when a newer exporter adds another category.",
       "properties": {
         "approvals": {
           "default": false,
@@ -534,7 +500,7 @@
         },
         "format_version": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "inclusion": {
@@ -590,8 +556,8 @@
         }
       },
       "required": [
-        "created_at",
         "format_version",
+        "created_at",
         "manifest_sha256"
       ],
       "type": "object"
@@ -600,12 +566,10 @@
       "description": "Redactions an exporter must perform before hashing archive entries.",
       "oneOf": [
         {
-          "description": "Built-in safe policy: credentials are omitted and recognized secrets and local identifying values are replaced with stable placeholders.",
+          "description": "Built-in safe policy: credentials are omitted and recognized secrets and\nlocal identifying values are replaced with stable placeholders.",
           "properties": {
             "type": {
-              "enum": [
-                "Standard"
-              ],
+              "const": "Standard",
               "type": "string"
             }
           },
@@ -618,9 +582,7 @@
           "description": "More restrictive support export, omitting all artifact bodies.",
           "properties": {
             "type": {
-              "enum": [
-                "SupportSafe"
-              ],
+              "const": "SupportSafe",
               "type": "string"
             }
           },
@@ -630,12 +592,10 @@
           "type": "object"
         },
         {
-          "description": "A policy supplied by a newer peer. Receivers must not interpret this as less restrictive than `Standard`.",
+          "description": "A policy supplied by a newer peer. Receivers must not interpret this as\nless restrictive than `Standard`.",
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -652,45 +612,43 @@
         "artifact_bodies_omitted": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "credentials_omitted": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "diagnostics_fields_omitted": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "entries_omitted": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "values_replaced": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "type": "object"
     },
     "DataClassification": {
-      "description": "How sensitive an artifact's contents are.\n\nOrdered least to most restrictive; higher classifications gate model routing, export, and display. A wire enum, so it is internally tagged and carries an [`DataClassification::Unknown`] fallback for forward compatibility.",
+      "description": "How sensitive an artifact's contents are.\n\nOrdered least to most restrictive; higher classifications gate model\nrouting, export, and display. A wire enum, so it is internally tagged and\ncarries an [`DataClassification::Unknown`] fallback for forward\ncompatibility.",
       "oneOf": [
         {
           "properties": {
             "type": {
-              "enum": [
-                "Public"
-              ],
+              "const": "Public",
               "type": "string"
             }
           },
@@ -702,9 +660,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Internal"
-              ],
+              "const": "Internal",
               "type": "string"
             }
           },
@@ -716,9 +672,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Confidential"
-              ],
+              "const": "Confidential",
               "type": "string"
             }
           },
@@ -730,9 +684,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Secret"
-              ],
+              "const": "Secret",
               "type": "string"
             }
           },
@@ -742,12 +694,10 @@
           "type": "object"
         },
         {
-          "description": "A classification a newer peer defined that this build does not know. Treated as at least as restrictive as `Secret` by receivers.",
+          "description": "A classification a newer peer defined that this build does not know.\nTreated as at least as restrictive as `Secret` by receivers.",
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -777,11 +727,11 @@
     }
   },
   "required": [
-    "export_receipt",
+    "manifest",
     "export_request",
-    "import_receipt",
+    "export_receipt",
     "import_request",
-    "manifest"
+    "import_receipt"
   ],
   "title": "BundleCatalog",
   "type": "object"

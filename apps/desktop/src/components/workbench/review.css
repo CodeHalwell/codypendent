@@ -1,0 +1,39 @@
+.project-search { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; min-width: 0; }
+.project-search fieldset { border: 0; padding: 12px; margin: 0; display: grid; gap: 8px; min-width: 0; background: var(--cody-panel); border-bottom: 1px solid var(--cody-border); }
+.project-query, .project-filters, .project-matches header, .branch-picker {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+}
+.project-search input:not([type=checkbox]), .project-query, .branch-picker input, .branch-picker select {
+  border: 1px solid var(--cody-border); border-radius: 6px; min-width: 0; color: var(--cody-text);
+  background: var(--cody-canvas); font: inherit; padding: 6px 8px; flex: 1;
+}
+.project-query { padding: 3px 6px; }
+.project-query:focus-within { border-color: var(--cody-accent); }
+.project-search .project-query input:not([type=checkbox]) { border: 0; padding-left: 0; outline: none; }
+.project-query button, .project-filters button, .branch-picker button { padding: 6px; }
+.project-query button[aria-pressed=true] { background: var(--cody-inset); }
+.project-query button[aria-pressed=true] svg { color: var(--cody-accent); }
+.project-filters button, .branch-picker button { background: var(--cody-inset); font-weight: 550; }
+.project-matches { padding: 8px 10px; border-top: 1px solid var(--cody-border); }
+.project-matches header { padding: 3px 6px 7px; font-size: 12px; }
+.project-matches button { width: 100%; text-align: left; font: 12px/1.65 var(--cody-mono); padding: 4px 6px; align-items: baseline; }
+.project-matches button span { color: var(--cody-text-muted); min-width: 5ch; flex: none; }
+.project-matches code { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-matches mark { color: var(--cody-text); background: color-mix(in srgb, var(--cody-accent) 25%, transparent); border-radius: 2px; }
+.project-matches ins { background: var(--cody-success-bg); color: var(--cody-success-text); }
+.project-matches input { accent-color: var(--cody-accent); }
+.branch-panel { padding: 12px; border-bottom: 1px solid var(--cody-border); background: var(--cody-panel); }
+.branch-picker { flex-wrap: wrap; margin: 8px 0; }
+.branch-picker input, .branch-picker select { min-width: min(144px,100%); }
+.branch-graph { max-height: min(38vh, 360px); overflow: auto; margin: 8px 0 0; padding: 10px; font: 12px/1.6 var(--cody-mono); color: var(--cody-text); background: var(--cody-canvas); border: 1px solid var(--cody-border); border-radius: 7px; }
+.wb-workspace .branch-panel button:disabled, .project-search button:disabled { opacity: .55; cursor: default; }
+.wb-hunk-tools { position: sticky; left: 0; width: fit-content; max-width: 90cqw; }
+@container (max-width: 380px) {
+  .project-filters { flex-wrap: wrap; }
+  .project-filters input:not([type=checkbox]) { min-width: 100px; }
+  .project-query { gap: 1px; }
+}
+.branch-commit { display: flex; align-items: center; min-width: max-content; gap: 8px; height: 26px; font: 12px var(--cody-font); }
+.branch-commit code { color: var(--cody-link); font: 11px var(--cody-mono); }
+.branch-commit bdi { color: var(--cody-success-text); background: var(--cody-success-bg); border-radius: 4px; padding: 2px 5px; font-size: 11px; }
+.branch-commit small { color: var(--cody-text-muted); font-size: 11px; margin-inline-start: auto; white-space: pre; }

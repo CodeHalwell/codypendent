@@ -408,6 +408,38 @@ impl ApprovalBroker {
         self
     }
 
+    /// Check whether an identified, run-scoped native read can skip the outer
+    /// ACP prompt. The caller must prove the tool identity and read-only
+    /// operation. The native tool still applies its own scope and policy.
+    pub async fn permits_native_read(
+        &self,
+        pool: &SqlitePool,
+        session: SessionId,
+        run: RunId,
+        expected_policy_version: &str,
+    ) -> bool {
+        let Some(review) = &self.auto_review else {
+            return false;
+        };
+        let live = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM runs r JOIN sessions s ON s.id = r.session_id \
+             WHERE r.id = ? AND s.id = ? AND r.state = 'Running' AND s.state != 'closed')",
+        )
+        .bind(run.to_string())
+        .bind(session.to_string())
+        .fetch_one(pool)
+        .await;
+        if !matches!(live, Ok(true))
+            || !matches!(
+                crate::auto_review::user_intent_changed(pool, session, run).await,
+                Ok(false)
+            )
+        {
+            return false;
+        }
+        native_read_policy_matches(review, expected_policy_version)
+    }
+
     async fn safety_review(
         &self,
         pool: &SqlitePool,
@@ -444,6 +476,11 @@ impl ApprovalBroker {
     pub fn with_subscriptions(mut self, subscriptions: SubscriptionHub) -> Self {
         self.subscriptions = Some(subscriptions);
         self
+    }
+
+    /// Fan-out used by the approval and its durable continuation.
+    pub fn subscriptions(&self) -> Option<&SubscriptionHub> {
+        self.subscriptions.as_ref()
     }
 
     /// Persist a `pending` approval, append `ApprovalRequested`, register a
@@ -1183,6 +1220,29 @@ impl ApprovalBroker {
     }
 }
 
+fn native_read_policy_matches(
+    review: &crate::auto_review::AutoReview,
+    expected_policy_version: &str,
+) -> bool {
+    use crate::policy::{ApprovalAction, ApprovalMode, PolicyEngine};
+    let local = review.repository.join(".codypendent/policy.toml");
+    let Ok(policy) = PolicyEngine::load(Some(&local), Some(&review.global_policy)) else {
+        return false;
+    };
+    let merged = policy.merged();
+    // The built-in MCP default of Approval covers external servers. Preserve
+    // stricter defaults and explicit restrictions on the native bridge.
+    let bridge = merged.mcp_servers.get("codypendent-desktop");
+    policy.policy_version().0 == expected_policy_version
+        && merged.approvals.mode == ApprovalMode::Auto
+        && merged.approvals.reviewer_model == review.reviewer_model
+        && matches!(
+            merged.mcp_default,
+            ApprovalAction::Allow | ApprovalAction::Approval
+        )
+        && matches!(bridge, None | Some(ApprovalAction::Allow))
+}
+
 /// A short kind label for a proposed action, used for the inbox entry title.
 ///
 /// [`ProposedAction`] is `#[non_exhaustive]`, so the catch-all is required. It is
@@ -1413,6 +1473,96 @@ mod tests {
         }
 
         (session_id, run_id)
+    }
+
+    fn native_read_review(root: &Path) -> crate::auto_review::AutoReview {
+        crate::auto_review::AutoReview {
+            reviewer: Arc::new(crate::auto_review::ManualReviewer("no reviewer")),
+            global_policy: root.join("global.toml"),
+            repository: root.to_path_buf(),
+            reviewer_model: None,
+        }
+    }
+
+    #[test]
+    fn native_read_requires_unchanged_auto_policy_and_unrestricted_bridge() {
+        use crate::policy::PolicyEngine;
+        let dir = tempdir().unwrap();
+        let mut review = native_read_review(dir.path());
+        let local = dir.path().join(".codypendent/policy.toml");
+        std::fs::create_dir(local.parent().unwrap()).unwrap();
+        let version = || {
+            PolicyEngine::load(Some(&local), Some(&review.global_policy))
+                .unwrap()
+                .policy_version()
+                .to_string()
+        };
+        let initial = version();
+        assert!(native_read_policy_matches(&review, &initial));
+        for body in [
+            "[approvals]\nmode = 'ask'",
+            "[mcp]\ndefault = 'always-approval'",
+            "[mcp]\ndefault = 'deny'",
+            "[mcp.servers]\ncodypendent-desktop = 'approval'",
+            "[mcp.servers]\ncodypendent-desktop = 'deny'",
+        ] {
+            std::fs::write(&local, body).unwrap();
+            assert!(!native_read_policy_matches(&review, &version()), "{body}");
+        }
+        std::fs::write(&local, "[filesystem]\ndeny = ['blocked']").unwrap();
+        assert!(!native_read_policy_matches(&review, &initial));
+        std::fs::write(&local, "[broken").unwrap();
+        assert!(!native_read_policy_matches(&review, &initial));
+        std::fs::remove_file(&local).unwrap();
+        std::fs::write(&review.global_policy, "[approvals]\nmode = 'ask'").unwrap();
+        assert!(!native_read_policy_matches(&review, &version()));
+        std::fs::remove_file(&review.global_policy).unwrap();
+        review.reviewer_model = Some("different".into());
+        assert!(!native_read_policy_matches(&review, &initial));
+    }
+
+    #[tokio::test]
+    async fn native_read_needs_live_launch_and_unchanged_intent() {
+        let dir = tempdir().unwrap();
+        let pool = test_pool(dir.path()).await;
+        let (session, run) = seed_session_run(&pool).await;
+        let version = crate::policy::PolicyEngine::with_defaults()
+            .policy_version()
+            .to_string();
+        let broker = ApprovalBroker::new().with_auto_review(native_read_review(dir.path()));
+        let permitted = || broker.permits_native_read(&pool, session, run, &version);
+        assert!(!permitted().await);
+        crate::ledger::append_next_event(
+            &pool,
+            session,
+            &Actor::System,
+            &EventBody::RunStarted {
+                run_id: run,
+                objective: "Inspect project".into(),
+                mode: codypendent_protocol::AgentMode::Build,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert!(permitted().await);
+        assert!(
+            !ApprovalBroker::new()
+                .permits_native_read(&pool, session, run, &version)
+                .await
+        );
+        crate::ledger::append_next_event(
+            &pool,
+            session,
+            &Actor::System,
+            &EventBody::SteeringQueued { run_id: run },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert!(!permitted().await);
+        pool.close().await;
+        assert!(!permitted().await);
     }
 
     fn sample_action() -> ProposedAction {

@@ -5,85 +5,72 @@
       "description": "Data sensitivity classification hierarchy.",
       "oneOf": [
         {
+          "const": "public",
           "description": "Publicly shareable data.",
-          "enum": [
-            "public"
-          ],
           "type": "string"
         },
         {
+          "const": "internal",
           "description": "Internal organization data.",
-          "enum": [
-            "internal"
-          ],
           "type": "string"
         },
         {
+          "const": "confidential",
           "description": "Confidential data requiring elevated access.",
-          "enum": [
-            "confidential"
-          ],
           "type": "string"
         },
         {
+          "const": "secret",
           "description": "Highly sensitive secrets and credentials.",
-          "enum": [
-            "secret"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized classification. Treated as at least as restrictive as Secret.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "FederatedRepositoryId": {
+      "description": "A 64-character lowercase hexadecimal SHA-256 digest representing a repository's\ncross-machine identity. The control plane never sees local paths.",
+      "type": "string"
+    },
+    "OrganizationId": {
+      "description": "Stable identity of an organization.",
+      "format": "uuid",
+      "type": "string"
     },
     "PublicationClass": {
       "description": "Publication class hierarchy. Defines how far data may be synchronized or shared.",
       "oneOf": [
         {
+          "const": "private-local",
           "description": "Stays on the local machine only; never sent off-device.",
-          "enum": [
-            "private-local"
-          ],
           "type": "string"
         },
         {
+          "const": "metadata-shared",
           "description": "Bounded operational metadata only (e.g. session counts, run states). No titles/content.",
-          "enum": [
-            "metadata-shared"
-          ],
           "type": "string"
         },
         {
+          "const": "content-shared",
           "description": "Shared session and artifact titles and content summaries within the organization.",
-          "enum": [
-            "content-shared"
-          ],
           "type": "string"
         },
         {
+          "const": "organization-knowledge",
           "description": "Indexed in the shared organization knowledge graph.",
-          "enum": [
-            "organization-knowledge"
-          ],
           "type": "string"
         },
         {
+          "const": "public-marketplace",
           "description": "Signed and publishable to the public marketplace.",
-          "enum": [
-            "public-marketplace"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unknown or newer publication class. Treated as strictly local (strictest rank).",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -95,7 +82,7 @@
           "type": "string"
         },
         "federated_id": {
-          "type": "string"
+          "$ref": "#/definitions/FederatedRepositoryId"
         },
         "max_classification": {
           "anyOf": [
@@ -121,8 +108,8 @@
         }
       },
       "required": [
-        "display_name",
-        "federated_id"
+        "federated_id",
+        "display_name"
       ],
       "type": "object"
     },
@@ -137,12 +124,15 @@
           "type": "string"
         },
         "federated_id": {
-          "description": "Cross-machine federated identity (SHA-256 hex).",
-          "type": "string"
+          "allOf": [
+            {
+              "$ref": "#/definitions/FederatedRepositoryId"
+            }
+          ],
+          "description": "Cross-machine federated identity (SHA-256 hex)."
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RepositoryId"
         },
         "max_classification": {
           "$ref": "#/definitions/DataClassification"
@@ -151,26 +141,30 @@
           "$ref": "#/definitions/PublicationClass"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "policy_version": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "created_at",
-        "display_name",
-        "federated_id",
         "id",
-        "max_classification",
-        "max_publication_class",
         "organization_id",
-        "policy_version"
+        "federated_id",
+        "display_name",
+        "max_publication_class",
+        "max_classification",
+        "policy_version",
+        "created_at"
       ],
       "type": "object"
+    },
+    "RepositoryId": {
+      "description": "Stable identity of a registered repository in the control plane.",
+      "format": "uuid",
+      "type": "string"
     },
     "RepositorySummary": {
       "description": "Compact repository summary for listings.",
@@ -183,11 +177,10 @@
           "type": "string"
         },
         "federated_id": {
-          "type": "string"
+          "$ref": "#/definitions/FederatedRepositoryId"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RepositoryId"
         },
         "max_classification": {
           "$ref": "#/definitions/DataClassification"
@@ -196,30 +189,29 @@
           "$ref": "#/definitions/PublicationClass"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "published_object_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "shared_session_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "created_at",
-        "display_name",
-        "federated_id",
         "id",
-        "max_classification",
-        "max_publication_class",
         "organization_id",
+        "federated_id",
+        "display_name",
+        "max_publication_class",
+        "max_classification",
+        "shared_session_count",
         "published_object_count",
-        "shared_session_count"
+        "created_at"
       ],
       "type": "object"
     },
@@ -271,9 +263,9 @@
     }
   },
   "required": [
-    "register_request",
     "repository",
     "summary",
+    "register_request",
     "update_request"
   ],
   "title": "RepositoryCatalog",

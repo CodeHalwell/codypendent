@@ -56,8 +56,8 @@ impl VT100Backend {
     pub fn with_scrollback(width: u16, height: u16, scrollback_len: usize) -> Self {
         crossterm::style::force_color_output(true);
         let parser = Arc::new(Mutex::new(vt100::Parser::new(
-            height,
-            width,
+            height.try_into().unwrap_or(std::num::NonZeroU16::MIN),
+            width.try_into().unwrap_or(std::num::NonZeroU16::MIN),
             scrollback_len,
         )));
         let writer = Vt100Writer {
@@ -99,6 +99,7 @@ impl fmt::Display for VT100Backend {
 }
 
 impl Backend for VT100Backend {
+    type Error = io::Error;
     fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
@@ -145,7 +146,7 @@ impl Backend for VT100Backend {
             .lock()
             .map_err(|e| io::Error::other(e.to_string()))?;
         let (rows, cols) = p.screen().size();
-        Ok(Size::new(cols, rows))
+        Ok(Size::new(cols.get(), rows.get()))
     }
 
     fn window_size(&mut self) -> io::Result<WindowSize> {
@@ -155,7 +156,7 @@ impl Backend for VT100Backend {
             .map_err(|e| io::Error::other(e.to_string()))?;
         let (rows, cols) = p.screen().size();
         Ok(WindowSize {
-            columns_rows: Size::new(cols, rows),
+            columns_rows: Size::new(cols.get(), rows.get()),
             pixels: Size {
                 width: 640,
                 height: 480,

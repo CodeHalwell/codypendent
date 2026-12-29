@@ -31,8 +31,8 @@
         }
       },
       "required": [
-        "message",
-        "type"
+        "type",
+        "message"
       ],
       "type": "object"
     },
@@ -68,8 +68,8 @@
         }
       },
       "required": [
-        "client_kind",
-        "client_version"
+        "client_version",
+        "client_kind"
       ],
       "type": "object"
     },
@@ -110,9 +110,9 @@
         }
       },
       "required": [
-        "min_compatible_version",
         "negotiated_version",
-        "server_version"
+        "server_version",
+        "min_compatible_version"
       ],
       "type": "object"
     },
@@ -121,12 +121,14 @@
       "properties": {
         "major": {
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         },
         "minor": {
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -152,10 +154,10 @@
     }
   },
   "required": [
-    "error",
+    "version",
     "handshake_request",
     "handshake_response",
-    "version"
+    "error"
   ],
   "title": "VersionCatalog",
   "type": "object"

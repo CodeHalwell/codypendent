@@ -1,11 +1,19 @@
 {
   "id": "023-refactor-http-client",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Consolidate retry logic in HTTP transport client",
+  "repository_revision": "e73028da22a5f119329d90dd658b8ae70ab48ba4c83168df9e41860551b62c9f",
+  "prompt": "Consolidate retry logic in HTTP transport client. Use one shared retry helper for both methods. Retry a TimeoutError once. Propagate the second error.",
   "policy": "coding-balanced",
   "expected": [
     {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
+    {
       "assert": "tests-pass"
+    },
+    {
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

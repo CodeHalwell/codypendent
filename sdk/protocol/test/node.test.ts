@@ -22,6 +22,7 @@ async function fixture(onRequest: (request: Envelope, reply: (payload: Payload, 
     socket.on("close", () => sockets.delete(socket));
     const decoder = new FrameDecoder();
     socket.on("data", (chunk) => {
+      if (typeof chunk === "string") throw new Error("Expected binary protocol frames");
       for (const request of decoder.push(chunk)) {
         const reply = (payload: Payload, sessionId?: string) => socket.write(encodeEnvelope({
           protocol_version: PROTOCOL_V1, message_id: randomUUID(), client_id: request.client_id,

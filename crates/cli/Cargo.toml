@@ -83,7 +83,6 @@ sqlx = { workspace = true }
 # revision into a scratch checkout per run, so the vendored fixture itself is
 # never mutated.
 tempfile = { workspace = true }
-fs4 = { workspace = true }
 # Council run-report timestamps (`started_at`/`finished_at`, RFC3339) and the
 # report file stem's sortable stamp. Was dev-only; the council report artifact
 # (rubric 6) needs it at runtime too.
@@ -92,6 +91,7 @@ chrono = { workspace = true }
 # put on the `ArtifactRef`, so `session export` / `bundle export` cannot write
 # a truncated or corrupted file and report success.
 sha2 = { workspace = true }
+hex = { workspace = true }
 
 [dev-dependencies]
 # Stands in for a `[speech]`/`[transcription]` HTTP endpoint in the voice

@@ -113,7 +113,7 @@ use crate::executor::{
     artifact_sink, artifact_store, bind_run_worktree, load_model_registry, resolve_github_repo,
     run_journal_with_processes, run_writes_to_worktree, WorktreeReleaseGuard,
 };
-use crate::routing::{estimate_input_tokens, RoutingCoordinator};
+use crate::routing::RoutingCoordinator;
 use crate::workflows::AssemblyWorkflowQuery;
 use crate::workflows::{DriveLockRegistry, WorkflowConductorHost};
 
@@ -146,8 +146,8 @@ const WORKFLOW_APPROVAL_TTL_HOURS: i64 = 24;
 pub(crate) struct RepositoryTestRequest<'a> {
     /// The node's worktree — the command's `cwd` and the write/read root.
     pub worktree: &'a Path,
-    /// The scope used to inspect command overrides, manifests and tests.
-    pub read_scope: &'a PathScope,
+    /// The exact command whose policy and approval were checked before dispatch.
+    pub command: &'a [String],
     /// The write scope the command's `cwd` is confined to.
     pub write_scope: &'a PathScope,
     /// The command allow-list + wall-clock ceiling.
@@ -166,6 +166,16 @@ pub(crate) struct RepositoryTestRequest<'a> {
 /// for agent nodes.
 #[async_trait]
 pub(crate) trait RepositoryTestRunner: Send + Sync {
+    /// Scripted runners do not execute a command. A real runner must resolve
+    /// its arguments before approval and consume that exact vector at dispatch.
+    async fn command(
+        &self,
+        _root: &Path,
+        _scope: &PathScope,
+    ) -> Result<Option<Vec<String>>, String> {
+        Ok(None)
+    }
+
     /// Run the repository's tests for `req`, or a human reason it could not.
     async fn run(&self, req: RepositoryTestRequest<'_>) -> Result<RepositoryTestOutcome, String>;
 }
@@ -177,10 +187,16 @@ struct ShellRepositoryTestRunner;
 
 #[async_trait]
 impl RepositoryTestRunner for ShellRepositoryTestRunner {
+    async fn command(&self, root: &Path, scope: &PathScope) -> Result<Option<Vec<String>>, String> {
+        RepositoryTest::detect_command_scoped(root, scope)
+            .await
+            .map(Some)
+    }
+
     async fn run(&self, req: RepositoryTestRequest<'_>) -> Result<RepositoryTestOutcome, String> {
-        let command = RepositoryTest::detect_command_scoped(req.worktree, req.read_scope).await?;
+        let command = req.command;
         RepositoryTest::execute(
-            &command,
+            command,
             req.worktree,
             req.write_scope,
             req.command_scope,
@@ -417,7 +433,13 @@ impl NodeModelDriverFactory for ConfiguredModelDriverFactory {
                 mode,
                 "agent",
                 objective,
-                estimate_input_tokens(objective),
+                codypendent_runtime::agent::request_plan::seed_tokens(
+                    mode,
+                    objective,
+                    &[],
+                    None,
+                    std::path::Path::new("."),
+                ),
                 // The workflow run carries no per-run classification today
                 // (mirrors `RunLaunch`); the coordinator falls back to its
                 // operator-declared, fail-closed ceiling. Deriving a real
@@ -707,11 +729,6 @@ pub struct AgentLoopNodeExecutor {
     /// (PR C1). `None` leaves the tool unoffered.
     search: Option<Arc<dyn SearchApi>>,
     driver_factory: Arc<dyn NodeModelDriverFactory>,
-    /// The daemon's startup repository root — the fallback a node's agent runs
-    /// against when its workflow run recorded no repository (an older client).
-    /// Resolved once at construction, never from `current_dir()` at node-execution
-    /// time (the P5-D1 defect).
-    startup_repository: PathBuf,
     /// The per-run blackboard fan-out (Phase 5 STEP 5.3): an agent's `blackboard.post`
     /// applies to the store on the pool and is published here so the server's
     /// `Subscription::Blackboard` forwarders deliver it. Shared with the executor
@@ -741,7 +758,7 @@ impl AgentLoopNodeExecutor {
         mcp: Option<Arc<dyn McpBridge>>,
         search: Option<Arc<dyn SearchApi>>,
         driver_factory: Arc<dyn NodeModelDriverFactory>,
-        startup_repository: PathBuf,
+        _startup_repository: PathBuf,
         blackboards: BlackboardHub,
         cancellations: WorkflowRunCancellations,
         unified_exec: Arc<codypendent_daemon::unified_exec::UnifiedExecManager>,
@@ -756,7 +773,6 @@ impl AgentLoopNodeExecutor {
             mcp,
             search,
             driver_factory,
-            startup_repository,
             blackboards,
             tool_runner: Arc::new(ShellRepositoryTestRunner),
             cancellations,
@@ -888,12 +904,11 @@ impl AgentLoopNodeExecutor {
         let workflow_id = snapshot.run.workflow_id.clone();
         let inputs = snapshot.run.inputs.clone();
 
-        // Resolve the repository this node operates on: the RUN's stored
-        // repository (Phase 5 T5), or the daemon's startup repository root as a
-        // fallback for a run that recorded none — NEVER `current_dir()` at
-        // node-execution time (the P5-D1 defect). Needed both to load the agent
-        // profiles and to carve the node's worktree.
-        let repository = self.node_repository(ctx.workflow_run_id).await;
+        // Resolve the run's checkout before loading any agent or tool.
+        let repository = match self.node_repository(ctx.workflow_run_id).await {
+            Ok(repo) => repo,
+            Err(error) => return NodeOutcome::failed(error),
+        };
 
         // Role → profile (T8): mode, model policy, and the node's budget slice. A
         // configured-but-unresolvable role (or an unknown mode) fails the node
@@ -978,7 +993,7 @@ impl AgentLoopNodeExecutor {
             }
         };
 
-        let policy = match self.configured_policy(&repository) {
+        let policy = match self.workflow_policy(ctx.workflow_run_id, &repository).await {
             Ok(policy) => policy,
             Err(error) => {
                 let reason = error.to_string();
@@ -1083,6 +1098,7 @@ impl AgentLoopNodeExecutor {
             Ok(RunOutcome {
                 disposition: RunDisposition::Completed { .. },
                 usage,
+                ..
             }) => {
                 // The node's MEASURED cost: wall time + its tool-call count (from
                 // the run's durable tool-call trace) + the model spend, priced
@@ -1173,6 +1189,7 @@ impl AgentLoopNodeExecutor {
             Ok(RunOutcome {
                 disposition: RunDisposition::Failed { reason, .. },
                 usage,
+                ..
             }) => {
                 self.bank_attempt_spend(
                     ctx,
@@ -1190,6 +1207,7 @@ impl AgentLoopNodeExecutor {
             Ok(RunOutcome {
                 disposition: RunDisposition::Cancelled { .. },
                 usage,
+                ..
             }) => {
                 self.bank_attempt_spend(
                     ctx,
@@ -1337,25 +1355,20 @@ impl AgentLoopNodeExecutor {
         }
     }
 
-    /// The repository this node's agent operates on: the workflow run's stored
-    /// repository (Phase 5 T5), or the daemon's startup repository root when the
-    /// run recorded none (an older client, or a store read error). Never
-    /// `current_dir()` at node-execution time — the P5-D1 defect this fixes.
-    async fn node_repository(&self, workflow_run_id: &str) -> PathBuf {
-        match WorkflowStore::new()
-            .repository(&self.pool, workflow_run_id)
-            .await
-        {
-            Ok(Some(repository)) => PathBuf::from(repository),
-            Ok(None) => self.startup_repository.clone(),
-            Err(error) => {
-                warn!(
-                    run = %workflow_run_id, %error,
-                    "could not read the workflow run's repository; using the startup repository"
-                );
-                self.startup_repository.clone()
-            }
-        }
+    /// Missing or legacy provenance must never redirect a tool to startup.
+    async fn node_repository(&self, workflow_run_id: &str) -> Result<PathBuf, String> {
+        let repository: Option<String> =
+            sqlx::query_scalar("SELECT repository FROM workflow_runs WHERE id = ?")
+                .bind(workflow_run_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|error| format!("could not read workflow repository: {error}"))?;
+        repository
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute() && root.is_dir())
+            .ok_or_else(|| {
+                "workflow.repository-missing: start a new workflow in the intended checkout".into()
+            })
     }
 
     /// Create the durable session + run row + `RunStarted` event an agent loop
@@ -1406,6 +1419,43 @@ impl AgentLoopNodeExecutor {
         )
         .await?;
         Ok(())
+    }
+
+    /// The first node pins this checkout and effective policy for all retries
+    /// and subsequent nodes, even after restart. Compare-and-set so concurrent
+    /// workers cannot race into different environments.
+    async fn workflow_policy(
+        &self,
+        workflow_id: &str,
+        repository: &Path,
+    ) -> Result<PolicyEngine, String> {
+        let current = self.node_repository(workflow_id).await?;
+        if repository != current {
+            return Err("workflow.repository-changed: start a new workflow".into());
+        }
+        let policy = self
+            .configured_policy(repository)
+            .map_err(|e| e.to_string())?;
+        let canonical = repository
+            .canonicalize()
+            .map_err(|e| format!("workflow repository unavailable: {e}"))?;
+        let identity = json!([canonical, policy.policy_version().to_string()]).to_string();
+        let row = sqlx::query(
+            "UPDATE workflow_runs SET environment_identity = COALESCE(environment_identity, ?)
+             WHERE id = ? AND (environment_identity IS NULL OR environment_identity = ?)
+               AND repository = ?",
+        )
+        .bind(&identity)
+        .bind(workflow_id)
+        .bind(&identity)
+        .bind(repository.to_string_lossy().as_ref())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("workflow policy read failed: {e}"))?;
+        if row.rows_affected() != 1 {
+            return Err("workflow.policy-changed: repository or policy changed. Start a new workflow for fresh approval.".into());
+        }
+        Ok(policy)
     }
 
     fn configured_policy(&self, repository: &Path) -> anyhow::Result<PolicyEngine> {
@@ -1554,6 +1604,11 @@ impl AgentLoopNodeExecutor {
         // cancelled if the run was cancelled before this node started (sticky), so a
         // retry never runs a fresh agent run to completion on a cancelled workflow.
         let (registration, token) = self.cancellations.register(workflow_run_id);
+        let extras = codypendent_runtime::models::load_model_extras(
+            &self.paths.data_dir.join("models.toml"),
+        )
+        .unwrap_or_default();
+        crate::executor::attach_execution_profile(&self.pool, driver, &mut run, &extras).await;
         let outcome = runtime.execute_run(driver, run, token).await;
         self.cancellations.deregister(workflow_run_id, registration);
         outcome
@@ -1613,21 +1668,31 @@ impl AgentLoopNodeExecutor {
         }
     }
 
-    /// Capture an implementer node's worktree change as a content-addressed unified
-    /// diff artifact (T6b), the last moment before the worktree is released. New
-    /// (untracked) files are staged intent-to-add first (`git add -N`) so `git diff`
-    /// includes them, then the diff is produced + spilled through the SAME `GitDiff`
-    /// tool + `ArtifactSink` path the agent loop's `review_changeset` uses — not a
-    /// second diff mechanism. Returns `None` when the worktree has no change (the
-    /// declared `proposed_patch` output then goes unmet and the node fails at
-    /// harvest) or when the diff could not be produced (logged, treated as no patch).
+    /// The lease base survives commits and index changes made by the worker.
+    async fn lease_base(&self, run_id: RunId) -> Result<String, String> {
+        sqlx::query_scalar(
+            "SELECT l.base_commit FROM workspace_leases l JOIN runs r ON r.workspace_lease_id = l.id
+             WHERE r.id = ? AND l.owner_run_id = r.id AND l.state = 'active'",
+        )
+        .bind(run_id.to_string())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| format!("workflow.patch-base-missing: {error}"))
+    }
+
+    /// Return only durable patches that round-trip to the final worker tree.
     async fn capture_proposed_patch(
         &self,
         worktree: &Path,
         mode: AgentMode,
         policy: &PolicyEngine,
         run_id: RunId,
-    ) -> Option<ArtifactRef> {
+    ) -> Option<CapturedPatch> {
+        let base = self
+            .lease_base(run_id)
+            .await
+            .map_err(|error| warn!(%error, "missing worker lease"))
+            .ok()?;
         let eval_ctx = EvalContext::new(worktree, worktree).with_mode(mode_overlay(mode));
         let write_scope = policy.file_write_scope(&eval_ctx);
         let command_scope = policy.command_scope();
@@ -1641,10 +1706,17 @@ impl AgentLoopNodeExecutor {
             &command_scope,
             &*sink,
             run_id,
+            &base,
         )
         .await
         {
-            Ok(outcome) if !outcome.is_empty => outcome.artifact,
+            Ok((outcome, tree)) if !outcome.is_empty => {
+                outcome.artifact.map(|artifact| CapturedPatch {
+                    artifact,
+                    tree,
+                    base,
+                })
+            }
             Ok(_) => None,
             Err(error) => {
                 warn!(%error, "could not capture the proposed patch diff from the worktree");
@@ -1893,20 +1965,18 @@ impl AgentLoopNodeExecutor {
     /// A patch that does not apply cleanly FAILS the node legibly
     /// (`workflow.patch-apply-failed`); it never silently tests `HEAD`.
     ///
-    /// **Approval posture (T6b).** Running an APPLIED proposed_patch executes the
-    /// agent's proposed (untrusted) change, so the node parks for approval before
-    /// applying + testing — the conservative, defensible choice ("execution of an
-    /// untrusted change is approval-gated"). A plain `repository.test` with NO
-    /// upstream patch runs the repository's own trusted `HEAD` code and keeps the
-    /// prior posture: it parks only when the step declares `approval: always`.
-    /// A failing test is a node failure so the driver retries.
+    /// Patches always need approval. HEAD checks also obey the effective
+    /// command policy and any explicit approval required by the workflow.
     async fn run_repository_test_node(
         &self,
         ctx: &NodeContext<'_>,
         session_id: SessionId,
         run_id: RunId,
     ) -> Result<ToolNodeResult, String> {
-        let repository = self.node_repository(ctx.workflow_run_id).await;
+        let repository = self.node_repository(ctx.workflow_run_id).await?;
+        let policy = self
+            .workflow_policy(ctx.workflow_run_id, &repository)
+            .await?;
         let manager = WorktreeManager::new();
         let binding = bind_run_worktree(
             &self.pool,
@@ -1929,7 +1999,6 @@ impl AgentLoopNodeExecutor {
 
         // The scopes that confine both the patch apply and the test run to this
         // worktree (empty env, cwd-in-worktree, allow-listed program, timeout).
-        let policy = PolicyEngine::with_defaults();
         let eval_ctx =
             EvalContext::new(&worktree, &worktree).with_mode(mode_overlay(AgentMode::Build));
         let write_scope = policy.file_write_scope(&eval_ctx);
@@ -1938,7 +2007,7 @@ impl AgentLoopNodeExecutor {
         // Resolve the upstream proposed_patch to apply (T6b). `Ok(None)` = no patch
         // on the board (a plain CI-style check → test HEAD); `Err` = a proposed_patch
         // item exists but its diff artifact is unresolvable (fail, never test HEAD).
-        let patch = match self.resolve_proposed_patch(ctx.workflow_run_id).await {
+        let patch = match self.resolve_proposed_patch(ctx, run_id).await {
             Ok(patch) => patch,
             Err(reason) => {
                 guard.release().await;
@@ -1946,29 +2015,70 @@ impl AgentLoopNodeExecutor {
             }
         };
 
-        // Approval: an applied untrusted patch ALWAYS requires approval; without a
-        // patch, only `approval: always` parks (unchanged trusted-HEAD posture).
-        if patch.is_some() || ctx.node.approval == Some(ApprovalPolicy::Always) {
-            let action = ProposedAction::ExecuteCommand {
-                program: RepositoryTest::NAME.to_string(),
-                args: Vec::new(),
-                environment: Vec::new(),
-                cwd: Some(worktree.to_string_lossy().into_owned()),
-            };
-            let reasons = vec![if patch.is_some() {
-                format!(
-                    "workflow step `{}` will apply the agent's proposed patch (untrusted change) \
-                     and run the repository tests against it",
-                    ctx.node.id
-                )
-            } else {
-                format!(
-                    "workflow step `{}` requires approval before running the repository tests",
-                    ctx.node.id
-                )
-            }];
+        let read_scope = policy.file_read_scope(&eval_ctx);
+        let command = self.tool_runner.command(&worktree, &read_scope).await?;
+        let argv = command.as_deref().unwrap_or_default();
+        let action = ProposedAction::ExecuteCommand {
+            program: argv
+                .first()
+                .cloned()
+                .unwrap_or_else(|| RepositoryTest::NAME.to_owned()),
+            args: argv.get(1..).unwrap_or_default().to_vec(),
+            environment: Vec::new(),
+            cwd: Some(worktree.to_string_lossy().into_owned()),
+        };
+        let mut capabilities = Vec::new();
+        let mut approval_required =
+            patch.is_some() || ctx.node.approval == Some(ApprovalPolicy::Always);
+        if command.is_some() {
+            let decision = policy.evaluate(&action, &eval_ctx);
+            if decision.decision == Decision::Deny {
+                let reason = decision
+                    .reasons
+                    .first()
+                    .map(|r| r.message.as_str())
+                    .unwrap_or("denied by policy");
+                guard.release().await;
+                return Err(format!("workflow.tool-policy-denied: {reason}"));
+            }
+            approval_required |= decision.decision == Decision::RequireApproval;
+            if let Some(grant) = decision.capability_grant {
+                capabilities.push(grant.capability);
+            }
+        }
+        let base = self.lease_base(run_id).await?;
+        let base_tree = GitDiff::workflow_base_tree(
+            &GitDiffInput {
+                cwd: worktree.clone(),
+            },
+            &write_scope,
+            &read_scope,
+            &command_scope,
+            &base,
+        )
+        .await
+        .map_err(|error| format!("workflow.tool-policy-denied: {error}"))?;
+        let expected_tree = patch.as_ref().map_or(&base_tree, |p| &p.captured.tree);
+        if approval_required {
+            let mut reasons = vec![format!(
+                "Run tests for step `{}` in {} using policy {}",
+                ctx.node.id,
+                repository.display(),
+                policy.policy_version()
+            )];
+            reasons.push(format!("Test tree {expected_tree} from commit {base}"));
+            if let Some(p) = &patch {
+                reasons.push(format!(
+                    "Apply untrusted patch {} (SHA-256 {}) from {} at {} and test tree {}",
+                    p.captured.artifact.id,
+                    p.captured.artifact.sha256,
+                    p.author,
+                    p.captured.base,
+                    p.captured.tree
+                ));
+            }
             match self
-                .park_for_approval(ctx, session_id, run_id, action, reasons, Vec::new())
+                .park_for_approval(ctx, session_id, run_id, action, reasons, capabilities)
                 .await
             {
                 Ok(ParkOutcome::Approved) => {}
@@ -1989,13 +2099,20 @@ impl AgentLoopNodeExecutor {
             }
         }
 
+        self.workflow_policy(ctx.workflow_run_id, &repository)
+            .await?;
+        if self.cancellations.is_cancelled(ctx.workflow_run_id) {
+            guard.release().await;
+            return Ok(ToolNodeResult::Cancelled);
+        }
+
         // Apply the proposed patch into the verify worktree BEFORE testing (T6b),
         // through the same `git apply --check`-then-apply tool the agent loop uses. A
         // patch that does not apply fails the node legibly — never a silent HEAD test.
         if let Some(patch) = &patch {
             let input = ApplyPatchInput {
                 cwd: worktree.clone(),
-                patch: String::from_utf8_lossy(patch).into_owned(),
+                patch: patch.bytes.clone(),
             };
             if let Err(error) = ApplyPatch::execute(&input, &write_scope, &command_scope).await {
                 let reason = format!(
@@ -2017,6 +2134,30 @@ impl AgentLoopNodeExecutor {
             }
         }
 
+        let start_tree = codypendent_daemon::worktrees::working_review_tree(&worktree)
+            .await
+            .map_err(|error| error.to_string())?;
+        if &start_tree != expected_tree {
+            guard.release().await;
+            return Err(
+                "workflow.patch-apply-failed: verification checkout differs from approved tree"
+                    .into(),
+            );
+        }
+
+        if self.tool_runner.command(&worktree, &read_scope).await? != command {
+            guard.release().await;
+            return Err(
+                "workflow.test-command-changed: the patch changed the approved test command".into(),
+            );
+        }
+        self.workflow_policy(ctx.workflow_run_id, &repository)
+            .await?;
+        if self.cancellations.is_cancelled(ctx.workflow_run_id) {
+            guard.release().await;
+            return Ok(ToolNodeResult::Cancelled);
+        }
+
         // Run through the runner, scoped by the policy engine exactly as `shell.run`
         // is (empty env, cwd-in-worktree, allow-listed program, timeout).
         let sink = artifact_sink(&self.pool, artifact_store(&self.paths));
@@ -2024,17 +2165,58 @@ impl AgentLoopNodeExecutor {
             .tool_runner
             .run(RepositoryTestRequest {
                 worktree: &worktree,
-                read_scope: &policy.file_read_scope(&eval_ctx),
+                command: argv,
                 write_scope: &write_scope,
                 command_scope: &command_scope,
                 sink: &*sink,
                 run_id,
             })
             .await;
+        let end_tree = codypendent_daemon::worktrees::working_review_tree(&worktree)
+            .await
+            .map_err(|error| error.to_string())?;
         guard.release().await;
 
         match outcome {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                use sha2::{Digest, Sha256};
+                if start_tree != end_tree {
+                    outcome.success = false;
+                    outcome.summary =
+                        "workflow.test-tree-changed: test modified the verified tree".into();
+                }
+                outcome.success &= outcome.exit_code == Some(0) && !outcome.timed_out;
+                let receipt = json!({
+                    "tool": RepositoryTest::NAME,
+                    "workflow_run_id": ctx.workflow_run_id,
+                    "node_id": ctx.node.id,
+                    "base_commit": base,
+                    "patch_id": patch.as_ref().map(|p| p.captured.artifact.id.to_string()),
+                    "patch_sha256": patch.as_ref().map(|p| &p.captured.artifact.sha256),
+                    "start_tree": start_tree, "end_tree": end_tree,
+                    "argv_sha256": hex::encode(Sha256::digest(json!(argv).to_string())),
+                    "policy_version": policy.policy_version().to_string(),
+                    "test_passed": outcome.success,
+                    "exit_code": outcome.exit_code,
+                    "timed_out": outcome.timed_out,
+                    "output_artifact": outcome.output_ref.as_ref().map(|r| r.id.to_string()),
+                });
+                // A step without declared board outputs still needs a durable
+                // record of the command and the tree it actually exercised.
+                let note = EventBody::NoteAppended {
+                    run_id: Some(run_id),
+                    text: receipt.to_string(),
+                };
+                let event = ledger::append_next_event(
+                    &self.pool,
+                    session_id,
+                    &Actor::System,
+                    &note,
+                    Utc::now(),
+                )
+                .await
+                .map_err(|error| format!("could not record workflow verification: {error}"))?;
+                self.subscriptions.publish(session_id, event);
                 let tool_outcome = if outcome.success {
                     ToolOutcome::Succeeded
                 } else {
@@ -2052,7 +2234,7 @@ impl AgentLoopNodeExecutor {
                 .await;
                 if outcome.success {
                     Ok(ToolNodeResult::Completed(Box::new(ToolNodeSuccess {
-                        test: Some(outcome),
+                        test: Some((outcome, receipt)),
                         patch: None,
                     })))
                 } else {
@@ -2082,15 +2264,8 @@ impl AgentLoopNodeExecutor {
 
     /// Run a `patch.consolidate` tool node: the merge-back step.
     ///
-    /// A fan-out of N workers leaves N `proposed_patch` items on the run's board
-    /// and, before this, nothing that combined them:
-    /// [`resolve_proposed_patch`](Self::resolve_proposed_patch) takes the
-    /// MOST-RECENT one, so three implementers running concurrently had exactly
-    /// one of their patches verified and the other two silently dropped. This
-    /// node applies **every** live worker patch, in a deterministic order, into
-    /// its own throwaway worktree, and posts the combined diff as one
-    /// `proposed_patch` — which, being the newest, is what the downstream
-    /// verifier and publisher then use.
+    /// Apply each direct dependency's attested patch in an isolated
+    /// checkout. Downstream verification names this node as its producer.
     ///
     /// **Order is by author node id, not by arrival.** Arrival order is a
     /// scheduling accident once the frontier runs concurrently; the node id is a
@@ -2111,18 +2286,10 @@ impl AgentLoopNodeExecutor {
         ctx: &NodeContext<'_>,
         run_id: RunId,
     ) -> Result<ToolNodeResult, String> {
-        let patches = self.resolve_worker_patches(ctx.workflow_run_id).await?;
-        if patches.is_empty() {
-            return Err(
-                "workflow.nothing-to-consolidate: no live `proposed_patch` on the run's board —                  a `patch.consolidate` step must depend on at least one node that produces one"
-                    .to_string(),
-            );
-        }
-
-        let repository = self.node_repository(ctx.workflow_run_id).await;
+        let repository = self.node_repository(ctx.workflow_run_id).await?;
         let policy = self
-            .configured_policy(&repository)
-            .map_err(|error| error.to_string())?;
+            .workflow_policy(ctx.workflow_run_id, &repository)
+            .await?;
         let manager = WorktreeManager::new();
         let binding = bind_run_worktree(
             &self.pool,
@@ -2148,11 +2315,22 @@ impl AgentLoopNodeExecutor {
         let write_scope = policy.file_write_scope(&eval_ctx);
         let command_scope = policy.command_scope();
 
+        let patches = self.resolve_worker_patches(ctx, run_id).await?;
+        if patches.is_empty() {
+            return Err(
+                "workflow.nothing-to-consolidate: no live `proposed_patch` on the run's board —                  a `patch.consolidate` step must depend on at least one node that produces one"
+                    .to_string(),
+            );
+        }
+
         let mut applied = Vec::new();
-        for (author, diff) in &patches {
+        for patch in &patches {
+            self.workflow_policy(ctx.workflow_run_id, &repository)
+                .await?;
+            let author = &patch.author;
             let input = ApplyPatchInput {
                 cwd: worktree.clone(),
-                patch: String::from_utf8_lossy(diff).into_owned(),
+                patch: patch.bytes.clone(),
             };
             if let Err(error) = ApplyPatch::execute(&input, &write_scope, &command_scope).await {
                 guard.release().await;
@@ -2186,7 +2364,7 @@ impl AgentLoopNodeExecutor {
         info!(
             node = %ctx.node.id,
             workers = patches.len(),
-            bytes = consolidated.byte_length,
+            bytes = consolidated.artifact.byte_length,
             "consolidated worker patches"
         );
         Ok(ToolNodeResult::Completed(Box::new(ToolNodeSuccess {
@@ -2195,112 +2373,157 @@ impl AgentLoopNodeExecutor {
         })))
     }
 
-    /// Every live `proposed_patch` on the run's board as `(author, diff bytes)`,
-    /// ordered by author node id. An item whose diff artifact cannot be read is an
-    /// `Err` — a promised-but-absent worker patch must fail the consolidation, not
-    /// be silently dropped from it.
+    /// Resolve the exact artifact posted by each declared producer's successful
+    /// attempt. Other branches, abandoned retries and board arrival order never
+    /// select what gets tested.
     async fn resolve_worker_patches(
         &self,
-        workflow_run_id: &str,
-    ) -> Result<Vec<(String, Vec<u8>)>, String> {
+        ctx: &NodeContext<'_>,
+        run_id: RunId,
+    ) -> Result<Vec<ResolvedPatch>, String> {
+        use sha2::{Digest, Sha256};
+        let workflow = WorkflowStore::new();
+        let snapshot = workflow
+            .snapshot(&self.pool, ctx.workflow_run_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("missing workflow")?;
+        let manifest = workflow
+            .manifest(&self.pool, ctx.workflow_run_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|yaml| compile_yaml(&yaml).map_err(|e| e.to_string()))
+            .transpose()?;
         let items = BlackboardStore::new()
             .query(
                 &self.pool,
-                workflow_run_id,
+                ctx.workflow_run_id,
                 Some(BlackboardKind::ProposedPatch),
                 false,
             )
             .await
-            .map_err(|e| format!("could not read the board for proposed_patch items: {e}"))?;
-
+            .map_err(|e| format!("could not read the patch board: {e}"))?;
+        let base = self.lease_base(run_id).await?;
         let store = artifact_store(&self.paths);
-        let mut patches = Vec::with_capacity(items.len());
-        for item in items {
-            let author = item
-                .author
-                .get("node_id")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
+        let mut patches = vec![];
+        for author in &ctx.node.depends_on {
+            let expected = manifest
+                .as_ref()
+                .and_then(|m| m.node(author))
+                .is_some_and(declares_proposed_patch);
+            let producer = snapshot
+                .nodes
+                .iter()
+                .find(|node| &node.node_id == author && node.state == NodeState::Completed)
+                .and_then(|node| node.agent_run_id.as_deref());
+            let mut candidates = items.iter().filter(|item| {
+                item.author.get("node_id").and_then(Value::as_str) == Some(author.as_str())
+                    && producer.is_some()
+                    && item.author.get("run_id").and_then(Value::as_str) == producer
+            });
+            let Some(item) = candidates.next() else {
+                if expected {
+                    return Err(format!(
+                        "workflow.patch-missing: no artifact from `{author}`"
+                    ));
+                }
+                continue;
+            };
+            if candidates.next().is_some() {
+                return Err(format!(
+                    "workflow.patch-ambiguous: multiple artifacts from `{author}`"
+                ));
+            }
             let artifact: ArtifactRef = item
                 .payload
                 .get("artifact")
                 .and_then(|value| serde_json::from_value(value.clone()).ok())
                 .ok_or_else(|| {
-                    format!(
-                        "workflow.patch-apply-failed: `{author}`'s proposed_patch carries no \
-                         resolvable diff artifact"
-                    )
+                    format!("workflow.patch-apply-failed: `{author}` has no artifact ID")
                 })?;
-            let mut file = store.open(&self.pool, artifact.id).await.map_err(|e| {
-                format!("workflow.patch-apply-failed: could not open `{author}`'s patch: {e}")
-            })?;
-            let mut bytes = Vec::new();
-            tokio::io::AsyncReadExt::read_to_end(&mut file, &mut bytes)
+            if item.payload.get("base_commit").and_then(Value::as_str) != Some(base.as_str()) {
+                return Err(format!(
+                    "workflow.patch-base-mismatch: `{author}` did not start from {base}"
+                ));
+            }
+            let tree = item
+                .payload
+                .get("final_tree")
+                .and_then(Value::as_str)
+                .filter(|oid| {
+                    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .ok_or("workflow.patch-apply-failed: missing final worker tree")?
+                .to_owned();
+            let receipt: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM workflow_patch_receipts WHERE workflow_run_id=? AND node_id=? AND producer_run_id=?
+                 AND artifact_id=? AND sha256=? AND base_commit=? AND final_tree=?"
+            )
+            .bind(ctx.workflow_run_id).bind(author).bind(producer)
+            .bind(artifact.id.to_string()).bind(&artifact.sha256).bind(&base).bind(&tree)
+            .fetch_optional(&self.pool).await.map_err(|e| e.to_string())?;
+            if receipt.is_none() {
+                return Err(
+                    "workflow.patch-apply-failed: no matching worker artifact receipt".into(),
+                );
+            }
+            if artifact.media_type != "text/x-diff"
+                || artifact.byte_length > 64 * 1024 * 1024
+                || store
+                    .sha256(&self.pool, artifact.id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    != artifact.sha256
+            {
+                return Err("workflow.patch-apply-failed: invalid patch metadata".into());
+            }
+            use tokio::io::AsyncReadExt;
+            let file = store
+                .open_regular(&self.pool, artifact.id)
                 .await
-                .map_err(|e| {
-                    format!("workflow.patch-apply-failed: could not read `{author}`'s patch: {e}")
-                })?;
-            patches.push((author, bytes));
+                .map_err(|e| e.to_string())?;
+            let mut bytes = Vec::new();
+            file.take(artifact.byte_length + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|e| e.to_string())?;
+            if bytes.len() as u64 != artifact.byte_length
+                || hex::encode(Sha256::digest(&bytes)) != artifact.sha256
+            {
+                return Err("workflow.patch-apply-failed: patch digest mismatch".into());
+            }
+            let bytes = String::from_utf8(bytes)
+                .map_err(|_| "workflow.patch-apply-failed: non-UTF8 patch")?;
+            patches.push(ResolvedPatch {
+                author: author.clone(),
+                bytes,
+                captured: CapturedPatch {
+                    artifact,
+                    base: base.clone(),
+                    tree,
+                },
+            });
         }
-        // Deterministic regardless of which worker finished first.
-        patches.sort_by(|a, b| a.0.cmp(&b.0));
+        if patches.is_empty() && !items.is_empty() {
+            return Err("workflow.patch-unbound: explicitly depend on the patch producer".into());
+        }
+        patches.sort_by(|a, b| a.author.cmp(&b.author));
         Ok(patches)
     }
 
-    /// Resolve the `proposed_patch` a `repository.test` node should apply (T6b): the
-    /// diff bytes of the MOST-RECENT live `proposed_patch` on the run's board. The
-    /// canonical manifest produces exactly one; when several exist the newest wins
-    /// (supersession replaces rather than forks, and the board query returns
-    /// newest-first) — a deterministic, documented single-patch rule; multi-patch
-    /// merge is out of scope.
-    ///
-    /// - `Ok(None)` — no `proposed_patch` on the board: a plain CI-style check that
-    ///   tests `HEAD` (the pre-T6b posture, preserved for non-patch test nodes).
-    /// - `Ok(Some(bytes))` — the resolved unified-diff bytes to apply.
-    /// - `Err(reason)` — a `proposed_patch` item exists but its diff artifact is
-    ///   unresolvable (missing/malformed ref, or a store read error). This FAILS the
-    ///   node rather than silently testing `HEAD` behind a promised-but-absent patch.
     async fn resolve_proposed_patch(
         &self,
-        workflow_run_id: &str,
-    ) -> Result<Option<Vec<u8>>, String> {
-        let items = BlackboardStore::new()
-            .query(
-                &self.pool,
-                workflow_run_id,
-                Some(BlackboardKind::ProposedPatch),
-                false,
-            )
-            .await
-            .map_err(|e| format!("could not read the board for a proposed_patch: {e}"))?;
-        let Some(item) = items.into_iter().next() else {
-            return Ok(None);
-        };
-        // The implementer node posts the diff as the item's `payload.artifact` (a full
-        // `ArtifactRef`); a missing/unparseable ref means a malformed patch item.
-        let artifact: ArtifactRef = item
-            .payload
-            .get("artifact")
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
-            .ok_or_else(|| {
-                "workflow.patch-apply-failed: the live proposed_patch carries no resolvable diff \
-                 artifact"
-                    .to_string()
-            })?;
-        let store = artifact_store(&self.paths);
-        let mut file = store.open(&self.pool, artifact.id).await.map_err(|e| {
-            format!("workflow.patch-apply-failed: could not open the proposed_patch artifact: {e}")
-        })?;
-        let mut bytes = Vec::new();
-        tokio::io::AsyncReadExt::read_to_end(&mut file, &mut bytes)
-            .await
-            .map_err(|e| {
-                format!(
-                    "workflow.patch-apply-failed: could not read the proposed_patch artifact: {e}"
-                )
-            })?;
-        Ok(Some(bytes))
+        ctx: &NodeContext<'_>,
+        run_id: RunId,
+    ) -> Result<Option<ResolvedPatch>, String> {
+        let mut patches = self.resolve_worker_patches(ctx, run_id).await?;
+        if patches.len() > 1 {
+            return Err(
+                "workflow.patch-ambiguous: verify one dependency or use patch.consolidate first"
+                    .into(),
+            );
+        }
+        Ok(patches.pop())
     }
 
     /// Run a `github.update_pull_request` tool node: a remote mutation, ALWAYS
@@ -2320,7 +2543,7 @@ impl AgentLoopNodeExecutor {
             // which GitHub step trips it — parity with the old prompt flow (T10).
             return Err("github is not configured (no token available)".to_string());
         };
-        let repository = self.node_repository(ctx.workflow_run_id).await;
+        let repository = self.node_repository(ctx.workflow_run_id).await?;
         let Some(repo) = resolve_github_repo(&repository).await else {
             return Err(
                 "workflow.tool-binding-missing: could not resolve the GitHub repository (no \
@@ -2348,13 +2571,18 @@ impl AgentLoopNodeExecutor {
         // endpoint and ALWAYS requires approval (denied if the network policy
         // forbids it). This holds the approval-gated-write invariant regardless of
         // the step's `approval` field.
-        let policy =
-            PolicyEngine::with_defaults_allowing_network([GITHUB_API_ENDPOINT.to_string()]);
+        let policy = self
+            .workflow_policy(ctx.workflow_run_id, &repository)
+            .await?;
         let eval_ctx =
             EvalContext::new(&repository, &repository).with_mode(mode_overlay(AgentMode::Build));
         let action = github_mutation_action(
             &repo,
-            format!("update pull request #{number} on {}", repo.slug()),
+            format!(
+                "update pull request #{number} on {} with {}",
+                repo.slug(),
+                json!(request)
+            ),
         );
         let decision = policy.evaluate(&action, &eval_ctx);
         if decision.decision == Decision::Deny {
@@ -2380,6 +2608,11 @@ impl AgentLoopNodeExecutor {
             Err(error) => return Err(format!("approval failed: {error}")),
         }
 
+        self.workflow_policy(ctx.workflow_run_id, &repository)
+            .await?;
+        if resolve_github_repo(&repository).await.as_ref() != Some(&repo) {
+            return Err("workflow.repository-changed: GitHub origin changed after approval".into());
+        }
         // Defence-in-depth (MF-1): a cancel that landed after the grant but before
         // this durable write must still abort it — the cancel-stops-effects
         // invariant the agent path upholds. `park_for_approval` already re-checks,
@@ -2471,17 +2704,22 @@ impl AgentLoopNodeExecutor {
         // daemon's 30s expiry sweep rejects it), rather than the `None` the
         // cancellation-woken agent-loop park uses (MF-1).
         let expires_at = Utc::now() + chrono::Duration::hours(WORKFLOW_APPROVAL_TTL_HOURS);
+        let repository = self
+            .node_repository(ctx.workflow_run_id)
+            .await
+            .map_err(anyhow::Error::msg)?;
         let approval_id = self
             .approvals
-            .request(
+            .request_with_reuse(
                 &self.pool,
                 session_id,
                 run_id,
-                None,
+                repository.to_str(),
                 action,
                 risk,
                 capabilities,
                 Some(expires_at),
+                false,
             )
             .await?;
 
@@ -2538,8 +2776,8 @@ impl AgentLoopNodeExecutor {
         &self,
         ctx: &NodeContext<'_>,
         run_id: RunId,
-        test: Option<&RepositoryTestOutcome>,
-        patch: Option<&ArtifactRef>,
+        test: Option<&(RepositoryTestOutcome, Value)>,
+        patch: Option<&CapturedPatch>,
     ) -> Result<(), String> {
         let mut seen: Vec<&str> = Vec::new();
         for declared in &ctx.node.outputs {
@@ -2549,7 +2787,7 @@ impl AgentLoopNodeExecutor {
             seen.push(declared);
             match declared.as_str() {
                 "test_result" => {
-                    let outcome = test.ok_or_else(|| {
+                    let (outcome, receipt) = test.ok_or_else(|| {
                         "declared output `test_result` but produced no test outcome".to_string()
                     })?;
                     let payload = json!({
@@ -2558,14 +2796,14 @@ impl AgentLoopNodeExecutor {
                         "exit_code": outcome.exit_code,
                         "timed_out": outcome.timed_out,
                         "summary": outcome.summary,
+                        "patch_id": receipt["patch_id"],
+                        "patch_sha256": receipt["patch_sha256"],
+                        "base_commit": receipt["base_commit"],
+                        "verified_tree": receipt["end_tree"],
                     });
                     // `test_result` is a claim-like kind (requires evidence): the
                     // resolved command + exit status, plus the captured-output ref.
-                    let evidence = vec![json!({
-                        "command": outcome.command,
-                        "exit_code": outcome.exit_code,
-                        "output_artifact": outcome.output_ref.as_ref().map(|r| r.id.to_string()),
-                    })];
+                    let evidence = vec![receipt.clone()];
                     self.post_board_item(
                         ctx,
                         run_id,
@@ -2607,8 +2845,24 @@ impl AgentLoopNodeExecutor {
         ctx: &NodeContext<'_>,
         run_id: RunId,
         role: &str,
-        patch: &ArtifactRef,
+        captured: &CapturedPatch,
     ) -> Result<(), String> {
+        let patch = &captured.artifact;
+        sqlx::query(
+            "INSERT INTO workflow_patch_receipts
+             (workflow_run_id,node_id,producer_run_id,artifact_id,sha256,base_commit,final_tree)
+             VALUES (?,?,?,?,?,?,?)",
+        )
+        .bind(ctx.workflow_run_id)
+        .bind(&ctx.node.id)
+        .bind(run_id.to_string())
+        .bind(patch.id.to_string())
+        .bind(&patch.sha256)
+        .bind(&captured.base)
+        .bind(&captured.tree)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| format!("could not record workflow patch: {error}"))?;
         let artifact = serde_json::to_value(patch)
             .map_err(|e| format!("could not serialize the proposed_patch artifact: {e}"))?;
         let payload = json!({
@@ -2617,6 +2871,8 @@ impl AgentLoopNodeExecutor {
                 patch.byte_length
             ),
             "artifact": artifact,
+            "base_commit": captured.base,
+            "final_tree": captured.tree,
             "byte_length": patch.byte_length,
         });
         let evidence = vec![json!({
@@ -2751,6 +3007,21 @@ impl AgentLoopNodeExecutor {
     /// and flip the projection). Best-effort — a failure is logged, never fatal to
     /// the node (whose outcome the driver records separately).
     async fn set_run_state_event(&self, session_id: SessionId, run_id: RunId, state: RunState) {
+        if projections::is_terminal(state) {
+            if let Err(error) = recovery::complete_system_run(
+                &self.pool,
+                &artifact_store(&self.paths),
+                Some(&self.subscriptions),
+                run_id,
+                state,
+                "Workflow tool completed",
+            )
+            .await
+            {
+                warn!(%run_id, %error, "could not complete the tool-node run");
+            }
+            return;
+        }
         let body = EventBody::RunStateChanged { run_id, state };
         match ledger::append_next_event(&self.pool, session_id, &Actor::System, &body, Utc::now())
             .await
@@ -2962,14 +3233,26 @@ enum ToolNodeResult {
     Cancelled,
 }
 
+struct CapturedPatch {
+    artifact: ArtifactRef,
+    tree: String,
+    base: String,
+}
+
+struct ResolvedPatch {
+    author: String,
+    bytes: String,
+    captured: CapturedPatch,
+}
+
 /// The result of a tool node's approval park (the tool-node counterpart of the
 /// agent loop's approval-parking select). `Cancelled` is the MF-1 addition: a
 /// `CancelWorkflow` fired the run's cancellation token while the node was parked
 /// (or raced its grant), so the park returns WITHOUT the node proceeding to its
 /// (possibly durable) write.
 struct ToolNodeSuccess {
-    test: Option<RepositoryTestOutcome>,
-    patch: Option<ArtifactRef>,
+    test: Option<(RepositoryTestOutcome, Value)>,
+    patch: Option<CapturedPatch>,
 }
 
 enum ParkOutcome {
@@ -3324,6 +3607,15 @@ steps:
     fn git(dir: &Path, args: &[&str]) {
         let out = std::process::Command::new("git")
             .current_dir(dir)
+            // Keep fixture identity local without three extra Git processes per checkout.
+            .args([
+                "-c",
+                "user.email=test@codypendent.dev",
+                "-c",
+                "user.name=Codypendent Test",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             .args(args)
             .output()
             .expect("spawn git");
@@ -3341,9 +3633,6 @@ steps:
         let repo = parent.join(name);
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q"]);
-        git(&repo, &["config", "user.email", "test@codypendent.dev"]);
-        git(&repo, &["config", "user.name", "Codypendent Test"]);
-        git(&repo, &["config", "commit.gpgsign", "false"]);
         std::fs::write(repo.join("README.md"), "hello\n").unwrap();
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-q", "-m", "initial"]);
@@ -3382,12 +3671,13 @@ steps:
 
         let compiled = compile_yaml(AGENT_MANIFEST).unwrap();
         let run_id = WorkflowStore::new()
-            .create_run(
+            .create_run_idempotent(
                 &pool,
                 &compiled,
-                None,
+                "test-workflow",
                 &json!({ "pull_request": 7 }),
                 Some(AGENT_MANIFEST),
+                repo.to_str(),
             )
             .await
             .unwrap();
@@ -3446,12 +3736,13 @@ steps:
 
         let compiled = compile_yaml(AGENT_MANIFEST).unwrap();
         let run_id = WorkflowStore::new()
-            .create_run(
+            .create_run_idempotent(
                 &pool,
                 &compiled,
-                None,
+                "test-workflow",
                 &json!({ "pull_request": 7 }),
                 Some(AGENT_MANIFEST),
+                repo.to_str(),
             )
             .await
             .unwrap();
@@ -3500,7 +3791,14 @@ steps:
 
         let compiled = compile_yaml(AGENT_MANIFEST).unwrap();
         let run_id = WorkflowStore::new()
-            .create_run(&pool, &compiled, None, &json!({}), Some(AGENT_MANIFEST))
+            .create_run_idempotent(
+                &pool,
+                &compiled,
+                "test-workflow",
+                &json!({}),
+                Some(AGENT_MANIFEST),
+                tmp.path().to_str(),
+            )
             .await
             .unwrap();
 
@@ -3889,7 +4187,14 @@ steps:
 
         let compiled = compile_yaml(AGENT_MANIFEST).unwrap();
         let run_id = WorkflowStore::new()
-            .create_run(&pool, &compiled, None, &json!({}), Some(AGENT_MANIFEST))
+            .create_run_idempotent(
+                &pool,
+                &compiled,
+                "test-workflow",
+                &json!({}),
+                Some(AGENT_MANIFEST),
+                tmp.path().to_str(),
+            )
             .await
             .unwrap();
 
@@ -4039,7 +4344,7 @@ steps:
 
         // The node resolves the STORED repository (what feeds RunContext.repository),
         // never the startup fallback.
-        assert_eq!(executor.node_repository(&run_id).await, stored);
+        assert_eq!(executor.node_repository(&run_id).await.unwrap(), stored);
 
         let state = WorkflowConductor::new()
             .drive(&pool, &run_id, &executor, &())
@@ -4068,10 +4373,7 @@ steps:
     }
 
     #[tokio::test]
-    async fn an_agent_node_falls_back_to_the_startup_repository_when_none_recorded() {
-        // Old-client compat: a run created WITHOUT a repository (an older client
-        // that sends none) drives its agent node against the daemon's STARTUP
-        // repository root — never a wandering cwd.
+    async fn an_agent_node_refuses_a_missing_repository_before_launch() {
         let (tmp, pool, paths) = temp_env().await;
         let startup = init_git_repo(tmp.path(), "startup");
         let executor = executor_with(&pool, &paths, say_finish_factory(), &startup);
@@ -4084,24 +4386,19 @@ steps:
             .await
             .unwrap();
 
-        assert_eq!(executor.node_repository(&run_id).await, startup);
-
+        assert!(executor.node_repository(&run_id).await.is_err());
+        assert!(executor.node_repository("missing").await.is_err());
         let state = WorkflowConductor::new()
             .drive(&pool, &run_id, &executor, &())
             .await
             .unwrap();
-        assert_eq!(state, WorkflowRunState::Completed);
-
-        let rows = leases(&pool).await;
-        assert_eq!(rows.len(), 1);
-        assert!(
-            Path::new(&rows[0].0).starts_with(worktree_base(&startup)),
-            "worktree under the startup repo base"
-        );
-        assert_eq!(
-            Path::new(&rows[0].1),
-            std::fs::canonicalize(&startup).unwrap()
-        );
+        assert_eq!(state, WorkflowRunState::Failed);
+        assert!(leases(&pool).await.is_empty());
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 0);
     }
 
     /// Insert a session + run so a seeded lease's `owner_run_id` FK resolves.
@@ -4366,12 +4663,13 @@ steps:
 
         let compiled = compile_yaml(AGENT_MANIFEST_WITH_OUTPUT).unwrap();
         let run_id = WorkflowStore::new()
-            .create_run(
+            .create_run_idempotent(
                 &pool,
                 &compiled,
-                None,
+                "test-workflow",
                 &json!({}),
                 Some(AGENT_MANIFEST_WITH_OUTPUT),
+                repo.to_str(),
             )
             .await
             .unwrap();
@@ -4413,12 +4711,13 @@ steps:
 
         let compiled = compile_yaml(AGENT_MANIFEST_WITH_OUTPUT).unwrap();
         let run_id = WorkflowStore::new()
-            .create_run(
+            .create_run_idempotent(
                 &pool,
                 &compiled,
-                None,
+                "test-workflow",
                 &json!({}),
                 Some(AGENT_MANIFEST_WITH_OUTPUT),
+                repo.to_str(),
             )
             .await
             .unwrap();
@@ -4570,12 +4869,13 @@ steps:
 
         let compiled = compile_yaml(AGENT_MANIFEST_WITH_OUTPUT).unwrap();
         let run_id = WorkflowStore::new()
-            .create_run(
+            .create_run_idempotent(
                 &pool,
                 &compiled,
-                None,
+                "test-workflow",
                 &json!({}),
                 Some(AGENT_MANIFEST_WITH_OUTPUT),
+                repo.to_str(),
             )
             .await
             .unwrap();
@@ -4960,7 +5260,7 @@ steps:
                         )
                         .await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         })
     }
@@ -4974,6 +5274,31 @@ steps:
         workflow_run_id: &str,
         diff_bytes: &[u8],
     ) {
+        let producer = RunId::new().to_string();
+        let store = WorkflowStore::new();
+        store
+            .transition_node(
+                pool,
+                workflow_run_id,
+                "patch",
+                NodeState::Completed,
+                1,
+                Some(&producer),
+                None,
+            )
+            .await
+            .unwrap();
+        let repo = store
+            .repository(pool, workflow_run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let head = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let base = String::from_utf8(head.stdout).unwrap();
         let artifact = artifact_store(paths)
             .put(
                 pool,
@@ -4984,6 +5309,17 @@ steps:
             )
             .await
             .unwrap();
+        sqlx::query("INSERT INTO workflow_patch_receipts VALUES (?,?,?,?,?,?,?)")
+            .bind(workflow_run_id)
+            .bind("patch")
+            .bind(&producer)
+            .bind(artifact.id.to_string())
+            .bind(&artifact.sha256)
+            .bind(base.trim())
+            .bind("0".repeat(40))
+            .execute(pool)
+            .await
+            .unwrap();
         AssemblyBlackboardChannel::new(pool.clone(), BlackboardHub::new())
             .post(
                 workflow_run_id,
@@ -4991,12 +5327,15 @@ steps:
                     kind: "proposed_patch".to_string(),
                     payload: json!({
                         "summary": "seeded patch",
+                        "base_commit": base.trim(),
+                        "final_tree": "0".repeat(40),
                         "artifact": serde_json::to_value(&artifact).unwrap(),
                         "byte_length": artifact.byte_length,
                     }),
                     author: json!({
                         "role": "implementer",
                         "node_id": "patch",
+                        "run_id": producer,
                         "workflow_run_id": workflow_run_id,
                     }),
                     confidence: None,
@@ -5029,40 +5368,74 @@ steps:
         bytes
     }
 
-    /// Poll for the (single) pending approval and resolve it — the deterministic
-    /// stand-in for a client resolving a parked node's approval while the workflow
-    /// drives in the background. Loops on the condition (a pending row appears), not
-    /// a fixed delay.
+    /// The repair workflow runs real git operations in several worktrees. Bound
+    /// both the time without a durable state change and the entire wait.
+    async fn wait_for_workflow<T>(
+        pool: &SqlitePool,
+        run_id: &str,
+        expected: &str,
+        check: impl AsyncFn(&WorkflowRunSnapshot) -> Option<T>,
+    ) -> T {
+        use tokio::time::{sleep, timeout_at, Duration, Instant};
+
+        // One patch node may spend over 30s in Git before its next transition.
+        const STALL: Duration = Duration::from_secs(120);
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let mut progress_deadline = Instant::now() + STALL;
+        let mut last = None;
+        loop {
+            let (snapshot, result) = timeout_at(deadline.min(progress_deadline), async {
+                let snapshot = WorkflowStore::new()
+                    .snapshot(pool, run_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let result = check(&snapshot).await;
+                (snapshot, result)
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {expected}; last snapshot {last:?}"));
+            if let Some(result) = result {
+                return result;
+            }
+            assert!(
+                !snapshot.run.state.is_terminal(),
+                "workflow ended before {expected}: {snapshot:?}"
+            );
+            if last.as_ref() != Some(&snapshot) {
+                progress_deadline = Instant::now() + STALL;
+                last = Some(snapshot);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     async fn resolve_next_approval(
         pool: &SqlitePool,
+        run_id: &str,
         broker: &ApprovalBroker,
         decision: ApprovalDecision,
     ) {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                let pending: Option<String> =
-                    sqlx::query_scalar("SELECT id FROM approvals WHERE state = 'pending' LIMIT 1")
-                        .fetch_optional(pool)
-                        .await
-                        .unwrap();
-                if let Some(id) = pending {
-                    broker
-                        .resolve(
-                            pool,
-                            ApprovalId::from_str(&id).unwrap(),
-                            decision,
-                            ApprovalScope::Once,
-                            "tester".to_string(),
-                        )
-                        .await
-                        .unwrap();
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
+        let id: String = wait_for_workflow(pool, run_id, "pending approval", async |_| {
+            sqlx::query_scalar("SELECT id FROM approvals WHERE state = 'pending' LIMIT 1")
+                .fetch_optional(pool)
+                .await
+                .unwrap()
         })
+        .await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            broker.resolve(
+                pool,
+                ApprovalId::from_str(&id).unwrap(),
+                decision,
+                ApprovalScope::Once,
+                "tester".to_string(),
+            ),
+        )
         .await
-        .expect("no pending approval appeared before the workflow test deadline");
+        .expect("approval broker did not resolve the pending request")
+        .unwrap();
     }
 
     /// THE regression test for the phase: the canonical `repair-github-check`
@@ -5242,8 +5615,8 @@ steps:
         // to its OWN granted worktree scope, so policy allows it WITHOUT approval; the
         // parks are the applied-patch `verify` (T6b) and the `publish` GitHub write.
         // Approve `verify`, then REJECT `publish`.
-        resolve_next_approval(&pool, &broker, ApprovalDecision::Approve).await;
-        resolve_next_approval(&pool, &broker, ApprovalDecision::Reject).await;
+        resolve_next_approval(&pool, &run_id, &broker, ApprovalDecision::Approve).await;
+        resolve_next_approval(&pool, &run_id, &broker, ApprovalDecision::Reject).await;
         let state = drive.await.unwrap().unwrap();
         assert_eq!(
             state,
@@ -5650,7 +6023,7 @@ steps:
             })
         };
         // The reset re-parks: a NEW pending approval appears; grant it.
-        resolve_next_approval(&pool, &broker, ApprovalDecision::Approve).await;
+        resolve_next_approval(&pool, &run_id, &broker, ApprovalDecision::Approve).await;
         let state = drive.await.unwrap().unwrap();
 
         assert_eq!(
@@ -5710,7 +6083,7 @@ steps:
                     .await
             })
         };
-        resolve_next_approval(&pool, &broker, ApprovalDecision::Reject).await;
+        resolve_next_approval(&pool, &run_id, &broker, ApprovalDecision::Reject).await;
         let state = drive.await.unwrap().unwrap();
 
         assert_eq!(
@@ -5729,37 +6102,11 @@ steps:
     // /fix-ci on the declarative engine (Phase 5 T10 / STEP 5.1.4)
     // ----------------------------------------------------------------------
 
-    /// Poll a run's state until it reaches `target` (the drive is spawned by
-    /// `host.start` fire-and-forget). Loops on the condition, panicking on the last
-    /// observed state if it never lands — the workflows.rs `wait_for_state` pattern.
-    ///
-    /// The budget is 30s, not the 5s it used to be. These `fix_ci` cases drive a
-    /// whole manifest end to end — real git operations across several nodes — and
-    /// under a full parallel `cargo test --workspace` they were exceeding 5s while
-    /// still in `Running` (never `Blocked` or `WaitingApproval`, i.e. progressing,
-    /// not parked). The loop still returns the instant the state lands, so a
-    /// healthy run costs nothing extra; only a genuine hang pays the full budget.
     async fn wait_for_run_state(pool: &SqlitePool, run_id: &str, target: WorkflowRunState) {
-        for _ in 0..3_000 {
-            let snap = WorkflowStore::new()
-                .snapshot(pool, run_id)
-                .await
-                .unwrap()
-                .unwrap();
-            if snap.run.state == target {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let snap = WorkflowStore::new()
-            .snapshot(pool, run_id)
-            .await
-            .unwrap()
-            .unwrap();
-        panic!(
-            "run never reached {target:?}; last state {:?}",
-            snap.run.state
-        );
+        wait_for_workflow(pool, run_id, target.as_str(), async |snapshot| {
+            (snapshot.run.state == target).then_some(())
+        })
+        .await;
     }
 
     /// Build a [`WorkflowConductorHost`] over the repair harness (a GitHub double,
@@ -5903,8 +6250,8 @@ steps:
             .expect("start");
         // The parks are sequential: approve the applied-patch `verify` (T6b), then
         // REJECT the `publish` GitHub write.
-        resolve_next_approval(&pool, &broker, ApprovalDecision::Approve).await;
-        resolve_next_approval(&pool, &broker, ApprovalDecision::Reject).await;
+        resolve_next_approval(&pool, &run_id, &broker, ApprovalDecision::Approve).await;
+        resolve_next_approval(&pool, &run_id, &broker, ApprovalDecision::Reject).await;
         wait_for_run_state(&pool, &run_id, WorkflowRunState::Failed).await;
 
         assert!(
@@ -6070,6 +6417,24 @@ steps:
             patch_text.contains("diff --git") && patch_text.contains(FIX_SENTINEL),
             "the artifact carries the implementer's real diff: {patch_text}"
         );
+
+        let results = BlackboardStore::new()
+            .query(&pool, &run_id, Some(BlackboardKind::TestResult), false)
+            .await
+            .unwrap();
+        let result = &results[0];
+        let (artifact_id, tree): (String, String) = sqlx::query_as(
+            "SELECT artifact_id, final_tree FROM workflow_patch_receipts WHERE workflow_run_id=?",
+        )
+        .bind(&run_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(result.payload["patch_id"], artifact_id);
+        assert_eq!(result.payload["verified_tree"], tree);
+        assert_eq!(result.evidence[0]["start_tree"], tree);
+        assert_eq!(result.evidence[0]["end_tree"], tree);
+        assert_eq!(result.evidence[0]["test_passed"], true);
 
         // Isolation preserved (T5): patch's worktree ≠ verify's worktree (distinct
         // leases). The patch reached verify via the artifact, not a shared tree.
@@ -6452,6 +6817,29 @@ steps:
             WorkflowRunState::Failed,
             "a patch that does not fix the test fails the run"
         );
+        let snapshot = WorkflowStore::new()
+            .snapshot(&pool, &run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let patch = snapshot
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "patch")
+            .unwrap();
+        let verify = snapshot
+            .nodes
+            .iter()
+            .find(|n| n.node_id == "verify")
+            .unwrap();
+        assert_eq!(patch.state, NodeState::Completed, "{snapshot:?}");
+        assert_eq!(verify.state, NodeState::Failed, "{snapshot:?}");
+        assert!(
+            verify.error.as_deref().is_some_and(|message| {
+                message.contains("repository.test reported failure: tests fail: the fix is absent")
+            }),
+            "expected the test runner's failure, got {verify:?}"
+        );
         assert_eq!(
             runner.observations(),
             vec![false],
@@ -6480,15 +6868,7 @@ steps:
             }),
         );
 
-        let manifest = "\
-schema_version: 1
-id: verify-seeded
-version: 1
-steps:
-  - id: verify
-    tool: repository.test
-    outputs: [test_result]
-";
+        let manifest = PATCH_VERIFY_MANIFEST;
         let compiled = compile_yaml(manifest).unwrap();
         let run_id = WorkflowStore::new()
             .create_run_idempotent(
@@ -6559,15 +6939,7 @@ steps:
             }),
         );
 
-        let manifest = "\
-schema_version: 1
-id: verify-seeded
-version: 1
-steps:
-  - id: verify
-    tool: repository.test
-    outputs: [test_result]
-";
+        let manifest = PATCH_VERIFY_MANIFEST;
         let compiled = compile_yaml(manifest).unwrap();
         let run_id = WorkflowStore::new()
             .create_run_idempotent(
@@ -6626,7 +6998,7 @@ steps:
         }
         assert!(parked, "verify parked for the applied-patch approval");
 
-        resolve_next_approval(&pool, &broker, ApprovalDecision::Reject).await;
+        resolve_next_approval(&pool, &run_id, &broker, ApprovalDecision::Reject).await;
         let state = drive.await.unwrap().unwrap();
         assert_eq!(
             state,
@@ -6637,6 +7009,148 @@ steps:
             runner.observations().is_empty(),
             "a rejected verify never runs the test"
         );
+    }
+
+    #[tokio::test]
+    async fn workflow_tools_respect_repo_refusals_and_detect_later_policy_drift() {
+        let (tmp, pool, paths) = temp_env().await;
+        let repo = init_git_repo_with_origin(tmp.path(), "repo");
+        std::fs::write(repo.join("Cargo.toml"), "").unwrap();
+        git(&repo, &["add", "Cargo.toml"]);
+        git(&repo, &["commit", "-qm", "manifest"]);
+        std::fs::create_dir_all(repo.join(".codypendent")).unwrap();
+        let policy_path = repo.join(".codypendent/policy.toml");
+        std::fs::write(
+            &policy_path,
+            "[network]\nallow = []\n[shell]\nallowed_programs = [\"git\"]\n",
+        )
+        .unwrap();
+        let github = Arc::new(FakeGitHub::default());
+        let executor = tool_executor(
+            &pool,
+            &paths,
+            &repo,
+            Some(github.clone()),
+            Arc::new(ShellRepositoryTestRunner),
+            ApprovalBroker::new(),
+            Arc::new(ScriptedDriverFactory {
+                steps: vec![],
+                usage: None,
+            }),
+        );
+        let manifest = "
+schema_version: 1
+id: deny-tools
+version: 1
+inputs:
+  pull_request:
+    type: github_pull_request
+    required: true
+steps:
+  - id: verify
+    tool: repository.test
+  - id: publish
+    tool: github.update-pull-request
+    approval: always
+";
+        let compiled = compile_yaml(manifest).unwrap();
+        let id = WorkflowStore::new()
+            .create_run_idempotent(
+                &pool,
+                &compiled,
+                "denied-tools",
+                &json!({"pull_request": 42}),
+                Some(manifest),
+                repo.to_str(),
+            )
+            .await
+            .unwrap();
+        for name in ["verify", "publish"] {
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                executor.execute(NodeContext {
+                    workflow_run_id: &id,
+                    node: compiled.node(name).unwrap(),
+                    attempt: 1,
+                }),
+            )
+            .await
+            .expect("a denied command must not park");
+            let NodeOutcome::Failed { error } = outcome else {
+                panic!("expected refusal")
+            };
+            assert!(error.contains("workflow.tool-policy-denied"), "{error}");
+        }
+        assert!(github.updated.lock().unwrap().is_empty());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM approvals")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        std::fs::write(&policy_path, "").unwrap();
+        assert!(executor.workflow_policy(&id, &repo).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn passing_test_cannot_verify_a_checkout_it_changed() {
+        struct MutatingRunner;
+        #[async_trait]
+        impl RepositoryTestRunner for MutatingRunner {
+            async fn run(
+                &self,
+                req: RepositoryTestRequest<'_>,
+            ) -> Result<RepositoryTestOutcome, String> {
+                std::fs::write(req.worktree.join("README.md"), "test changed it").unwrap();
+                ScriptedRepositoryTestRunner::new(vec![true]).run(req).await
+            }
+        }
+        let (tmp, pool, paths) = temp_env().await;
+        let repo = init_git_repo(tmp.path(), "repo");
+        let executor = tool_executor(
+            &pool,
+            &paths,
+            &repo,
+            None,
+            Arc::new(MutatingRunner),
+            ApprovalBroker::new(),
+            say_finish_factory(),
+        );
+        let manifest = "schema_version: 1
+id: check-tree
+version: 1
+steps:
+  - id: verify
+    tool: repository.test
+    outputs: [test_result]
+";
+        let workflow = compile_yaml(manifest).unwrap();
+        let id = WorkflowStore::new()
+            .create_run_idempotent(
+                &pool,
+                &workflow,
+                "tree-drift",
+                &json!({}),
+                Some(manifest),
+                repo.to_str(),
+            )
+            .await
+            .unwrap();
+        let outcome = executor
+            .execute(NodeContext {
+                workflow_run_id: &id,
+                node: workflow.node("verify").unwrap(),
+                attempt: 1,
+            })
+            .await;
+        let NodeOutcome::Failed { error } = outcome else {
+            panic!("unexpected verification success")
+        };
+        assert!(error.contains("workflow.test-tree-changed"), "{error}");
+        assert!(BlackboardStore::new()
+            .query(&pool, &id, Some(BlackboardKind::TestResult), false)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     /// A verify-style `repository.test` node that fails once then succeeds consumes
@@ -6711,6 +7225,11 @@ steps:
             .query(&pool, &run_id, Some(BlackboardKind::TestResult), false)
             .await
             .unwrap();
+        let evidence = &items[0].evidence[0];
+        assert_eq!(evidence["start_tree"], evidence["end_tree"]);
+        assert!(evidence["end_tree"].is_string());
+        assert!(evidence["patch_id"].is_null());
+        assert_eq!(evidence["test_passed"], true);
         assert_eq!(
             items.len(),
             1,
@@ -6776,7 +7295,7 @@ steps:
                     .await
             })
         };
-        resolve_next_approval(&pool, &broker, ApprovalDecision::Approve).await;
+        resolve_next_approval(&pool, &run_id, &broker, ApprovalDecision::Approve).await;
         let state = drive.await.unwrap().unwrap();
         assert_eq!(state, WorkflowRunState::Completed);
         // The number bound from the input (an integer, type-preserved) drove the write.
@@ -6870,7 +7389,7 @@ steps:
         }
         assert!(parked, "the publish node parked for approval");
 
-        resolve_next_approval(&pool, &broker, ApprovalDecision::Approve).await;
+        resolve_next_approval(&pool, &run_id, &broker, ApprovalDecision::Approve).await;
         let state = drive.await.unwrap().unwrap();
         assert_eq!(state, WorkflowRunState::Completed);
         assert_eq!(*github.updated.lock().unwrap(), vec![9]);
