@@ -1535,6 +1535,22 @@ async fn workspace_snapshot_commit(
 }
 
 async fn checkpoint_stash(worktree: &Path, message: &str) -> Result<Option<String>, WorktreeError> {
+    // Stash can rewrite the live index even when only untracked files
+    // changed. Capture those separately below. Check both index and working
+    // tree so a staged edit reverted only on disk still gets a stash.
+    let tracked = run_git(
+        worktree,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=no",
+        ],
+    )
+    .await?;
+    if tracked.is_empty() {
+        return Ok(None);
+    }
     let stash_out = checkpoint_git(worktree, &["stash", "create", message])
         .await?
         .trim()
@@ -2962,7 +2978,7 @@ mod tests {
         let wt = &lease.worktree_path;
 
         // Dirty tracked file
-        std::fs::write(wt.join("hello.txt"), "modified content\n").unwrap();
+        std::fs::write(wt.join("README.md"), "modified content\n").unwrap();
 
         let cp = create_run_checkpoint(&pool, &repo, wt, run_id, 1)
             .await
@@ -2972,14 +2988,35 @@ mod tests {
         assert_eq!(cp.kind, CheckpointKind::Stash);
 
         // Make another change
-        std::fs::write(wt.join("hello.txt"), "subsequent change\n").unwrap();
+        std::fs::write(wt.join("README.md"), "subsequent change\n").unwrap();
 
         // Restore checkpoint
         restore_checkpoint_transactional(&cp).await.unwrap();
 
         // The file should be back to "modified content\n"
-        let content = std::fs::read_to_string(wt.join("hello.txt")).unwrap();
+        let content = std::fs::read_to_string(wt.join("README.md")).unwrap();
         assert_eq!(content, "modified content\n");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_keeps_staged_edits_even_when_disk_matches_head() {
+        let root = tempdir().unwrap();
+        let repo = init_repo(root.path());
+        let file = repo.join("README.md");
+        let original = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "staged only\n").unwrap();
+        run_git(&repo, &["add", "--", "README.md"]).await.unwrap();
+        std::fs::write(&file, &original).unwrap();
+
+        let stash = checkpoint_stash(&repo, "test checkpoint")
+            .await
+            .unwrap()
+            .unwrap();
+        let staged = run_git(&repo, &["show", &format!("{stash}^2:README.md")])
+            .await
+            .unwrap();
+        assert_eq!(staged, "staged only\n");
+        assert_eq!(std::fs::read(&file).unwrap(), original);
     }
 
     #[tokio::test]
@@ -2996,11 +3033,22 @@ mod tests {
         // Create an untracked file
         std::fs::write(wt.join("untracked.txt"), "untracked data\n").unwrap();
 
+        // A checkpoint of untracked files needs no write lock on the source index.
+        let index = run_git(
+            wt,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        )
+        .await
+        .unwrap();
+        let lock = Path::new(index.trim()).with_extension("lock");
+        std::fs::write(&lock, "other writer").unwrap();
         let cp = create_run_checkpoint(&pool, &repo, wt, run_id, 1)
             .await
             .unwrap()
             .expect("checkpoint created");
 
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "other writer");
+        std::fs::remove_file(lock).unwrap();
         assert_eq!(cp.kind, CheckpointKind::Stash);
 
         // Verify 3 parents exist on this stash commit
