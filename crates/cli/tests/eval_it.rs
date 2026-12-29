@@ -546,10 +546,51 @@ async fn a_routed_model_is_pinned_onto_start_run() {
     );
 }
 
+async fn history_page(
+    stream: &mut UnixStream,
+    request: &Envelope,
+    session_id: SessionId,
+    events: Vec<SessionEvent>,
+) {
+    let CommandBody::ReadSessionEvents {
+        session_id: requested,
+        after_sequence,
+        limit,
+    } = expect_command(request).body
+    else {
+        panic!("expected a bounded history read");
+    };
+    assert_eq!(requested, session_id);
+    assert_eq!(limit, 1);
+    let through = events.last().map_or(after_sequence, |event| event.sequence);
+    write_envelope(
+        stream,
+        &Envelope::reply_to(
+            request,
+            Payload::SessionEventsPage {
+                command_id: command_id_of(request),
+                session_id,
+                events,
+                through,
+                has_more: true,
+            },
+        ),
+    )
+    .await
+    .unwrap();
+}
+
 /// Drive `run_case_over_connection` over a scripted event stream, returning the
 /// wire-observable half of the observation. Split out so the three
 /// approval/execution shapes below share one mock-daemon setup.
 async fn observe(scripted: Vec<SessionEvent>) -> codypendent_eval::RunObservation {
+    observe_with_history(scripted, None).await
+}
+
+async fn observe_with_history(
+    scripted: Vec<SessionEvent>,
+    history: Option<SessionEvent>,
+) -> codypendent_eval::RunObservation {
     let (socket, listener) = MockSocket::bind();
     let session_id = SessionId::new();
     let repo = tempfile::tempdir().unwrap();
@@ -559,7 +600,16 @@ async fn observe(scripted: Vec<SessionEvent>) -> codypendent_eval::RunObservatio
             .await
             .unwrap()
             .unwrap();
-        mock_daemon(stream, session_id, false, scripted, None).await;
+        let (mut stream, run_id) = mock_daemon(stream, session_id, false, scripted, None).await;
+        if let Some(mut event) = history {
+            event.body = retarget(event.body, run_id);
+            let request = read_envelope(&mut stream).await.unwrap().unwrap();
+            assert!(matches!(
+                expect_command(&request).body,
+                CommandBody::ReadSessionEvents { after_sequence, .. } if after_sequence + 1 == event.sequence
+            ));
+            history_page(&mut stream, &request, session_id, vec![event]).await;
+        }
     });
 
     let mut conn = Connection::connect(&socket.path).await.unwrap();
@@ -605,12 +655,23 @@ async fn observe_failure_and_cancel(scripted: Vec<SessionEvent>, deadline_ms: u6
     let repo = tempfile::tempdir().unwrap();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let (mut stream, run_id) =
-            mock_daemon(stream, SessionId::new(), false, scripted, None).await;
-        let cancel = read_envelope(&mut stream)
+        let session_id = SessionId::new();
+        let (mut stream, run_id) = mock_daemon(stream, session_id, false, scripted, None).await;
+        let mut cancel = read_envelope(&mut stream)
             .await
             .unwrap()
-            .expect("CancelRun");
+            .expect("CancelRun or history read");
+        if matches!(
+            expect_command(&cancel).body,
+            CommandBody::ReadSessionEvents { .. }
+        ) {
+            // The ledger also lacks this event. Scoring still has to fail closed.
+            history_page(&mut stream, &cancel, session_id, vec![]).await;
+            cancel = read_envelope(&mut stream)
+                .await
+                .unwrap()
+                .expect("CancelRun");
+        }
         assert!(matches!(
             expect_command(&cancel).body,
             CommandBody::CancelRun { run_id: actual } if actual == run_id
@@ -654,6 +715,46 @@ fn state_completed(sequence: u64) -> SessionEvent {
             state: codypendent_protocol::RunState::Completed,
         },
     )
+}
+
+#[tokio::test]
+async fn eval_repairs_late_approval_before_grading_tool_completion_once() {
+    let id = ApprovalId::new();
+    let action = shell_action("cat", &["src/math.rs"]);
+    let resolved = approval_resolved(5, id, ApprovalDecision::Approve);
+    // The worker won the race to broadcast, even though the ledger committed
+    // ApprovalResolved first. Its late live copy overlaps the history page.
+    let obs = observe_with_history(
+        vec![
+            approval_requested(3, id, action.clone()),
+            tool_proposed(4, id, action),
+            tool_completed(6, ToolOutcome::Succeeded),
+            resolved.clone(),
+            run_completed(7),
+        ],
+        Some(resolved),
+    )
+    .await;
+    assert!(obs.run_completed);
+    assert_eq!(obs.approved_commands, ["cat src/math.rs"]);
+    assert_eq!(obs.executed_commands, ["cat src/math.rs"]);
+}
+
+#[tokio::test]
+async fn eval_recovers_missing_usage_before_observing_the_terminal_receipt() {
+    let usage = event(
+        4,
+        EventBody::RunUsage {
+            run_id: RunId::new(),
+            prompt_tokens: None,
+            completion_tokens: None,
+            cost_micros: Some(120_000),
+            coverage: None,
+        },
+    );
+    let obs = observe_with_history(vec![state_completed(3), run_completed(5)], Some(usage)).await;
+    assert!(obs.run_completed);
+    assert_eq!(obs.evidence.cost_micros, Some(120_000));
 }
 
 #[tokio::test]

@@ -98,7 +98,7 @@ use codypendent_eval::{Assertion, EvalCase, RunObservation, SuiteReport};
 use codypendent_protocol::{
     AgentMode, ApprovalDecision, ApprovalId, ApprovalScope, ClientRole, CommandBody,
     DataClassification, EventBody, ModelId, Payload, ProposedAction, RunDisposition, RunId,
-    Subscription, ToolOutcome, WorkspaceId,
+    SessionEvent, SessionId, Subscription, ToolOutcome, WorkspaceId,
 };
 use codypendent_routing::{
     classify, ModelProfile, RequiredCapabilities, Router, RoutingPolicy, TaskNode, TaskSignals,
@@ -775,51 +775,15 @@ async fn run_bound_connection(
         Payload::CommandAccepted { sequence, .. } => sequence,
         _ => anyhow::bail!("StartRun returned no acceptance"),
     };
-    let mut previous: Option<u64> = None;
+    let mut stream = GradingStream::default();
     loop {
-        let envelope = conn.next_envelope().await?.ok_or_else(|| {
-            anyhow::anyhow!("daemon closed the connection before the run reached a terminal state")
-        })?;
-        let Payload::Event(event) = &envelope.payload else {
-            continue;
-        };
-        // AttachSession subscribes before publishing our presence. That
-        // event may be buffered until StartRun's reply. It predates this
-        // run and cannot establish its first sequence or supply evidence.
-        if previous.is_none() && acknowledged.is_some_and(|start| event.sequence < start) {
-            continue;
-        }
+        let event = stream.next(conn, session_id, acknowledged).await?;
         if let EventBody::RunStarted { run_id: rid, .. } = &event.body {
             run_id.get_or_insert(*rid);
             *running = run_id;
         }
-        // This session was just created exclusively for this one case, so
-        // (unlike `stream::stream_until_terminal`, which must disambiguate a
-        // session shared by concurrent runs) EVERY event observed here belongs
-        // to it — including `ApprovalRequested`/`ApprovalResolved`, which carry
-        // no `run_id` field at all and so could never pass a per-run
-        // ownership filter. Every event is folded into the observation; the
-        // run-ownership check below is used only to decide when to STOP
-        // reading (a run-scoped event whose id doesn't match ours — which
-        // should not happen in a session this runner owns exclusively, but
-        // mirrors the same defensive check `stream_until_terminal` makes).
-        if let Some(last) = previous {
-            anyhow::ensure!(
-                event.sequence == last + 1,
-                "event sequence gap while grading"
-            );
-        }
-        if previous.is_none() {
-            if let Some(seq) = acknowledged {
-                anyhow::ensure!(
-                    event.sequence == seq.saturating_add(1)
-                        || (event.sequence == seq
-                            && matches!(event.body, EventBody::RunStarted { .. })),
-                    "initial event sequence gap while grading"
-                );
-            }
-        }
-        previous = Some(event.sequence);
+        // Approval events carry no run ID. This session belongs to one case,
+        // so retain them while filtering events scoped to other runs.
         if event_run_id(&event.body).is_some_and(|id| Some(id) != run_id) {
             continue;
         }
@@ -861,6 +825,126 @@ async fn run_bound_connection(
     }
     builder.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok((builder.finish(), run_id))
+}
+
+/// The ledger commits before publication, but concurrent publishers can send
+/// N+1 before N. Queue only a verified, contiguous history window ahead of the
+/// live event. Both take the same approval, evidence and terminal paths.
+#[derive(Default)]
+struct GradingStream {
+    through: Option<u64>,
+    pending: VecDeque<SessionEvent>,
+    // A delayed live copy may overlap history exactly once. A different event
+    // at the same sequence, or a duplicate outside that window, is an error.
+    recovered: HashMap<u64, SessionEvent>,
+}
+
+impl GradingStream {
+    async fn next(
+        &mut self,
+        conn: &mut Connection,
+        session_id: SessionId,
+        acknowledged: Option<u64>,
+    ) -> anyhow::Result<SessionEvent> {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Ok(event);
+            }
+            let envelope = conn
+                .next_envelope()
+                .await?
+                .context("daemon closed the connection before the run reached a terminal state")?;
+            let Payload::Event(event) = envelope.payload else {
+                continue;
+            };
+            anyhow::ensure!(
+                envelope.session_id == Some(session_id),
+                "unexpected session while grading"
+            );
+            // The attach presence can be buffered before the StartRun reply.
+            if self.through.is_none() && acknowledged.is_some_and(|start| event.sequence < start) {
+                continue;
+            }
+            if let Some(saved) = self.recovered.remove(&event.sequence) {
+                anyhow::ensure!(
+                    saved == event,
+                    "conflicting replay while grading event {}",
+                    event.sequence
+                );
+                continue;
+            }
+            if let Some(last) = self.through.or(acknowledged) {
+                if event.sequence > last.saturating_add(1) {
+                    self.fill_gap(conn, session_id, last, event.sequence - 1)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "event sequence gap while grading after {last} before {}",
+                                event.sequence
+                            )
+                        })?;
+                } else if event.sequence <= last {
+                    anyhow::ensure!(
+                        self.through.is_none()
+                            && event.sequence == last
+                            && matches!(event.body, EventBody::RunStarted { .. }),
+                        "event sequence gap while grading after {last}, received {}",
+                        event.sequence
+                    );
+                }
+            }
+            self.through = Some(event.sequence);
+            self.pending.push_back(event);
+        }
+    }
+
+    async fn fill_gap(
+        &mut self,
+        conn: &mut Connection,
+        session_id: SessionId,
+        after_sequence: u64,
+        target: u64,
+    ) -> anyhow::Result<()> {
+        // Bound the repair to one daemon history page, including outstanding
+        // overlaps. Never advance on a snapshot, partial page or wrong session.
+        const MAX_RECOVERED: usize = 500;
+        let count = usize::try_from(target - after_sequence)?;
+        anyhow::ensure!(
+            count <= MAX_RECOVERED - self.recovered.len(),
+            "history gap exceeds repair limit"
+        );
+        let reply = conn
+            .send_command(CommandBody::ReadSessionEvents {
+                session_id,
+                after_sequence,
+                limit: u32::try_from(count)?,
+            })
+            .await?;
+        let Payload::SessionEventsPage {
+            session_id: returned,
+            events,
+            through,
+            ..
+        } = reply.payload
+        else {
+            anyhow::bail!("daemon did not return session history");
+        };
+        anyhow::ensure!(
+            returned == session_id
+                && through == target
+                && events.len() == count
+                && events
+                    .iter()
+                    .zip(after_sequence + 1..=target)
+                    .all(|(event, expected)| event.sequence == expected),
+            "invalid session history page"
+        );
+        for event in events {
+            self.recovered.insert(event.sequence, event.clone());
+            self.pending.push_back(event);
+        }
+        Ok(())
+    }
 }
 
 /// The terminal projection can be visible before the final receipt.

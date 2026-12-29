@@ -2779,11 +2779,11 @@ impl CommandProcessor {
         .map_err(internal_error)?;
         tx.commit().await.map_err(internal_error)?;
 
-        // 6. Post-commit (persist before publish): wake the parked runtime waiter
-        //    and publish exactly the appended event.
+        // 6. Publish the committed resolution before waking the runtime.
+        // The resumed worker can immediately publish the next sequence.
         if let Some(event) = event {
-            self.approvals.wake(approval_id, decision).await;
             self.subscriptions.publish(session_id, event);
+            self.approvals.wake(approval_id, decision).await;
         }
 
         Ok(outcome)
@@ -2922,15 +2922,15 @@ impl CommandProcessor {
         .map_err(internal_error)?;
         tx.commit().await.map_err(internal_error)?;
 
-        // 6. Post-commit wake + publish.
+        // 6. As with approvals, publish before the resumed worker can reply.
         if let Some(event) = event {
             let reply = match outcome {
                 QuestionOutcome::Answered { answers } => QuestionReply::Answered(answers),
                 QuestionOutcome::Rejected { feedback } => QuestionReply::Rejected { feedback },
                 _ => QuestionReply::Rejected { feedback: None },
             };
-            self.questions.wake(question_id, reply).await;
             self.subscriptions.publish(session_id, event);
+            self.questions.wake(question_id, reply).await;
         }
 
         Ok(outcome_dto)
