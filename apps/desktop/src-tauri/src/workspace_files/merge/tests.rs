@@ -167,6 +167,69 @@ async fn zero_tests_do_not_count_as_a_pass() {
 }
 
 #[tokio::test]
+async fn offline_cargo_uses_the_existing_cache_with_an_isolated_home() {
+    // cfg-if is already cached by the desktop build. A fresh Cargo home
+    // cannot resolve it offline, even when a toolchain is on PATH.
+    let work = tempfile::tempdir().unwrap();
+    fs::write(
+        work.path().join("Cargo.toml"),
+        r#"[package]
+name = "offline-test"
+version = "0.1.0"
+edition = "2021"
+[lib]
+path = "lib.rs"
+[dependencies]
+cfg-if = "1"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        work.path().join("lib.rs"),
+        r#"#[test]
+fn isolated() {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let cargo = std::path::PathBuf::from(std::env::var_os("CARGO_HOME").unwrap());
+    assert_ne!(cargo, home.join(".cargo"));
+}"#,
+    )
+    .unwrap();
+    let report = runner::run(work.path(), runner::Suite::Named(runner::Named::Rust))
+        .await
+        .unwrap();
+    assert!(report.passed, "{}", report.output);
+}
+
+#[tokio::test]
+async fn unittest_requires_a_pass_beyond_skips_and_expected_failures() {
+    let skipped = "    @unittest.skip('fixture')\n    def test_skip(self): pass\n";
+    let expected = "    @unittest.expectedFailure\n    def test_expected(self): self.fail()\n";
+    let passed = "    def test_pass(self): pass\n";
+    for (cases, should_pass) in [
+        (vec![skipped], false),
+        (vec![expected], false),
+        (vec![skipped, expected], false),
+        (vec![skipped, passed], true),
+        (vec![skipped, expected, passed], true),
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        fs::write(
+            work.path().join("test_sample.py"),
+            format!(
+                "import unittest\nclass Case(unittest.TestCase):\n{}",
+                cases.concat()
+            ),
+        )
+        .unwrap();
+        let report = runner::run(work.path(), runner::Suite::Named(runner::Named::Python))
+            .await
+            .unwrap();
+        assert!(report.output.contains("OK ("), "{}", report.output);
+        assert_eq!(report.passed, should_pass, "{}", report.output);
+    }
+}
+
+#[tokio::test]
 async fn single_agent_runs_only_the_targeted_test_and_undo_protects_later_edits() {
     let (checkout, patches) = setup().await;
     let root = checkout.path();

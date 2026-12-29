@@ -120,8 +120,8 @@ fn had_tests(suite: Named, output: &str) -> bool {
     let lines = || output.lines().map(str::trim);
     match suite {
         Named::Python => {
-            lines().any(|s| positive(s, "Ran "))
-                && lines().any(|s| s == "OK" || s.starts_with("OK ("))
+            codypendent_runtime::build_checks::observed_suite("python3 -m unittest", output)
+                == Some(true)
         }
         Named::Node => lines().any(node_pass),
         Named::Rust => lines().any(|s| positive(s, "test result: ok. ")),
@@ -141,6 +141,20 @@ fn had_tests(suite: Named, output: &str) -> bool {
 pub(super) async fn run(work: &Path, suite: Suite) -> Result<Report> {
     let home = tempfile::tempdir()?;
     let (mut command, runner) = configure(work, suite)?;
+    if matches!(runner, Named::Rust) {
+        // Offline Cargo and its toolchain proxy must resolve their caches
+        // against the original home, even for a single test launched via Node.
+        for (key, default) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+            let location = std::env::var_os(key)
+                .filter(|value| !value.is_empty())
+                .map(std::path::absolute)
+                .transpose()?
+                .or_else(|| std::env::home_dir().map(|home| home.join(default)));
+            if let Some(path) = location {
+                command.env(key, path);
+            }
+        }
+    }
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command

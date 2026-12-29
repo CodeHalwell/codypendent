@@ -277,8 +277,10 @@ jobs:
         run: npm --prefix apps/desktop run test:native-support
       - name: Check the complete Tauri bridge and application
         run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --features app --all-targets --locked
-      - name: Check index bounds and companion pairing
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --features app --locked -- large_index_has pairing_rejects
+      - name: Check index bounds, companion pairing and merge verification
+        run: >-
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --features app --locked --
+          large_index_has pairing_rejects unittest_requires_a_pass offline_cargo_uses_the_existing_cache
       - name: Build native clients for desktop handoff
         env:
           CARGO_BUILD_JOBS: '2'
