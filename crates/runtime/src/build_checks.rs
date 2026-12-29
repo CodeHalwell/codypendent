@@ -154,6 +154,42 @@ pub(crate) fn request_key(tool: &str, args: &Value) -> String {
     hash_json(&(tool, args))
 }
 
+/// Immutable review evidence from a completed Build in this same session.
+pub struct PriorBuild {
+    pub launch: String,
+    pub terminal: String,
+    pub patch: Vec<u8>,
+}
+
+/// The daemon keeps this opaque snapshot beside the external agent session.
+pub struct Baseline(Option<crate::hosted_test_preservation::SuppliedTests>);
+impl Baseline {
+    pub(crate) async fn capture(
+        root: std::path::PathBuf,
+        objective: String,
+        scope: codypendent_daemon::policy::PathScope,
+        inherited: std::collections::BTreeMap<std::path::PathBuf, [u8; 32]>,
+    ) -> Self {
+        Self(
+            tokio::task::spawn_blocking(move || {
+                crate::hosted_test_preservation::SuppliedTests::capture_with_inherited(
+                    &root, &objective, &scope, &inherited,
+                )
+            })
+            .await
+            .ok()
+            .and_then(|result| result.ok()),
+        )
+    }
+    pub fn verify(&self, root: &Path) -> VerificationStatus {
+        match &self.0 {
+            Some(tests) if tests.changes(root).is_empty() => VerificationStatus::Verified,
+            Some(_) => VerificationStatus::Failed,
+            None => VerificationStatus::Blocked,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,41 +253,5 @@ mod tests {
             observed_suite("python3 -m unittest", "Ran 0 tests in 0.001s\nOK"),
             None
         );
-    }
-}
-
-/// Immutable review evidence from a completed Build in this same session.
-pub struct PriorBuild {
-    pub launch: String,
-    pub terminal: String,
-    pub patch: Vec<u8>,
-}
-
-/// The daemon keeps this opaque snapshot beside the external agent session.
-pub struct Baseline(Option<crate::hosted_test_preservation::SuppliedTests>);
-impl Baseline {
-    pub(crate) async fn capture(
-        root: std::path::PathBuf,
-        objective: String,
-        scope: codypendent_daemon::policy::PathScope,
-        inherited: std::collections::BTreeMap<std::path::PathBuf, [u8; 32]>,
-    ) -> Self {
-        Self(
-            tokio::task::spawn_blocking(move || {
-                crate::hosted_test_preservation::SuppliedTests::capture_with_inherited(
-                    &root, &objective, &scope, &inherited,
-                )
-            })
-            .await
-            .ok()
-            .and_then(|result| result.ok()),
-        )
-    }
-    pub fn verify(&self, root: &Path) -> VerificationStatus {
-        match &self.0 {
-            Some(tests) if tests.changes(root).is_empty() => VerificationStatus::Verified,
-            Some(_) => VerificationStatus::Failed,
-            None => VerificationStatus::Blocked,
-        }
     }
 }

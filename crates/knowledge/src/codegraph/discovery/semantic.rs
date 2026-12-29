@@ -22,8 +22,11 @@ fn decode(bytes: Vec<u8>, count: usize, width: usize) -> Option<Vectors> {
         bytes
             .chunks_exact(width * 4)
             .map(|row| {
-                row.chunks_exact(4)
-                    .map(|f| f32::from_le_bytes([f[0], f[1], f[2], f[3]]))
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f32::from_le_bytes)
                     .collect()
             })
             .collect(),

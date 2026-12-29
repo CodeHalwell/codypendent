@@ -1793,6 +1793,8 @@ pub fn classify_objective(mode: AgentMode, objective: &str) -> codypendent_routi
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type RunStateReader = dyn Fn(RunId) -> BoxFuture<anyhow::Result<Option<RunState>>> + Send + Sync;
+type SteeringReader =
+    dyn Fn(SessionId, RunId) -> BoxFuture<anyhow::Result<Vec<SessionEvent>>> + Send + Sync;
 type RunTerminalPersist = dyn Fn(SessionId, Actor, RunState, EventBody) -> BoxFuture<anyhow::Result<Vec<SessionEvent>>>
     + Send
     + Sync;
@@ -1838,9 +1840,7 @@ pub struct RunJournal {
         Box<dyn Fn(ApprovalRequest) -> BoxFuture<anyhow::Result<ApprovalId>> + Send + Sync>,
     load_run_state: Option<Box<RunStateReader>>,
     persist_terminal: Option<Box<RunTerminalPersist>>,
-    steering_reader: Option<
-        Box<dyn Fn(SessionId, RunId) -> BoxFuture<anyhow::Result<Vec<SessionEvent>>> + Send + Sync>,
-    >,
+    steering_reader: Option<Box<SteeringReader>>,
 }
 
 impl RunJournal {

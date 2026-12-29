@@ -35,9 +35,11 @@ const DRIVER_GRACE: Duration = Duration::from_millis(2600);
 // returns, so the child supervisor owns this grace period.
 const EXIT_GRACE: Duration = Duration::from_millis(2250);
 
+type DriverTask = JoinHandle<Result<(), AcpClientError>>;
+
 #[derive(Clone, Debug)]
 pub(crate) struct Driver {
-    task: Arc<Mutex<Option<JoinHandle<Result<(), AcpClientError>>>>>,
+    task: Arc<Mutex<Option<DriverTask>>>,
     close: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
@@ -115,11 +117,7 @@ struct ScopeState {
 pub struct AcpProcessScope(Arc<Mutex<ScopeState>>, Arc<tokio::sync::Mutex<()>>);
 
 impl AcpProcessScope {
-    pub(crate) fn track_driver(
-        &self,
-        driver: JoinHandle<Result<(), AcpClientError>>,
-        close: oneshot::Sender<()>,
-    ) -> Driver {
+    pub(crate) fn track_driver(&self, driver: DriverTask, close: oneshot::Sender<()>) -> Driver {
         let driver = Driver {
             task: Arc::new(Mutex::new(Some(driver))),
             close: Arc::new(Mutex::new(Some(close))),
