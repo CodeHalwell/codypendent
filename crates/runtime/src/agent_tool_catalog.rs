@@ -13,6 +13,7 @@ const ON_DEMAND_CORE: &[&str] = &[
     EditFile::NAME,
     WriteFile::NAME,
     Shell::NAME,
+    browser::NAME,
     RepositoryTest::NAME,
     ArtifactRead::NAME,
     SkillsSearch::NAME,

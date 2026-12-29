@@ -1,116 +1,202 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AuditRecordId": {
+      "description": "Stable identity of an immutable audit record.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "ChallengeId": {
+      "description": "Stable identity of a pairing challenge.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "CorrelationId": {
+      "description": "Distributed correlation identity for tracing actions across daemons and control plane.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "DaemonId": {
+      "description": "Stable identity of a paired daemon instance.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "FederatedRepositoryId": {
+      "description": "A 64-character lowercase hexadecimal SHA-256 digest representing a repository's\ncross-machine identity. The control plane never sees local paths.",
+      "type": "string"
+    },
+    "GrantId": {
+      "description": "Stable identity of an RBAC role grant.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "IdentityId": {
+      "description": "Stable identity of a linked external identity (e.g. GitHub, OIDC).",
+      "format": "uuid",
+      "type": "string"
+    },
+    "OrganizationId": {
+      "description": "Stable identity of an organization.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "PublishedObjectId": {
+      "description": "Stable identity of an object in published object storage.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "RefreshTokenId": {
+      "description": "Stable identity of a user refresh token credential.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "RepositoryId": {
+      "description": "Stable identity of a registered repository in the control plane.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "RunnerJobId": {
+      "description": "Stable identity of a remote runner job.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "RunnerLeaseId": {
+      "description": "Stable identity of a runner execution lease.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "Sha256Digest": {
+      "description": "A 64-character lowercase hexadecimal SHA-256 digest.",
+      "type": "string"
+    },
+    "SharedSessionId": {
+      "description": "Stable identity of a projected shared session.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "SyncReceiptId": {
+      "description": "Stable identity of a synchronization delta receipt.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "TeamId": {
+      "description": "Stable identity of a team (or workspace) within an organization.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "TombstoneId": {
+      "description": "Stable identity of a tombstone record.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "UserId": {
+      "description": "Stable identity of a human user in the control plane.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "WorkloadCredentialId": {
+      "description": "Stable identity of a workload credential.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "WorkspaceId": {
+      "description": "Stable identity of a workspace within an organization (alias/equivalent to TeamId).",
+      "format": "uuid",
+      "type": "string"
+    }
+  },
   "properties": {
     "audit_record_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/AuditRecordId"
     },
     "challenge_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/ChallengeId"
     },
     "correlation_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/CorrelationId"
     },
     "daemon_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/DaemonId"
     },
     "federated_repository_id": {
-      "type": "string"
+      "$ref": "#/definitions/FederatedRepositoryId"
     },
     "grant_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/GrantId"
     },
     "identity_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/IdentityId"
     },
     "organization_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/OrganizationId"
     },
     "published_object_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/PublishedObjectId"
     },
     "refresh_token_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/RefreshTokenId"
     },
     "repository_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/RepositoryId"
     },
     "runner_job_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/RunnerJobId"
     },
     "runner_lease_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/RunnerLeaseId"
     },
     "sha256_digest": {
-      "type": "string"
+      "$ref": "#/definitions/Sha256Digest"
     },
     "shared_session_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/SharedSessionId"
     },
     "sync_receipt_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/SyncReceiptId"
     },
     "team_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/TeamId"
     },
     "timestamp": {
       "format": "date-time",
       "type": "string"
     },
     "tombstone_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/TombstoneId"
     },
     "user_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/UserId"
     },
     "workload_credential_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/WorkloadCredentialId"
     },
     "workspace_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/WorkspaceId"
     }
   },
   "required": [
-    "audit_record_id",
-    "challenge_id",
-    "correlation_id",
-    "daemon_id",
-    "federated_repository_id",
-    "grant_id",
-    "identity_id",
+    "user_id",
     "organization_id",
-    "published_object_id",
-    "refresh_token_id",
+    "team_id",
+    "workspace_id",
     "repository_id",
+    "daemon_id",
+    "grant_id",
+    "sync_receipt_id",
+    "tombstone_id",
+    "audit_record_id",
+    "published_object_id",
+    "identity_id",
+    "refresh_token_id",
+    "workload_credential_id",
+    "challenge_id",
     "runner_job_id",
     "runner_lease_id",
-    "sha256_digest",
     "shared_session_id",
-    "sync_receipt_id",
-    "team_id",
-    "timestamp",
-    "tombstone_id",
-    "user_id",
-    "workload_credential_id",
-    "workspace_id"
+    "correlation_id",
+    "federated_repository_id",
+    "sha256_digest",
+    "timestamp"
   ],
   "title": "ControlPlaneIdCatalog",
   "type": "object"

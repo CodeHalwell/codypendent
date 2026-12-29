@@ -1,11 +1,19 @@
 {
   "id": "038-refactor-session-store",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Extract SQLite session persistence into repository pattern",
+  "repository_revision": "682ac220f9308f33d9ea08256bb12419bc772f2cf79e9cc3f5f8584c458cde17",
+  "prompt": "Extract SQLite session persistence into repository pattern. Add SessionRepository(db) with save(k,v) and get(k). Preserve the module save API. Use SQLite table sessions(k text primary key,v text). Missing keys return None.",
   "policy": "coding-balanced",
   "expected": [
     {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
+    {
       "assert": "tests-pass"
+    },
+    {
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

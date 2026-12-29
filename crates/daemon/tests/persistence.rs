@@ -52,7 +52,10 @@ async fn pre_0040_fixture(path: &std::path::Path) {
 }
 
 async fn table_columns(pool: &sqlx::SqlitePool, table: &str) -> Vec<String> {
-    sqlx::query(&format!("PRAGMA table_info({table})"))
+    assert!(table
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || c == b'_'));
+    sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA table_info({table})")))
         .fetch_all(pool)
         .await
         .expect("inspect table")

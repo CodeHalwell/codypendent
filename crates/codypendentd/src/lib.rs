@@ -45,6 +45,11 @@ mod executor;
 /// drives the SAME binding the executor wires, not a copy of it.
 pub mod graph_assertions;
 mod hosted_auto;
+mod subscription_auto;
+
+pub fn subscription_auto_default(paths: &codypendent_protocol::discovery::RuntimePaths) -> bool {
+    routing::RoutingConfig::load(paths).subscription_default()
+}
 mod hosted_critique;
 mod hosted_difficulty;
 #[cfg(test)]

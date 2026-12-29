@@ -1,0 +1,16 @@
+.wb-file-icon {
+  display: inline-block;
+  flex: none;
+  vertical-align: middle;
+  background: var(--glyph-url) center / contain no-repeat;
+}
+
+:root[data-theme="light"] .wb-file-icon {
+  background-image: var(--glyph-light, var(--glyph-url));
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .wb-file-icon {
+    background-image: var(--glyph-light, var(--glyph-url));
+  }
+}

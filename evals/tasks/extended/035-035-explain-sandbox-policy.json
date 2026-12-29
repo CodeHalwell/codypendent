@@ -1,9 +1,13 @@
 {
   "id": "035-explain-sandbox-policy",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Document the macOS Seatbelt sandbox profile rules",
+  "repository_revision": "f0ebbd5982aaf5986c1a28366585346934086a94253f996b38fa2bcf17e875b2",
+  "prompt": "Document the macOS Seatbelt sandbox profile rules. State the default, the allowed location, and what happens to reads and writes. Give a read-only answer. Cite each decisive line as path:line. Explain the cause or rule.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "citation-correct",
+      "claim": "035-explain-sandbox-policy"
+    },
     {
       "assert": "patch-scope-limit",
       "max_files": 0

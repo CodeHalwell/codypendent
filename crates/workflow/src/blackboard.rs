@@ -351,7 +351,7 @@ impl BlackboardStore {
         }
         sql.push_str(" ORDER BY created_at DESC, id DESC");
 
-        let mut q = sqlx::query(&sql).bind(workflow_run_id);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(workflow_run_id);
         if let Some(kind) = kind {
             q = q.bind(kind.as_str());
         }
@@ -368,9 +368,9 @@ impl BlackboardStore {
         workflow_run_id: &str,
         id: &str,
     ) -> Result<Option<BlackboardItem>, BlackboardError> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {ITEM_COLUMNS} FROM blackboard_items WHERE id = ? AND workflow_run_id = ?"
-        ))
+        )))
         .bind(id)
         .bind(workflow_run_id)
         .fetch_optional(pool)
@@ -401,10 +401,10 @@ impl BlackboardStore {
         // `superseded_by` points at the current item (supersede stamps exactly one
         // old row, so the chain is linear and this terminates at the original).
         let mut cursor = anchor.id.clone();
-        while let Some(row) = sqlx::query(&format!(
+        while let Some(row) = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {ITEM_COLUMNS} FROM blackboard_items \
              WHERE workflow_run_id = ? AND superseded_by = ?"
-        ))
+        )))
         .bind(workflow_run_id)
         .bind(&cursor)
         .fetch_optional(pool)

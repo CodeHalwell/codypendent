@@ -4,12 +4,14 @@
   "properties": {
     "major": {
       "format": "uint16",
-      "minimum": 0.0,
+      "maximum": 65535,
+      "minimum": 0,
       "type": "integer"
     },
     "minor": {
       "format": "uint16",
-      "minimum": 0.0,
+      "maximum": 65535,
+      "minimum": 0,
       "type": "integer"
     }
   },

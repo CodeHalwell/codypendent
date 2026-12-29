@@ -1,9 +1,13 @@
 {
   "id": "015-explain-event-bus",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Provide architectural breakdown of event bus routing",
+  "repository_revision": "b08712870420440f5d2679f7829ea2cf360d24742f97ce4ae00da16385ab5fb9",
+  "prompt": "Provide architectural breakdown of event bus routing. Compare the named and wildcard handlers and describe their ordering. Give a read-only answer. Cite each decisive line as path:line. Explain the cause or rule.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "citation-correct",
+      "claim": "015-explain-event-bus"
+    },
     {
       "assert": "patch-scope-limit",
       "max_files": 0

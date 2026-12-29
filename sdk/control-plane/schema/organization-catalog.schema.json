@@ -37,19 +37,19 @@
         },
         "retention_days": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
           ]
         },
         "slug": {
-          "type": "string"
+          "$ref": "#/definitions/OrganizationSlug"
         }
       },
       "required": [
-        "display_name",
-        "slug"
+        "slug",
+        "display_name"
       ],
       "type": "object"
     },
@@ -57,38 +57,28 @@
       "description": "Data sensitivity classification hierarchy.",
       "oneOf": [
         {
+          "const": "public",
           "description": "Publicly shareable data.",
-          "enum": [
-            "public"
-          ],
           "type": "string"
         },
         {
+          "const": "internal",
           "description": "Internal organization data.",
-          "enum": [
-            "internal"
-          ],
           "type": "string"
         },
         {
+          "const": "confidential",
           "description": "Confidential data requiring elevated access.",
-          "enum": [
-            "confidential"
-          ],
           "type": "string"
         },
         {
+          "const": "secret",
           "description": "Highly sensitive secrets and credentials.",
-          "enum": [
-            "secret"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized classification. Treated as at least as restrictive as Secret.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -110,8 +100,7 @@
           "type": "string"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "max_classification": {
           "$ref": "#/definitions/DataClassification"
@@ -121,19 +110,19 @@
         },
         "policy_version": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "retention_days": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
           ]
         },
         "slug": {
-          "type": "string"
+          "$ref": "#/definitions/OrganizationSlug"
         },
         "updated_at": {
           "format": "date-time",
@@ -141,16 +130,25 @@
         }
       },
       "required": [
-        "created_at",
-        "display_name",
         "id",
-        "max_classification",
-        "max_publication_class",
-        "policy_version",
         "slug",
+        "display_name",
+        "max_publication_class",
+        "max_classification",
+        "policy_version",
+        "created_at",
         "updated_at"
       ],
       "type": "object"
+    },
+    "OrganizationId": {
+      "description": "Stable identity of an organization.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "OrganizationSlug": {
+      "description": "A validated URL-safe slug for organizations.",
+      "type": "string"
     },
     "OrganizationSummary": {
       "description": "Compact summary of an organization for listings.",
@@ -163,34 +161,33 @@
           "type": "string"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "max_publication_class": {
           "$ref": "#/definitions/PublicationClass"
         },
         "member_count": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "repository_count": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "slug": {
-          "type": "string"
+          "$ref": "#/definitions/OrganizationSlug"
         }
       },
       "required": [
-        "created_at",
-        "display_name",
         "id",
+        "slug",
+        "display_name",
         "max_publication_class",
         "member_count",
         "repository_count",
-        "slug"
+        "created_at"
       ],
       "type": "object"
     },
@@ -198,45 +195,33 @@
       "description": "Publication class hierarchy. Defines how far data may be synchronized or shared.",
       "oneOf": [
         {
+          "const": "private-local",
           "description": "Stays on the local machine only; never sent off-device.",
-          "enum": [
-            "private-local"
-          ],
           "type": "string"
         },
         {
+          "const": "metadata-shared",
           "description": "Bounded operational metadata only (e.g. session counts, run states). No titles/content.",
-          "enum": [
-            "metadata-shared"
-          ],
           "type": "string"
         },
         {
+          "const": "content-shared",
           "description": "Shared session and artifact titles and content summaries within the organization.",
-          "enum": [
-            "content-shared"
-          ],
           "type": "string"
         },
         {
+          "const": "organization-knowledge",
           "description": "Indexed in the shared organization knowledge graph.",
-          "enum": [
-            "organization-knowledge"
-          ],
           "type": "string"
         },
         {
+          "const": "public-marketplace",
           "description": "Signed and publishable to the public marketplace.",
-          "enum": [
-            "public-marketplace"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unknown or newer publication class. Treated as strictly local (strictest rank).",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -278,7 +263,7 @@
         },
         "retention_days": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -303,9 +288,9 @@
     }
   },
   "required": [
-    "create_request",
     "organization",
     "summary",
+    "create_request",
     "update_request"
   ],
   "title": "OrganizationCatalog",

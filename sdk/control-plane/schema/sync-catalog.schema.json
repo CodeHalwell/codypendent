@@ -1,17 +1,29 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "DaemonId": {
+      "description": "Stable identity of a paired daemon instance.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "OrganizationId": {
+      "description": "Stable identity of an organization.",
+      "format": "uuid",
+      "type": "string"
+    },
     "ProtocolVersion": {
       "description": "Control plane wire protocol version.",
       "properties": {
         "major": {
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         },
         "minor": {
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -25,48 +37,45 @@
       "description": "Publication class hierarchy. Defines how far data may be synchronized or shared.",
       "oneOf": [
         {
+          "const": "private-local",
           "description": "Stays on the local machine only; never sent off-device.",
-          "enum": [
-            "private-local"
-          ],
           "type": "string"
         },
         {
+          "const": "metadata-shared",
           "description": "Bounded operational metadata only (e.g. session counts, run states). No titles/content.",
-          "enum": [
-            "metadata-shared"
-          ],
           "type": "string"
         },
         {
+          "const": "content-shared",
           "description": "Shared session and artifact titles and content summaries within the organization.",
-          "enum": [
-            "content-shared"
-          ],
           "type": "string"
         },
         {
+          "const": "organization-knowledge",
           "description": "Indexed in the shared organization knowledge graph.",
-          "enum": [
-            "organization-knowledge"
-          ],
           "type": "string"
         },
         {
+          "const": "public-marketplace",
           "description": "Signed and publishable to the public marketplace.",
-          "enum": [
-            "public-marketplace"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unknown or newer publication class. Treated as strictly local (strictest rank).",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "RepositoryId": {
+      "description": "Stable identity of a registered repository in the control plane.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "Sha256Digest": {
+      "description": "A 64-character lowercase hexadecimal SHA-256 digest.",
+      "type": "string"
     },
     "SharedSession": {
       "description": "Shared session projection synchronized from a daemon.",
@@ -75,12 +84,10 @@
           "$ref": "#/definitions/PublicationClass"
         },
         "daemon_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/DaemonId"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/SharedSessionId"
         },
         "last_activity_at": {
           "format": "date-time",
@@ -90,15 +97,13 @@
           ]
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "remote_session_key": {
           "type": "string"
         },
         "repository_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/RepositoryId"
         },
         "started_at": {
           "format": "date-time",
@@ -127,17 +132,22 @@
         }
       },
       "required": [
-        "class",
-        "daemon_id",
         "id",
         "organization_id",
-        "remote_session_key",
         "repository_id",
-        "started_at",
+        "daemon_id",
+        "remote_session_key",
+        "class",
         "state",
+        "started_at",
         "updated_at"
       ],
       "type": "object"
+    },
+    "SharedSessionId": {
+      "description": "Stable identity of a projected shared session.",
+      "format": "uuid",
+      "type": "string"
     },
     "SharedSessionState": {
       "description": "Lifecycle state of a shared session projection.",
@@ -153,10 +163,8 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer state. Never treated as terminal or as approved.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -166,7 +174,7 @@
       "properties": {
         "latest_sequence": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "receipts": {
@@ -184,8 +192,8 @@
         }
       },
       "required": [
-        "latest_sequence",
-        "receipts"
+        "receipts",
+        "latest_sequence"
       ],
       "type": "object"
     },
@@ -207,9 +215,9 @@
         }
       },
       "required": [
-        "cursor",
         "pairing_id",
         "stream",
+        "cursor",
         "updated_at"
       ],
       "type": "object"
@@ -234,20 +242,23 @@
           "description": "Serialized payload already redacted to `class`."
         },
         "payload_hash": {
-          "type": "string"
+          "$ref": "#/definitions/Sha256Digest"
         },
         "repository_id": {
-          "description": "Repository this delta is scoped to, when the delta kind is repository-scoped. The control plane never trusts this value beyond selecting a projection target: the effective organization always comes from the authenticated daemon row.",
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RepositoryId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Repository this delta is scoped to, when the delta kind is repository-scoped.\nThe control plane never trusts this value beyond selecting a projection target:\nthe effective organization always comes from the authenticated daemon row."
         },
         "sequence": {
           "description": "Monotonic sequence number per paired daemon instance.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "subject_id": {
@@ -255,14 +266,14 @@
         }
       },
       "required": [
-        "class",
-        "created_at",
         "id",
-        "kind",
-        "payload",
-        "payload_hash",
         "sequence",
-        "subject_id"
+        "kind",
+        "subject_id",
+        "payload",
+        "class",
+        "payload_hash",
+        "created_at"
       ],
       "type": "object"
     },
@@ -283,10 +294,8 @@
           "type": "string"
         },
         {
-          "description": "Unrecognized or newer delta kind. Receivers must reject the delta rather than guess at a projection (fail closed).",
-          "enum": [
-            "unknown"
-          ],
+          "const": "unknown",
+          "description": "Unrecognized or newer delta kind. Receivers must reject the delta rather than\nguess at a projection (fail closed).",
           "type": "string"
         }
       ]
@@ -295,8 +304,7 @@
       "description": "Outbound batch synchronization envelope sent by a daemon to the control plane.",
       "properties": {
         "daemon_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/DaemonId"
         },
         "deltas": {
           "items": {
@@ -305,8 +313,7 @@
           "type": "array"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "protocol_version": {
           "$ref": "#/definitions/ProtocolVersion"
@@ -317,11 +324,11 @@
         }
       },
       "required": [
-        "daemon_id",
-        "deltas",
-        "organization_id",
         "protocol_version",
-        "sent_at"
+        "daemon_id",
+        "organization_id",
+        "sent_at",
+        "deltas"
       ],
       "type": "object"
     },
@@ -338,15 +345,14 @@
               "$ref": "#/definitions/PublicationClass"
             }
           ],
-          "description": "The class the control plane actually stored, after intersecting the requested class with the daemon's pairing ceiling. May be narrower than the class the daemon sent."
+          "description": "The class the control plane actually stored, after intersecting the requested class\nwith the daemon's pairing ceiling. May be narrower than the class the daemon sent."
         },
         "daemon_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/DaemonId"
         },
         "daemon_sequence": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "delta_kind": {
@@ -358,23 +364,27 @@
           "type": "boolean"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/SyncReceiptId"
         },
         "payload_hash": {
-          "type": "string"
+          "$ref": "#/definitions/Sha256Digest"
         }
       },
       "required": [
-        "accepted_at",
-        "class",
+        "id",
         "daemon_id",
         "daemon_sequence",
         "delta_kind",
-        "id",
-        "payload_hash"
+        "payload_hash",
+        "class",
+        "accepted_at"
       ],
       "type": "object"
+    },
+    "SyncReceiptId": {
+      "description": "Stable identity of a synchronization delta receipt.",
+      "format": "uuid",
+      "type": "string"
     },
     "SyncRejection": {
       "description": "Explicit rejection of a delta during batch synchronization.",
@@ -387,14 +397,14 @@
         },
         "sequence": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
+        "sequence",
         "code",
-        "reason",
-        "sequence"
+        "reason"
       ],
       "type": "object"
     },
@@ -413,12 +423,10 @@
           "type": "string"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/TombstoneId"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "reason": {
           "$ref": "#/definitions/TombstoneReason"
@@ -431,14 +439,19 @@
         }
       },
       "required": [
-        "created_at",
         "id",
         "organization_id",
-        "reason",
+        "subject_kind",
         "subject_key",
-        "subject_kind"
+        "reason",
+        "created_at"
       ],
       "type": "object"
+    },
+    "TombstoneId": {
+      "description": "Stable identity of a tombstone record.",
+      "format": "uuid",
+      "type": "string"
     },
     "TombstoneReason": {
       "description": "Reason for a durable tombstone.",
@@ -452,10 +465,8 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer reason. Treated as a full deletion (most restrictive outcome).",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -497,17 +508,17 @@
     }
   },
   "required": [
-    "batch_response",
-    "cursor",
+    "envelope",
     "delta",
     "delta_kind",
-    "envelope",
     "receipt",
+    "batch_response",
     "rejection",
+    "tombstone",
+    "tombstone_reason",
     "shared_session",
     "shared_session_state",
-    "tombstone",
-    "tombstone_reason"
+    "cursor"
   ],
   "title": "SyncCatalog",
   "type": "object"

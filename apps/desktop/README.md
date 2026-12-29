@@ -1,9 +1,8 @@
 # Codypendent desktop
 
 The graphical client for `codypendentd`: a Tauri shell around a React app.
-The shell's Rust side owns the daemon socket and the local configuration files;
-the webview is a projection of daemon state and never touches the filesystem or
-the network itself. The terminal client (`codypendent`) and this app attach to
+The shell's Rust side owns the daemon socket, local configuration, repository
+access and the interactive terminal. Browser previews run in a sandboxed frame. The terminal client (`codypendent`) and this app attach to
 the same daemon, so a session started in one is live in the other.
 
 ## First launch
@@ -26,6 +25,412 @@ the same daemon, so a session started in one is live in the other.
 The sidebar footer shows which daemon you are attached to (`daemon 0.14.0 ·
 protocol 1.4 · desktop 0.14.0`) and calls out a version mismatch, which is the
 usual sign of a daemon left running across an upgrade.
+
+## Work beside chat
+
+The desktop opens in **Workbench**. Choose **Chat** from the layout menu
+or the command palette for a wider conversation with a persistent sidebar. Both use the same chat,
+model controls, approvals, repository, tools and extensions. The menu at the
+top left opens the conversation history and all workspace destinations.
+Cmd+K or Ctrl+K opens the command palette. Cmd+Shift+P and Ctrl+Shift+P
+also work. Use the appearance control for Light, Dark or System. Both layout
+and appearance are saved locally.
+
+**Midnight** is the default icon. Open **Appearance → App icon…** or
+**Mods → Appearance → App icon**, or search for **Choose app icon** in
+the command palette. Pick any of the eight Terminal Cat colours or the
+original Fold logo. The choice is saved on this device across layouts,
+themes and restarts. **Restore Midnight** returns to the default.
+On macOS the Dock follows your choice while Codypendent is open. Finder
+and other desktop launchers keep Midnight.
+
+In Workbench, the toolbar is on the left. The agent sits to the right of
+the editor and can dock below it. Drag a divider or focus it and press the
+arrow keys to resize the agent or terminal. Use the header buttons to hide,
+restore or expand a pane. Narrow windows stack the panes automatically.
+Chat keeps the right-hand toolbar and a single docked tool. Both layouts
+share the Workbench palette, typography and message styling. A saved Classic
+preference reopens in Chat. To keep the conversation on a second screen,
+choose **Open Chat in separate window** in the Agent or Chat header.
+The companion follows the active conversation and can send text to the main
+draft for review. Send messages and handle approvals in the main window.
+Switching layouts keeps repository shells running and stops sharing their
+output. If the TUI is open, Codypendent asks before closing it.
+
+Use **Developer tools** in the top bar or the command palette to open
+tools that are hidden from the toolbar. Pin favourites in **Mods**. Drag
+a toolbar icon onto another icon to reorder the tools. Drag the Agent
+heading to dock it on the right or below. Choose **Open separate window**
+in Browser, Project search or Changes to use a second screen. Search
+results open in the main editor and browser requests return to the draft.
+Use the main Changes and Project search panels to edit the checkout.
+
+- **Files** opens a tab for each selected file in Workbench. The explorer
+  shows Git status, symbols under Outline and recently opened files under
+  Timeline. Select code and choose **Ask agent** to add the file name, line
+  range and quoted selection to the chat draft. You can edit it before sending.
+  Choose **Edit file**, then save or cancel. Edits require a complete preview
+  (up to 512 KiB). A change on disk blocks a stale save. Finish editing or
+  explicitly discard the draft before closing the file or changing repositories.
+- **Quick Open** in Workbench (Cmd+P or Ctrl+P) finds paths by typing
+  part of the file name. Try `src/main.rs:32:4` for a line and column, or
+  `:32` for the current file. Enter `@` or use Cmd+Shift+O or Ctrl+Shift+O
+  to search the outline. Enter `>` for commands.
+- **Bookmarks** mark line numbers in the primary editor. Use the bookmark
+  button or F11 to toggle one. Select it in Explorer or use Shift+F11 and
+  Alt+F11 to move between marks. Bookmarks stay local to each checkout.
+- **Editor actions** opens with F1 inside the editor. Enable the advanced
+  editor there for multi-cursor selection, folding and bracket navigation.
+  Choose **Edit file** to move, duplicate, sort or comment lines. Save as usual.
+- **Project search** opens with Cmd+Shift+F or Ctrl+Shift+F. Search for
+  text or a regular expression, optionally matching case. Include or exclude
+  files with comma-separated globs such as `*.ts, *.tsx` or `**/tests/**`.
+  Choose a match to open its line. **Show replacement** supports `$1` and
+  named captures in regex mode. Preview the replacements, clear the ticks
+  for files to keep, then confirm. **Undo last replacement** is available
+  in the same search panel. Both operations check for intervening edits.
+  The search skips ignored files, links, binary files and files over 512 KiB.
+  Partial results require a narrower search before replacing.
+- **Changes** separates staged, unstaged and untracked files. Review patches
+  inline or side by side. Stage or unstage a file or an individual hunk
+  in a modified file. **Revise hunk** prepares an editable request for the
+  agent. Discarding a hunk or reverting a file requires confirmation and
+  keeps staged changes. **Branches** shows a graph of up to 80 commits.
+  Create a local branch from HEAD, switch in a clean checkout, or confirm
+  deletion of a local branch already merged into HEAD.
+- **Codypendent TUI** starts the bundled interactive CLI in the selected
+  repository. Click **TUI** in the Workbench status bar, choose it from the
+  toolbar or command palette in either layout, or press **Ctrl+Shift+backtick**.
+  Start typing as soon as the TUI opens. Use **/** for commands, **@** for files,
+  **Shift+Tab** for modes, **/model** to pick a model, **/resume** to reopen
+  a session or **?** for help. **Ctrl+P** opens commands mid-draft. The TUI
+  uses the desktop daemon and resumes its own last session for this checkout.
+  **Chat → TUI** offers to restart the TUI on the attached
+  chat. This loses unsent TUI input. Running jobs continue. **TUI → Chat** opens the TUI's actual session, even after switching inside
+  the TUI. Changing desktop chats alone leaves the TUI on its own session.
+  It opens in the current light or dark appearance. Use `/theme` inside a
+  running TUI to switch colours. Choose **Expand panel** for extra space.
+  In Workbench, **Hide TUI** keeps the client running. **End TUI** closes
+  only that client. Changing layout or repository closes the TUI client.
+  The agent can never control the TUI through desktop terminal sharing.
+- **Terminal** opens a shell in the checkout with Ctrl+backtick. Use the
+  plus to add a tab, the pencil to rename it and the split button to start
+  a second shell alongside it. The down arrow hides the dock. Reopening
+  Terminal after a layout or project switch reattaches the same shells and
+  scrollback for that checkout. Closing the dock ends its shells. Reloading
+  or quitting the app ends all shells. Output and Problems show chat activity.
+  **Share with agent** lets an attached Build session read new output from
+  one shell and request commands or interrupts. Confirm or decline each
+  input. Switching chats, changing shell tabs or leaving the checkout revokes
+  sharing. Shared commands run as you, outside the agent's worktree.
+- **Debugger** opens from the command palette. Enter a repository-relative
+  Python or Node.js entry file and click line numbers to set breakpoints.
+  Choose **Debug** and confirm execution. Continue or step over, into or out
+  of a function. Select a stack frame to inspect its local variables, open
+  the matching source line or use **Ask about stack** to draft a request
+  with file locations. Logs and variable values stay out of the draft.
+  Set a condition next to a breakpoint to pause only when it matches.
+  Add up to 20 watches to inspect on each pause. Expressions support
+  primitive locals, JSON literals and a single comparison or arithmetic
+  operation. Function calls and arbitrary code are unavailable.
+- **Test explorer** finds common named tests without executing the project.
+  Use the command palette, filter by file or name and expand a file to choose
+  one test. Python supports unittest and pytest. JavaScript supports Node's
+  test runner and a project-local Vitest. Use **Run file** for dynamic cases.
+  Cargo runs individually named Rust tests offline and refuses ambiguous
+  names. **Coverage** is optional. Vitest needs its coverage provider and
+  Cargo needs cargo-llvm-cov. **Ask agent to fix** drafts a request to
+  reproduce the failure using the test and file name.
+
+  Debugging and tests execute saved project code as your user after explicit
+  confirmation. Use trusted checkouts. Install the appropriate runtimes and
+  project dependencies first. The app uses the bundled Node runtime when
+  available and looks for Python 3 and Cargo outside the project directory.
+  Use **Stop** to end a process. A repository change ends active test and
+  debug processes.
+- **Browser** opens local development servers and HTTPS sites. On macOS
+  each preview uses a private WebKit view with its own navigation history.
+  Other platforms use an embedded preview that some sites block.
+  When an inspection is running, the live view shows the agent's actual page.
+  On a local site, choose **Point and fix → Capture baseline**. Select a
+  screenshot element or use the menu to see its selector and possible
+  source locations. Describe the change and choose **Add fix to draft**.
+  Review the draft before sending. In an attached chat you can include the
+  chosen screenshot through a single-use reference that expires in ten
+  minutes. The agent requests it through the usual browser approval.
+  **Compare after next run** takes three new pictures. Choose **Capture
+  after** to repeat this once the server is serving the changed files.
+  The captures use separate, fresh profiles at desktop, tablet and phone
+  widths. They do not carry over cookies from the preview.
+- **Pinned context** attaches snapshots to messages and queued prompts.
+  Choose a file, preview a folder, pin a directory listing, quote a recent
+  conversation message or paste documentation under **Notes**. Folder
+  previews sample up to eight small source or documentation files. Edit
+  the preview and choose **Pin to chat**. Check the exact text and the
+  estimated token count before sending. Pins share a 32 KiB budget and
+  clear on a chat or project switch. They do not track later edits.
+- **Agents** launches two to four independent Build sessions. Choose each
+  model and objective, then watch progress, answer questions, decide approvals
+  and stop individual jobs or the whole batch. Each job uses a separate Git
+  worktree based on committed content. Open a session for the transcript.
+  When patches are ready and the batch has finished, open
+  **Merge manager**. Choose the patches and **Preview merge**. The preview
+  starts from HEAD in a temporary checkout. For conflicts, keep the previous
+  version, take the incoming version or edit the file and remove the conflict
+  markers. Review the combined patch and choose **Run tests**. Tests execute
+  locally in a temporary copy of the tracked files with a two-minute limit.
+  Use trusted code and a test command whose dependencies are available.
+  The app does not install dependencies. A passing test enables **Apply tested
+  patch** for that exact revision. Confirm to apply the changes to a clean
+  checkout as unstaged edits. The app leaves the Git index and history alone.
+  **Test HEAD and patch** runs the same test in two separate temporary
+  copies so you can spot existing failures. **Prepare repair draft** lets
+  you choose which details to include before sending. Preview the repair
+  and retest it before applying. Checkpoint history records up to 24
+  applications or 4 MiB of metadata. Restore selected unchanged files from
+  the active checkpoint. Earlier entries remain available for inspection.
+- **Mods** saves accents, typography, toolbar order and panel dimensions.
+  Exchange layouts using Export JSON and Apply mod. Use the Extensions section
+  for panels and commands, or Manage plugins for the existing runtime plugins.
+  Under **Workspaces**, start with Coding, Review, Debugging or Agents,
+  or save the current layout by name. The eight Terminal Cat themes work
+  in light and dark mode. They leave the chosen app icon alone.
+- **Developer tools → Updates** shows the running and installed build fingerprints.
+  Use **Check for updates** to read the latest release with the GitHub CLI.
+  Review the release notes and confirm before installing. The app retains
+  a rollback copy after a successful swap. Quit and reopen to use a changed
+  installation. In-place updates require the Apple silicon app in Applications
+  or the installed Linux x86_64 AppImage. A published release may predate
+  features in a local build.
+
+### Search and organise a workspace
+
+- **Search Everywhere** opens with two taps of Shift in either layout.
+  Tab or Shift+Tab moves between All, Files, Classes, Symbols, Actions and Code.
+  Use the arrows and Enter to open a result. File paths accept a line
+  and column. Class and symbol results use a bounded scan of common
+  source declarations. The panel reports skipped files and partial indexes.
+- **Code** searches by intent, symbol or a call chain such as
+  `workspace_discover -> local_model`. Narrow the scope with a relative
+  path. **Impact map** lets you follow callers, calls and possible tests.
+  Local semantic search and disk caching are independent opt-ins. Including
+  unsaved edits disables both and keeps results out of chat.
+  See [the discovery guide](../../docs/cli-and-tui-user-guide.md) for limits.
+- **Add folder to workspace** in Explorer links up to eight more Git
+  checkouts to this project. Switch folders to edit their files. Each
+  has its own tabs. Removing a link leaves the directory on disk.
+  Agent runs, project tasks, dependencies, databases, Git changes and
+  language servers stay attached to the primary checkout.
+- **Inline Git blame** shows the author, date, summary and abbreviated
+  commit for the current line of a saved file. **Local history** compares
+  previous versions with the opened file. Restore into a draft, then
+  review and save. History keeps the previous text of successful editor
+  saves in memory, up to 24 revisions per file and 32 MiB across the
+  app. It clears on quit.
+- **Customise shortcuts** records extra keyboard bindings for panels,
+  navigation and layout commands. Use Cmd or Ctrl, Alt or Shift and a
+  letter or number. Esc cancels recording. Reset removes a binding.
+- **Extension marketplace** is an offline catalogue of eight bundled
+  Codypendent extensions. Inspect the panels, command templates or
+  colour palettes before installing. Disable or remove them here.
+  The **Installed** filter also lists your own local extensions.
+
+### Run and inspect a project
+
+Open these panels from **Developer tools** or Cmd+K in either layout.
+
+- **Run and build** discovers package scripts, Make targets and build
+  tasks in supported projects. Save named configurations with a program,
+  arguments and relative working directory. Review the command before
+  starting it. Keep secrets out of saved arguments, which live in local
+  storage. Tasks time out after five minutes.
+- **Dependencies** lists declared packages in JavaScript, Rust and Python
+  manifests. Choose the manifest and review commands for npm, pnpm, Yarn,
+  Cargo or uv. Edit requirements.txt in the editor to change individual
+  requirements.
+- **Docker and SSH** opens a private terminal for an SSH host or a
+  container. A development container uses an existing local image with
+  the checkout mounted at /workspace. Review write access and loopback
+  ports before launching. **Import devcontainer.json** accepts the image
+  and up to eight numeric forwardPorts from 1024 to 65535. Imports default
+  to a read-only checkout and ignore lifecycle commands, features and
+  environment settings. SSH sessions leave the editor on local files.
+- **Debugger** accepts conditional breakpoints in the entry script and
+  imported project files for Python and Node. Inspect watches on pause.
+- **Database explorer** opens a read-only snapshot of a project SQLite
+  database up to 64 MiB. Close writers and checkpoint active journals
+  first. Browse schema definitions or preview a table. Scratch runs
+  create a fresh in-memory database for each script.
+- **REST client** sends HTTPS requests or local HTTP requests. Enter a
+  method, URL, headers and optional body. Use Cmd+Enter or Ctrl+Enter
+  to send. Inspect response headers, formatted JSON, status, duration
+  and the first 1 MiB of the response. Clear all resets the request.
+
+### Edit with language servers
+
+The file tree, editor tabs and Git changes use local Material Icon Theme
+logos in both appearances. The Workbench editor supports **Cmd+F** to
+find text in the current file and **Cmd+G** to jump to a line or
+`line:column`. Use Ctrl on Windows and Linux.
+
+Choose **Editor tools → Advanced editor** for folding, bracket matching,
+multiple selections and split editing. Use Cmd+D or Ctrl+D to select the
+next match. The split can show a second view of the same draft or another
+open tab. Enable the minimap, minimap characters, sticky scroll and Vim
+keybindings separately. Sticky scroll keeps enclosing scopes visible.
+
+**AI completion** (Option+backslash), **Inline edit** (Cmd+I) and the
+diagnostic fix panel can request a suggestion from a configured local
+model. Add a keyless OpenAI-compatible model with an HTTP loopback /v1
+endpoint in Models, then choose the model and request a suggestion.
+Tab accepts a completion and Esc dismisses it. Review edits before
+applying. Choosing a diagnostic to send to the agent prepares a draft.
+
+For an inline edit, select code and press Cmd+I or Ctrl+Shift+I. Describe
+the change, review the chat draft and send it. Use **Preview inline edit**
+on the response to inspect the diff, then **Apply to draft**. Saving the
+file is a separate step. Cross-file language server edits show a combined
+preview and require confirmation. **Undo project edit** checks for changes
+on disk first.
+
+Open a file in a trusted project and choose **LSP → Enable for workspace**
+beside the editor tabs. Language servers can run project tools. Access
+ends when you leave the workspace or choose **Turn off for workspace**.
+The editor connects one server at a time for the active file, including
+unsaved edits. Truncated previews above 512 KiB stay read-only.
+
+| Action | Shortcut or location |
+| --- | --- |
+| Request suggestions while editing | Ctrl+Space, then Enter or Tab to accept and Esc to dismiss |
+| Inspect a symbol | Hover or Ctrl+I |
+| Go to definition | F12 or Cmd+click (Ctrl+click on Windows and Linux) |
+| Find references | Shift+F12 |
+| Rename symbol with preview | F2 |
+| Refactor selection and review available changes | Cmd+Shift+R or Ctrl+Shift+R |
+| Extract a constant from a supported JavaScript or TypeScript return value or initialiser | Refactor selection |
+| Review language-server fixes for a document | Editor tools → Fix all in file |
+| Quick fixes and imports | Cmd+. or Ctrl+. |
+| Format document | Shift+Option+F or Shift+Alt+F |
+| Navigate symbols | Outline in the explorer |
+| See diagnostics | Editor gutter and Problems beside the terminal |
+
+The app bundles Pyright for Python, TypeScript and JavaScript support,
+HTML, CSS, JSON, YAML, Bash, Dockerfile, GraphQL, Tailwind CSS and ESLint.
+Apple silicon releases also bundle Rust Analyzer, gopls and Marksman for
+Rust, Go and Markdown. Install the Rust and Go toolchains for full project
+analysis. The editor also searches the local Neovim Mason installation.
+Features depend on the server and project configuration. Search the LSP
+menu for other languages. Missing servers show install hints. After
+installing one locally, refresh the list and select it for a matching file.
+
+For another stdio server, open **LSP → Connect another server** to see
+the user-level `language-servers.json` path. Use an absolute executable
+path outside the repository and refresh the list after saving.
+
+```json
+{
+  "servers": [{
+    "id": "my-lsp",
+    "name": "Example",
+    "command": "/absolute/path/to/server",
+    "args": ["--stdio"],
+    "languages": { "custom": [".xyz", "Customfile"] },
+    "initializationOptions": {}
+  }]
+}
+```
+
+For local development, run `python3 scripts/prepare-language-servers.py --dev`
+from `apps/desktop` to prepare the pinned server packages. These include a
+separate TypeScript 6 runtime for `tsserver.js`. The desktop build uses
+TypeScript 7.
+
+When packaging an Apple silicon app, `scripts/apple-release.py stage` adds
+the servers pinned in `language-servers/native-macos-arm64.json`. To package
+offline, pass `--native-servers DIR` with the same pinned executables in
+`DIR/bin/` and the licence files in `DIR/licenses/<command>/`.
+
+### Install a workbench extension
+
+In **Mods**, use **Build extension** to compose a slash command, a panel
+with a project checklist or a theme with separate light and dark accents.
+Preview the result before installation. Editing a disabled extension leaves
+it disabled. Check shortcut conflicts before enabling it again.
+
+For a worked example, choose **Review desk example**, inspect its manifest, then click
+**Install extension**. Try the new panel and its repository-specific checklist.
+Choose its theme in Mods. Type `/review:check src` in chat and press Enter to
+prepare an editable review prompt. Press Enter again to send. The command
+palette lists enabled panels and slash commands. Edit JSON to change the
+shortcuts, replace the extension to save, or disable or uninstall it.
+
+**Add extension** accepts a local JSON file or pasted JSON. The example below
+adds a panel, a theme with light and dark accents, and two commands.
+
+```json
+{
+  "version": 1,
+  "id": "qa",
+  "title": "Quality checks",
+  "description": "Review and verify a change",
+  "theme": { "light": "#245c73", "dark": "#92d5ed" },
+  "panel": {
+    "title": "Checks",
+    "description": "Before review",
+    "checklist": ["Inspect staged hunks", "Try a failing input"]
+  },
+  "commands": [
+    { "name": "files", "title": "Browse files", "pane": "files", "shortcut": "Ctrl+Shift+F" },
+    { "name": "test", "title": "Draft test request", "prompt": "Suggest edge cases for $ARGUMENTS" }
+  ]
+}
+```
+
+Use `/qa:files` or `/qa:test path/to/file`. Each action opens one built-in pane
+or drafts a prompt. No mod can run arbitrary JavaScript or send the draft.
+IDs and command names start with a lowercase letter and can include digits and
+hyphens. Shortcut keys use Ctrl+Shift and one letter or digit. Each mod can
+include up to 16 commands. Duplicate shortcuts are rejected.
+
+### Let the agent check a local site
+
+For responsive checks, request a fresh `browser.inspect` call for each
+`viewport` of `desktop` (1440 × 900), `tablet` (820 × 1180) and `phone`
+(390 × 844). A saved Point and Fix reference uses the original image.
+It requires the same chat and URL, `screenshot: true` and no steps or
+viewport.
+
+In Browser, open a local URL and click **Ask agent** to add it to the chat
+draft. Select **Build** mode before sending. The agent can also use
+`browser.inspect` from the TUI. It opens a fresh, isolated Chromium session on
+the daemon machine. It does not share the contents, cookies or login of the
+preview frame. Use a development server with test data.
+
+Open Browser while the agent is working to see live screenshots, the DOM,
+console messages and network activity. **Take over** pauses the agent so you
+can interact directly with the page. Resume the agent when ready or stop the
+inspection. Use the camera button to save a frame. An approved request with
+`screenshot: true` also captures a final image for the agent. The screenshot
+can include visible page data. Use a local fixture with synthetic content.
+
+Chrome or Chromium and the bundled Node runtime are required. For a custom
+Chrome location, set `CODYPENDENT_BROWSER_PATH` to the absolute executable
+path for the daemon. Allow the exact host and port in the user configuration
+directory's `policy.toml` (under `CODYPENDENT_CONFIG_DIR` when set). Merge
+the entry into any existing network list. This permission applies to network
+tools generally. Repository policy can further restrict it.
+
+```toml
+[network]
+allow = ["127.0.0.1:5173"]
+```
+
+For example, ask the agent to open `http://127.0.0.1:5173`, fill the name
+field with Ada, click Save and read the confirmation. Review the URL and
+steps before approving. The tool accepts up to 16 ordered `fill`, `click`,
+`wait`, `dom` and `text` steps using CSS selectors. It returns a bounded page
+snapshot and requested text. Keep all steps on the same origin. Never put
+credentials into prompts, URLs or tool arguments.
 
 ## Native workspace integration
 
@@ -213,18 +618,11 @@ and the app honours `prefers-reduced-motion`.
 
 ## Theme
 
-Colours are semantic tokens in `src/theme.css` (`--cody-bg`, `--cody-text`,
-`--cody-accent`, `--cody-danger`, …), following the terminal client's theme
-groups. The dark palette is the default; a light palette follows the OS
-preference (`prefers-color-scheme: light`) or an explicit `data-theme="light"`
-on the document root.
-
-Components reference tokens only, never a colour literal: text on a solid
-accent or status button is `--cody-on-accent`, tinted panels pair a `*-bg`
-token with its text token (`--cody-warning-bg` with `--cody-warning`), and
-`test/theme-tokens.test.ts` fails the build if a hex literal returns or a
-component uses a token that one of the palettes does not define. To add a
-colour, add the token to all three blocks in `theme.css`.
+Both layouts use the palette in `theme.css` and the component styles in
+`desktop-workbench.css` and `agent-pane.css`. The editor, agent and terminal follow
+the same appearance. The terminal resolves the current colours for its
+canvas when appearance changes. An extension can supply separate light and
+dark accents and canvas colours. See the [Review desk example](src/components/workbench/review-desk.json).
 
 ## Development
 
@@ -275,6 +673,42 @@ For direct Cargo builds, first run
 `python3 scripts/prepare-monty-runtime.py --output ../../target/debug` from this
 directory. `npm run tauri:build` prepares the release worker and Tauri sidecar;
 Apple staging verifies and signs the bundled worker with the other app binaries.
+
+### Local macOS reinstalls
+
+For local rebuilds of a self-contained `/Applications/Codypendent.app`, keep the
+same Keychain identity and bundle ID so macOS can recognise the app across
+updates. The private key stays in Keychain. This workflow is separate from
+the Developer ID release and notarisation pipeline.
+
+On a Mac with an existing ad hoc installation, choose a dedicated self-signed
+Code Signing identity in Keychain Access. Find its full certificate fingerprint
+with `security find-identity -p codesigning`. Quit the app and TUI, check
+`codypendent daemon status --json` for active work and stop the idle daemon
+with `codypendent daemon stop`. From `apps/desktop`, run
+`npm run install:macos -- --adopt <fingerprint>` once. Then grant Screen
+Recording to the [new identity](../../docs/portable-workflows.md). The installer
+stores only the public fingerprint in
+`~/Library/Application Support/Codypendent Signing/identity.sha1`.
+
+For subsequent installs, close the same processes and use one of these commands
+from `apps/desktop`. Only install trusted local build outputs.
+
+```sh
+# Build the frontend and desktop, keeping the installed CLI and runtime.
+npm run install:macos -- --build
+# Or install already built binaries. Either flag can be used on its own.
+npm run install:macos -- --desktop /path/to/codypendent-desktop --cli /path/to/codypendent
+# Or replace all resources and helpers with a complete, locally staged bundle.
+npm run install:macos -- --bundle /path/to/Codypendent.app
+```
+
+The installer checks the installed identity, verifies the staged runtime,
+signs the outer bundle, and checks the signature and designated requirement
+before and after the atomic swap. It refuses to substitute a different key.
+It retains the old app under `~/Library/Application Support/Codypendent Backups`
+and rolls back a failed final check. Run `npm run install:macos -- --check`
+to verify the current identity without reinstalling.
 
 ## Knowledge surfaces
 

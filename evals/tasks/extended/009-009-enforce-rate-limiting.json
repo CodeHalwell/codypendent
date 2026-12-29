@@ -1,15 +1,19 @@
 {
   "id": "009-enforce-rate-limiting",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Ensure rate limiter handles token exhaustion without panic",
+  "repository_revision": "6838146b52493bc1a11f3e54b04e55cb36c89ca7deb42a1afa07b12e7ba7517c",
+  "prompt": "Ensure rate limiter handles token exhaustion without panic. Return (allowed, remaining). Never decrement an exhausted bucket below zero.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
-      "assert": "file-changed",
-      "path": "src/lib.rs"
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

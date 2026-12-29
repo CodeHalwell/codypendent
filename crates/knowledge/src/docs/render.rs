@@ -373,6 +373,28 @@ pub async fn pending_pull_request_publications(
         .collect()
 }
 
+/// Mark only the publication whose persisted GitHub URL was polled.
+/// A system-scope document may be published to PR #1 in several projects.
+pub async fn record_publication_merge(
+    pool: &SqlitePool,
+    publication: &Publication,
+    merged_at: Option<&str>,
+    merge_commit_sha: Option<&str>,
+) -> Result<u64, DocStoreError> {
+    let result = sqlx::query(
+        "UPDATE document_publications SET pr_merged = 1, pr_merged_at = ?, pr_merge_commit_sha = ?
+         WHERE id = ? AND document_id = ? AND pr_url = ? AND pr_merged = 0",
+    )
+    .bind(merged_at)
+    .bind(merge_commit_sha)
+    .bind(&publication.id)
+    .bind(publication.document_id.to_string())
+    .bind(&publication.pr_url)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// Reflect a polled GitHub merge status back onto every publication row that
 /// opened `pr_number` for `document_id` — the read-back half of F9 that
 /// `open_documentation_pr` alone could never provide (opening a PR and it

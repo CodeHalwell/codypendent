@@ -114,6 +114,15 @@ impl BundledEmbedder {
         })
     }
 
+    pub async fn wait_until_ready(&self) -> Result<(), EmbedError> {
+        let mut ready = self.ready.clone();
+        ready
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| EmbedError("Bundled embedding service stopped".into()))?;
+        Ok(())
+    }
+
     fn client(&self) -> Result<Arc<HttpEmbedder>, EmbedError> {
         self.ready
             .borrow()

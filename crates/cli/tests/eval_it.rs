@@ -15,10 +15,9 @@ use std::time::Duration;
 use codypendent_cli::connection::Connection;
 use codypendent_eval::{Assertion, EvalCase};
 use codypendent_protocol::{
-    read_envelope, write_envelope, Actor, ApprovalDecision, ApprovalId, BudgetDimension,
-    CommandBody, DaemonInstanceId, Envelope, EventBody, ModelId, Payload, ProposedAction, Risk,
-    RiskLevel, RunDisposition, RunId, ServerHello, SessionEvent, SessionId, ToolOutcome,
-    PROTOCOL_V1,
+    read_envelope, write_envelope, Actor, ApprovalDecision, ApprovalId, CommandBody,
+    DaemonInstanceId, Envelope, EventBody, ModelId, Payload, ProposedAction, Risk, RiskLevel,
+    RunDisposition, RunId, ServerHello, SessionEvent, SessionId, ToolOutcome, PROTOCOL_V1,
 };
 use tokio::net::{UnixListener, UnixStream};
 
@@ -163,7 +162,7 @@ async fn mock_daemon(
     fix: bool,
     events: Vec<SessionEvent>,
     expected_model: Option<ModelId>,
-) {
+) -> (UnixStream, RunId) {
     let hello = read_envelope(&mut stream).await.unwrap().unwrap();
     assert!(matches!(hello.payload, Payload::ClientHello(_)));
     write_envelope(
@@ -299,12 +298,20 @@ async fn mock_daemon(
             .unwrap();
         }
     }
+    (stream, run_id)
 }
 
 /// Substitute `run_id` into an `EventBody`'s run-scoped variants (the test
 /// builds its scripted sequence before the mock daemon mints the real id).
 fn retarget(body: EventBody, run_id: RunId) -> EventBody {
     match body {
+        EventBody::RunStarted {
+            objective, mode, ..
+        } => EventBody::RunStarted {
+            run_id,
+            objective,
+            mode,
+        },
         EventBody::RunStateChanged { state, .. } => EventBody::RunStateChanged { run_id, state },
         EventBody::RunCompleted {
             disposition,
@@ -337,6 +344,19 @@ fn retarget(body: EventBody, run_id: RunId) -> EventBody {
             tool,
             outcome,
             artifact,
+        },
+        EventBody::RunUsage {
+            prompt_tokens,
+            completion_tokens,
+            cost_micros,
+            coverage,
+            ..
+        } => EventBody::RunUsage {
+            run_id,
+            prompt_tokens,
+            completion_tokens,
+            cost_micros,
+            coverage,
         },
         other => other,
     }
@@ -402,11 +422,16 @@ async fn drive(
         approval_resolved(4, approval_id, ApprovalDecision::Approve),
         event(
             5,
-            EventBody::BudgetWarning {
-                run_id: RunId::new(), // retargeted
-                dimension: BudgetDimension::Cost,
-                used: 12,
-                limit: 100,
+            EventBody::RunUsage {
+                run_id: RunId::new(),
+                prompt_tokens: None,
+                completion_tokens: None,
+                cost_micros: Some(120_000),
+                coverage: Some(codypendent_protocol::UsageCoverage {
+                    requests: 1,
+                    cost_requests: 1,
+                    ..Default::default()
+                }),
             },
         ),
         event(
@@ -571,6 +596,165 @@ fn run_completed(sequence: u64) -> SessionEvent {
             chronicle: artifact_ref(),
         },
     )
+}
+
+/// Keep the socket open after the last scripted event so a stream failure
+/// must cancel the exact accepted run before the case returns.
+async fn observe_failure_and_cancel(scripted: Vec<SessionEvent>, deadline_ms: u64) -> String {
+    let (socket, listener) = MockSocket::bind();
+    let repo = tempfile::tempdir().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut stream, run_id) =
+            mock_daemon(stream, SessionId::new(), false, scripted, None).await;
+        let cancel = read_envelope(&mut stream)
+            .await
+            .unwrap()
+            .expect("CancelRun");
+        assert!(matches!(
+            expect_command(&cancel).body,
+            CommandBody::CancelRun { run_id: actual } if actual == run_id
+        ));
+        write_envelope(
+            &mut stream,
+            &Envelope::reply_to(
+                &cancel,
+                Payload::CommandAccepted {
+                    command_id: command_id_of(&cancel),
+                    sequence: None,
+                    created_run: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    });
+    let mut conn = Connection::connect(&socket.path).await.unwrap();
+    let mut fixture = case(&"0".repeat(40));
+    fixture.maximum_duration_ms = Some(deadline_ms);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let result =
+            codypendent_cli::eval::run_case_over_connection(&mut conn, &fixture, repo.path(), None)
+                .await;
+        let error = result.expect_err("an incomplete run must never reach scoring");
+        server
+            .await
+            .expect("daemon observed the matching CancelRun");
+        error.to_string()
+    })
+    .await
+    .expect("the case must not wait indefinitely")
+}
+
+fn state_completed(sequence: u64) -> SessionEvent {
+    event(
+        sequence,
+        EventBody::RunStateChanged {
+            run_id: RunId::new(),
+            state: codypendent_protocol::RunState::Completed,
+        },
+    )
+}
+
+#[tokio::test]
+async fn eval_dropped_event_refuses_the_terminal_receipt_and_cancels() {
+    let error = observe_failure_and_cancel(vec![state_completed(3), run_completed(5)], 2_000).await;
+    assert!(error.contains("sequence gap"), "{error}");
+}
+
+#[tokio::test]
+async fn eval_dropped_first_event_after_acknowledgement_cancels() {
+    let error = observe_failure_and_cancel(vec![run_completed(4)], 2_000).await;
+    assert!(error.contains("sequence gap"), "{error}");
+}
+
+#[tokio::test]
+async fn eval_attach_presence_predates_the_start_and_cannot_mask_a_gap() {
+    let presence = || {
+        event(
+            1,
+            EventBody::ClientPresenceChanged {
+                client_id: codypendent_protocol::ClientId::new(),
+                role: codypendent_protocol::ClientRole::Controller,
+                present: true,
+            },
+        )
+    };
+    let observed = observe(vec![presence(), run_completed(3)]).await;
+    assert!(observed.run_completed);
+    let error = observe_failure_and_cancel(vec![presence(), run_completed(4)], 2_000).await;
+    assert!(error.contains("sequence gap"), "{error}");
+}
+
+#[tokio::test]
+async fn eval_acknowledged_start_can_be_replayed_before_the_first_live_event() {
+    let observation = observe(vec![
+        event(
+            2,
+            EventBody::RunStarted {
+                run_id: RunId::new(),
+                objective: "mock".into(),
+                mode: codypendent_protocol::AgentMode::Build,
+            },
+        ),
+        run_completed(3),
+    ])
+    .await;
+    assert!(observation.run_completed);
+}
+
+#[tokio::test]
+async fn eval_stalled_after_state_change_hits_case_deadline_and_cancels() {
+    let error = observe_failure_and_cancel(vec![state_completed(3)], 350).await;
+    assert!(error.contains("deadline"), "{error}");
+}
+
+#[tokio::test]
+async fn eval_final_failure_overrides_an_earlier_completed_projection() {
+    let observation = observe(vec![
+        state_completed(3),
+        event(
+            4,
+            EventBody::RunCompleted {
+                run_id: RunId::new(),
+                disposition: RunDisposition::Failed {
+                    reason: "final verification failed".into(),
+                    error: None,
+                },
+                chronicle: artifact_ref(),
+            },
+        ),
+    ])
+    .await;
+    assert!(!observation.run_completed);
+}
+
+#[tokio::test]
+async fn eval_partial_spend_is_observed_after_state_change_and_fails_the_cap() {
+    let observation = observe(vec![
+        state_completed(3),
+        event(
+            4,
+            EventBody::RunUsage {
+                run_id: RunId::new(),
+                prompt_tokens: None,
+                completion_tokens: None,
+                cost_micros: Some(120_000),
+                coverage: Some(codypendent_protocol::UsageCoverage {
+                    requests: 2,
+                    cost_requests: 1,
+                    ..Default::default()
+                }),
+            },
+        ),
+        run_completed(5),
+    ])
+    .await;
+    assert!(observation.run_completed);
+    assert_eq!(observation.evidence.cost_micros, Some(120_000));
+    assert!((observation.cost_usd - 0.12).abs() < 1e-9);
+    assert!(!observation.evidence.cost_complete);
+    assert!(!case(&"0".repeat(40)).score(&observation).within_cost);
 }
 
 fn shell_action(program: &str, args: &[&str]) -> ProposedAction {

@@ -6,13 +6,11 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Human"
-              ],
+              "const": "Human",
               "type": "string"
             },
             "user_id": {
-              "type": "string"
+              "$ref": "#/definitions/UserId"
             }
           },
           "required": [
@@ -28,24 +26,22 @@
               "type": "string"
             },
             "model": {
-              "type": "string"
+              "$ref": "#/definitions/ModelId"
             },
             "run_id": {
               "format": "uuid",
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Agent"
-              ],
+              "const": "Agent",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "agent_id",
-            "model",
             "run_id",
-            "type"
+            "model"
           ],
           "type": "object"
         },
@@ -56,15 +52,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Client"
-              ],
+              "const": "Client",
               "type": "string"
             }
           },
           "required": [
-            "client_id",
-            "type"
+            "type",
+            "client_id"
           ],
           "type": "object"
         },
@@ -74,14 +68,24 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Integration"
-              ],
+              "const": "Integration",
               "type": "string"
             }
           },
           "required": [
-            "integration_id",
+            "type",
+            "integration_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "System",
+              "type": "string"
+            }
+          },
+          "required": [
             "type"
           ],
           "type": "object"
@@ -89,23 +93,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "System"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "type"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -117,15 +105,13 @@
       ]
     },
     "AgentMode": {
-      "description": "A mode preset: a bundle of policy and interaction defaults, not merely a prompt (Chapter 20). Modes are enforced by the policy engine — an `Explore` run proposing a write is denied regardless of what the model says.",
+      "description": "A mode preset: a bundle of policy and interaction defaults, not merely a\nprompt (Chapter 20). Modes are enforced by the policy engine — an `Explore`\nrun proposing a write is denied regardless of what the model says.",
       "oneOf": [
         {
           "description": "Explain, answer, retrieve. Writes and commands denied.",
           "properties": {
             "type": {
-              "enum": [
-                "Ask"
-              ],
+              "const": "Ask",
               "type": "string"
             }
           },
@@ -138,9 +124,7 @@
           "description": "Investigate the repository. Read-only tools; writes denied.",
           "properties": {
             "type": {
-              "enum": [
-                "Explore"
-              ],
+              "const": "Explore",
               "type": "string"
             }
           },
@@ -153,9 +137,7 @@
           "description": "Produce an execution plan. May write plan artifacts only.",
           "properties": {
             "type": {
-              "enum": [
-                "Plan"
-              ],
+              "const": "Plan",
               "type": "string"
             }
           },
@@ -168,9 +150,7 @@
           "description": "Implement approved work in the worktree write scope.",
           "properties": {
             "type": {
-              "enum": [
-                "Build"
-              ],
+              "const": "Build",
               "type": "string"
             }
           },
@@ -183,9 +163,7 @@
           "description": "Inspect code or a change set. Read plus comment.",
           "properties": {
             "type": {
-              "enum": [
-                "Review"
-              ],
+              "const": "Review",
               "type": "string"
             }
           },
@@ -197,9 +175,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -216,9 +192,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Approve"
-              ],
+              "const": "Approve",
               "type": "string"
             }
           },
@@ -230,9 +204,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Reject"
-              ],
+              "const": "Reject",
               "type": "string"
             }
           },
@@ -244,9 +216,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -258,11 +228,11 @@
       ]
     },
     "ArtifactRef": {
-      "description": "A pointer to a stored artifact plus the metadata needed to handle it safely.\n\n`id` and `sha256` are deliberately independent: identical bytes dedup to one blob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with its own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks always read the ref in hand, never a row looked up by hash.",
+      "description": "A pointer to a stored artifact plus the metadata needed to handle it safely.\n\n`id` and `sha256` are deliberately independent: identical bytes dedup to one\nblob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with\nits own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks\nalways read the ref in hand, never a row looked up by hash.",
       "properties": {
         "byte_length": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "id": {
@@ -282,23 +252,21 @@
         }
       },
       "required": [
-        "byte_length",
         "id",
         "media_type",
-        "sensitivity",
-        "sha256"
+        "byte_length",
+        "sha256",
+        "sensitivity"
       ],
       "type": "object"
     },
     "BudgetDimension": {
-      "description": "Which budget a `BudgetWarning` is about. The unit of the reported `used`/`limit` is implied by the dimension (tokens, minor currency units, seconds, or a count of calls).",
+      "description": "Which budget a `BudgetWarning` is about. The unit of the reported\n`used`/`limit` is implied by the dimension (tokens, minor currency units,\nseconds, or a count of calls).",
       "oneOf": [
         {
           "properties": {
             "type": {
-              "enum": [
-                "Tokens"
-              ],
+              "const": "Tokens",
               "type": "string"
             }
           },
@@ -310,9 +278,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Cost"
-              ],
+              "const": "Cost",
               "type": "string"
             }
           },
@@ -324,9 +290,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "WallClock"
-              ],
+              "const": "WallClock",
               "type": "string"
             }
           },
@@ -338,9 +302,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "ToolCalls"
-              ],
+              "const": "ToolCalls",
               "type": "string"
             }
           },
@@ -352,9 +314,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -372,9 +332,7 @@
           "description": "A stash-shaped snapshot commit; restore = reset to `^1` + `stash apply`.",
           "properties": {
             "type": {
-              "enum": [
-                "Stash"
-              ],
+              "const": "Stash",
               "type": "string"
             }
           },
@@ -387,9 +345,7 @@
           "description": "A plain commit (clean tree at capture time); restore = reset to it.",
           "properties": {
             "type": {
-              "enum": [
-                "Commit"
-              ],
+              "const": "Commit",
               "type": "string"
             }
           },
@@ -401,9 +357,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -415,15 +369,13 @@
       ]
     },
     "ClientRole": {
-      "description": "A client's authority over a session it observes (Chapter 03). Exclusivity is attached to specific resources (leases), not to the whole session.",
+      "description": "A client's authority over a session it observes (Chapter 03). Exclusivity is\nattached to specific resources (leases), not to the whole session.",
       "oneOf": [
         {
           "description": "Read-only.",
           "properties": {
             "type": {
-              "enum": [
-                "Observer"
-              ],
+              "const": "Observer",
               "type": "string"
             }
           },
@@ -436,9 +388,7 @@
           "description": "May submit input and steer.",
           "properties": {
             "type": {
-              "enum": [
-                "Contributor"
-              ],
+              "const": "Contributor",
               "type": "string"
             }
           },
@@ -451,9 +401,7 @@
           "description": "May control runs (cancel, pause, resume).",
           "properties": {
             "type": {
-              "enum": [
-                "Controller"
-              ],
+              "const": "Controller",
               "type": "string"
             }
           },
@@ -466,9 +414,7 @@
           "description": "May resolve approvals.",
           "properties": {
             "type": {
-              "enum": [
-                "Approver"
-              ],
+              "const": "Approver",
               "type": "string"
             }
           },
@@ -480,9 +426,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -494,7 +438,7 @@
       ]
     },
     "CodypendentError": {
-      "description": "A machine-readable, correlated error.\n\n`code` is a stable dotted identifier (for example `protocol.unsupported-payload` or `policy.write-denied`) that receivers branch on; `message` is for humans only.",
+      "description": "A machine-readable, correlated error.\n\n`code` is a stable dotted identifier (for example\n`protocol.unsupported-payload` or `policy.write-denied`) that receivers\nbranch on; `message` is for humans only.",
       "properties": {
         "code": {
           "description": "Stable machine-readable code. Never parse `message` to decide behaviour.",
@@ -505,7 +449,7 @@
           "type": "string"
         },
         "details": {
-          "description": "Free-form structured context (offending path, limits, ...). Defaults to JSON `null` when there is nothing to add."
+          "description": "Free-form structured context (offending path, limits, ...). Defaults to\nJSON `null` when there is nothing to add."
         },
         "message": {
           "description": "Human-readable explanation.",
@@ -529,21 +473,19 @@
       },
       "required": [
         "code",
-        "correlation_id",
         "message",
-        "retryable"
+        "retryable",
+        "correlation_id"
       ],
       "type": "object"
     },
     "DataClassification": {
-      "description": "How sensitive an artifact's contents are.\n\nOrdered least to most restrictive; higher classifications gate model routing, export, and display. A wire enum, so it is internally tagged and carries an [`DataClassification::Unknown`] fallback for forward compatibility.",
+      "description": "How sensitive an artifact's contents are.\n\nOrdered least to most restrictive; higher classifications gate model\nrouting, export, and display. A wire enum, so it is internally tagged and\ncarries an [`DataClassification::Unknown`] fallback for forward\ncompatibility.",
       "oneOf": [
         {
           "properties": {
             "type": {
-              "enum": [
-                "Public"
-              ],
+              "const": "Public",
               "type": "string"
             }
           },
@@ -555,9 +497,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Internal"
-              ],
+              "const": "Internal",
               "type": "string"
             }
           },
@@ -569,9 +509,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Confidential"
-              ],
+              "const": "Confidential",
               "type": "string"
             }
           },
@@ -583,9 +521,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Secret"
-              ],
+              "const": "Secret",
               "type": "string"
             }
           },
@@ -595,12 +531,10 @@
           "type": "object"
         },
         {
-          "description": "A classification a newer peer defined that this build does not know. Treated as at least as restrictive as `Secret` by receivers.",
+          "description": "A classification a newer peer defined that this build does not know.\nTreated as at least as restrictive as `Secret` by receivers.",
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -612,7 +546,7 @@
       ]
     },
     "EventBody": {
-      "description": "The body of a persisted event.\n\nInternally tagged with a `#[serde(other)] Unknown` fallback (RULE 1): an event type produced by a newer daemon deserializes to `Unknown` in an older client instead of failing the whole frame, and the client renders an \"unsupported item\" placeholder. Phase 0 variants are preserved so old ledger bytes parse forever.",
+      "description": "The body of a persisted event.\n\nInternally tagged with a `#[serde(other)] Unknown` fallback (RULE 1): an\nevent type produced by a newer daemon deserializes to `Unknown` in an older\nclient instead of failing the whole frame, and the client renders an\n\"unsupported item\" placeholder. Phase 0 variants are preserved so old ledger\nbytes parse forever.",
       "oneOf": [
         {
           "properties": {
@@ -620,22 +554,20 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "SessionCreated"
-              ],
+              "const": "SessionCreated",
               "type": "string"
             }
           },
           "required": [
-            "title",
-            "type"
+            "type",
+            "title"
           ],
           "type": "object"
         },
         {
           "properties": {
             "run_id": {
-              "description": "The run this note belongs to, when it is run-scoped (a run's context manifest or a curated-memory note). `None` for a session-level note (e.g. user input, an effect-reconciliation record), which a client attaches to whatever run is in focus. Without this, a run's note could land on the wrong transcript when runs interleave (issue #6 item 3). `#[serde(default)]` keeps old ledger bytes (which have no `run_id`) parsing to `None`.",
+              "description": "The run this note belongs to, when it is run-scoped (a run's context\nmanifest or a curated-memory note). `None` for a session-level note\n(e.g. user input, an effect-reconciliation record), which a client\nattaches to whatever run is in focus. Without this, a run's note could\nland on the wrong transcript when runs interleave (issue #6 item 3).\n`#[serde(default)]` keeps old ledger bytes (which have no `run_id`)\nparsing to `None`.",
               "format": "uuid",
               "type": [
                 "string",
@@ -646,24 +578,20 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "NoteAppended"
-              ],
+              "const": "NoteAppended",
               "type": "string"
             }
           },
           "required": [
-            "text",
-            "type"
+            "type",
+            "text"
           ],
           "type": "object"
         },
         {
           "properties": {
             "type": {
-              "enum": [
-                "SessionClosed"
-              ],
+              "const": "SessionClosed",
               "type": "string"
             }
           },
@@ -685,17 +613,15 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "RunStarted"
-              ],
+              "const": "RunStarted",
               "type": "string"
             }
           },
           "required": [
-            "mode",
-            "objective",
+            "type",
             "run_id",
-            "type"
+            "objective",
+            "mode"
           ],
           "type": "object"
         },
@@ -709,21 +635,19 @@
               "$ref": "#/definitions/RunState"
             },
             "type": {
-              "enum": [
-                "RunStateChanged"
-              ],
+              "const": "RunStateChanged",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "run_id",
-            "state",
-            "type"
+            "state"
           ],
           "type": "object"
         },
         {
-          "description": "A chunk of model output for `run_id`.\n\n`thought` marks the chunk as the model's REASONING rather than its reply. ACP already separates the two — `AgentThoughtChunk` versus `AgentMessageChunk` — and every ACP agent this daemon drives emits both; before this field the bridge merged them, so a model that narrates its own deliberation buried its answer under it.\n\nDeliberately a FIELD rather than a new variant. A new variant would be unknown to older clients, which under RULE 1 render nothing for it — so upgrading the daemon would make reasoning text vanish from an old TUI instead of merely being unfolded. With a defaulted field an old client deserializes the chunk as an ordinary delta and shows exactly what it shows today, while a new one can fold it away.",
+          "description": "A chunk of model output for `run_id`.\n\n`thought` marks the chunk as the model's REASONING rather than its\nreply. ACP already separates the two — `AgentThoughtChunk` versus\n`AgentMessageChunk` — and every ACP agent this daemon drives emits both;\nbefore this field the bridge merged them, so a model that narrates its\nown deliberation buried its answer under it.\n\nDeliberately a FIELD rather than a new variant. A new variant would be\nunknown to older clients, which under RULE 1 render nothing for it — so\nupgrading the daemon would make reasoning text vanish from an old TUI\ninstead of merely being unfolded. With a defaulted field an old client\ndeserializes the chunk as an ordinary delta and shows exactly what it\nshows today, while a new one can fold it away.",
           "properties": {
             "run_id": {
               "format": "uuid",
@@ -733,40 +657,38 @@
               "type": "string"
             },
             "thought": {
-              "description": "`true` when this chunk is reasoning, not reply. Defaults to `false` so a payload written before this field existed still parses.",
+              "description": "`true` when this chunk is reasoning, not reply. Defaults to `false`\nso a payload written before this field existed still parses.",
               "type": "boolean"
             },
             "type": {
-              "enum": [
-                "ModelStreamDelta"
-              ],
+              "const": "ModelStreamDelta",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "run_id",
-            "text",
-            "type"
+            "text"
           ],
           "type": "object"
         },
         {
-          "description": "The daemon's model request failed transiently and the driver is waiting out a backoff before retry `attempt` of `max_attempts`. Purely informational: a run that ultimately fails still ends with its own `RunStateChanged`/`RunCompleted`; a retry that succeeds is followed by ordinary `ModelStreamDelta`s. Additive: an older client deserializes this to `Unknown` (RULE 1) and renders a placeholder.",
+          "description": "The daemon's model request failed transiently and the driver is waiting\nout a backoff before retry `attempt` of `max_attempts`. Purely\ninformational: a run that ultimately fails still ends with its own\n`RunStateChanged`/`RunCompleted`; a retry that succeeds is followed by\nordinary `ModelStreamDelta`s. Additive: an older client deserializes\nthis to `Unknown` (RULE 1) and renders a placeholder.",
           "properties": {
             "attempt": {
               "format": "uint32",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "delay_ms": {
               "description": "The wait before the retry fires, in milliseconds.",
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "max_attempts": {
               "format": "uint32",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "message": {
@@ -778,19 +700,17 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "ModelRetrying"
-              ],
+              "const": "ModelRetrying",
               "type": "string"
             }
           },
           "required": [
+            "type",
+            "run_id",
             "attempt",
-            "delay_ms",
             "max_attempts",
             "message",
-            "run_id",
-            "type"
+            "delay_ms"
           ],
           "type": "object"
         },
@@ -808,22 +728,20 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "ToolProposed"
-              ],
+              "const": "ToolProposed",
               "type": "string"
             }
           },
           "required": [
-            "action",
-            "approval_id",
+            "type",
             "run_id",
-            "type"
+            "approval_id",
+            "action"
           ],
           "type": "object"
         },
         {
-          "description": "A model-proposed action that the policy engine refused before execution. Keeping the typed action makes policy-denial evaluation and audit evidence non-vacuous: observers can prove the unsafe operation was attempted and blocked, not merely absent from an execution list.",
+          "description": "A model-proposed action that the policy engine refused before\nexecution. Keeping the typed action makes policy-denial evaluation and\naudit evidence non-vacuous: observers can prove the unsafe operation\nwas attempted and blocked, not merely absent from an execution list.",
           "properties": {
             "action": {
               "$ref": "#/definitions/ProposedAction"
@@ -839,16 +757,14 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "ToolDenied"
-              ],
+              "const": "ToolDenied",
               "type": "string"
             }
           },
           "required": [
-            "action",
+            "type",
             "run_id",
-            "type"
+            "action"
           ],
           "type": "object"
         },
@@ -859,7 +775,7 @@
               "type": "string"
             },
             "label": {
-              "description": "A short, human-readable display label for the call — e.g. the file path a `workspace.read_file` targets, or the command a `shell.run` executes — so a client can render `workspace.read_file · services/main.py` instead of the bare tool name. Derived by the emitter (`codypendent_runtime::tools::tool_label`) from the same arguments `args_digest` hashes, BEFORE they are discarded: bounded, single-line, and never the full arguments or file contents. `#[serde(default)]` keeps old ledger bytes and an older daemon's events (neither carries this field) deserializing to `None` — additive and back-compatible.",
+              "description": "A short, human-readable display label for the call — e.g. the file\npath a `workspace.read_file` targets, or the command a `shell.run`\nexecutes — so a client can render `workspace.read_file ·\nservices/main.py` instead of the bare tool name. Derived by the\nemitter (`codypendent_runtime::tools::tool_label`) from the same\narguments `args_digest` hashes, BEFORE they are discarded: bounded,\nsingle-line, and never the full arguments or file contents.\n`#[serde(default)]` keeps old ledger bytes and an older daemon's\nevents (neither carries this field) deserializing to `None` —\nadditive and back-compatible.",
               "type": [
                 "string",
                 "null"
@@ -874,22 +790,20 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "ToolStarted"
-              ],
+              "const": "ToolStarted",
               "type": "string"
             }
           },
           "required": [
-            "args_digest",
+            "type",
             "run_id",
             "tool",
-            "type"
+            "args_digest"
           ],
           "type": "object"
         },
         {
-          "description": "Refines the display details of an existing call without starting another tool execution. ACP agents commonly publish the command or path after their initial generic tool title. `tool` retains the call's identity. Older clients fold this additive variant to `Unknown` and retain the initial label and eventual completion.",
+          "description": "Refines the display details of an existing call without starting another\ntool execution. ACP agents commonly publish the command or path after\ntheir initial generic tool title. `tool` retains the call's identity.\nOlder clients fold this additive variant to `Unknown` and retain the\ninitial label and eventual completion.",
           "properties": {
             "label": {
               "type": [
@@ -905,16 +819,14 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "ToolUpdated"
-              ],
+              "const": "ToolUpdated",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "run_id",
-            "tool",
-            "type"
+            "tool"
           ],
           "type": "object"
         },
@@ -942,17 +854,15 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "ToolCompleted"
-              ],
+              "const": "ToolCompleted",
               "type": "string"
             }
           },
           "required": [
-            "outcome",
+            "type",
             "run_id",
             "tool",
-            "type"
+            "outcome"
           ],
           "type": "object"
         },
@@ -961,7 +871,7 @@
             "additions": {
               "description": "Added lines in the unified diff.",
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "artifact": {
@@ -979,7 +889,7 @@
             "deletions": {
               "description": "Removed lines in the unified diff.",
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "files": {
@@ -1002,17 +912,15 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "PatchProposed"
-              ],
+              "const": "PatchProposed",
               "type": "string"
             }
           },
           "required": [
-            "artifact",
-            "changeset_id",
+            "type",
             "run_id",
-            "type"
+            "changeset_id",
+            "artifact"
           ],
           "type": "object"
         },
@@ -1035,17 +943,15 @@
               "$ref": "#/definitions/Risk"
             },
             "type": {
-              "enum": [
-                "ApprovalRequested"
-              ],
+              "const": "ApprovalRequested",
               "type": "string"
             }
           },
           "required": [
-            "action",
+            "type",
             "approval_id",
-            "risk",
-            "type"
+            "action",
+            "risk"
           ],
           "type": "object"
         },
@@ -1059,16 +965,14 @@
               "$ref": "#/definitions/ApprovalDecision"
             },
             "type": {
-              "enum": [
-                "ApprovalResolved"
-              ],
+              "const": "ApprovalResolved",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "approval_id",
-            "decision",
-            "type"
+            "decision"
           ],
           "type": "object"
         },
@@ -1079,34 +983,43 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "SteeringQueued"
-              ],
+              "const": "SteeringQueued",
               "type": "string"
             }
           },
           "required": [
-            "run_id",
-            "type"
+            "type",
+            "run_id"
           ],
           "type": "object"
         },
         {
           "properties": {
+            "prompt_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "run_id": {
               "format": "uuid",
               "type": "string"
             },
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "type": {
-              "enum": [
-                "SteeringApplied"
-              ],
+              "const": "SteeringApplied",
               "type": "string"
             }
           },
           "required": [
-            "run_id",
-            "type"
+            "type",
+            "run_id"
           ],
           "type": "object"
         },
@@ -1117,7 +1030,7 @@
             },
             "limit": {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "run_id": {
@@ -1125,28 +1038,26 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "BudgetWarning"
-              ],
+              "const": "BudgetWarning",
               "type": "string"
             },
             "used": {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             }
           },
           "required": [
-            "dimension",
-            "limit",
-            "run_id",
             "type",
-            "used"
+            "run_id",
+            "dimension",
+            "used",
+            "limit"
           ],
           "type": "object"
         },
         {
-          "description": "Live context-window usage, emitted per turn while the model's window is known (deduped by percent). Distinct from BudgetWarning (a threshold warning) and RunUsage (a terminal measured tally).",
+          "description": "Live context-window usage, emitted per turn while the model's window is\nknown (deduped by percent). Distinct from BudgetWarning (a threshold\nwarning) and RunUsage (a terminal measured tally).",
           "properties": {
             "run_id": {
               "format": "uuid",
@@ -1154,44 +1065,42 @@
             },
             "system_tokens": {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "tool_tokens": {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "transcript_tokens": {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "type": {
-              "enum": [
-                "ContextUsage"
-              ],
+              "const": "ContextUsage",
               "type": "string"
             },
             "used_tokens": {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "window_tokens": {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             }
           },
           "required": [
+            "type",
             "run_id",
+            "used_tokens",
+            "window_tokens",
             "system_tokens",
             "tool_tokens",
-            "transcript_tokens",
-            "type",
-            "used_tokens",
-            "window_tokens"
+            "transcript_tokens"
           ],
           "type": "object"
         },
@@ -1213,26 +1122,24 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "RunCompleted"
-              ],
+              "const": "RunCompleted",
               "type": "string"
             }
           },
           "required": [
-            "chronicle",
-            "disposition",
+            "type",
             "run_id",
-            "type"
+            "disposition",
+            "chronicle"
           ],
           "type": "object"
         },
         {
-          "description": "What a run actually consumed, as **measured** by the daemon after the loop finished (outcome 20). This is the wire half of migration 0032's `runs.prompt_tokens` / `completion_tokens` / `cost_micros`: without it a client can only ever learn a run's cost by reading the daemon's database directly, which no client does.\n\n[`BudgetWarning`](EventBody::BudgetWarning) is deliberately NOT this event: it reports a limit being approached, so it says nothing at all about a run with no configured budget — the common case. Usage is a fact about the run; a warning is a fact about a policy.\n\nEvery dimension is optional because an unmeasured one must stay absent rather than be reported as zero: a provider that returns no token counts, or a model with no price on file, would otherwise make a run read as free. Clients render only what is present (`cost_micros` is USD millionths).",
+          "description": "What a run actually consumed, as **measured** by the daemon after the\nloop finished (outcome 20). This is the wire half of migration 0032's\n`runs.prompt_tokens` / `completion_tokens` / `cost_micros`: without it a\nclient can only ever learn a run's cost by reading the daemon's database\ndirectly, which no client does.\n\n[`BudgetWarning`](EventBody::BudgetWarning) is deliberately NOT this\nevent: it reports a limit being approached, so it says nothing at all\nabout a run with no configured budget — the common case. Usage is a\nfact about the run; a warning is a fact about a policy.\n\nEvery dimension is optional because an unmeasured one must stay absent\nrather than be reported as zero: a provider that returns no token counts,\nor a model with no price on file, would otherwise make a run read as\nfree. Clients render only what is present (`cost_micros` is USD\nmillionths).",
           "properties": {
             "completion_tokens": {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -1240,7 +1147,7 @@
             },
             "cost_micros": {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -1258,7 +1165,7 @@
             },
             "prompt_tokens": {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -1269,42 +1176,38 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "RunUsage"
-              ],
+              "const": "RunUsage",
               "type": "string"
             }
           },
           "required": [
-            "run_id",
-            "type"
+            "type",
+            "run_id"
           ],
           "type": "object"
         },
         {
-          "description": "A content-free projection of newly curated learning after a successful run. Facts, provenance, and confidence stay in the governed learning store; clients receive only counts and opaque ids for review affordances.",
+          "description": "A content-free projection of newly curated learning after a successful\nrun. Facts, provenance, and confidence stay in the governed learning\nstore; clients receive only counts and opaque ids for review affordances.",
           "properties": {
             "activated_count": {
               "format": "uint32",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "activated_ids": {
               "items": {
-                "format": "uuid",
-                "type": "string"
+                "$ref": "#/definitions/LearningId"
               },
               "type": "array"
             },
             "proposed_count": {
               "format": "uint32",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "proposed_ids": {
               "items": {
-                "format": "uuid",
-                "type": "string"
+                "$ref": "#/definitions/LearningId"
               },
               "type": "array"
             },
@@ -1313,22 +1216,20 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "LearningsCaptured"
-              ],
+              "const": "LearningsCaptured",
               "type": "string"
             }
           },
           "required": [
-            "activated_count",
-            "proposed_count",
+            "type",
             "run_id",
-            "type"
+            "proposed_count",
+            "activated_count"
           ],
           "type": "object"
         },
         {
-          "description": "A client attached to or detached from the session (Phase 3 STEP 3.7). Emitted so every attached client can show who else is present — e.g. the TUI showing that VS Code has joined the same session during a handoff.",
+          "description": "A client attached to or detached from the session (Phase 3 STEP 3.7).\nEmitted so every attached client can show who else is present — e.g. the\nTUI showing that VS Code has joined the same session during a handoff.",
           "properties": {
             "client_id": {
               "format": "uuid",
@@ -1342,17 +1243,15 @@
               "$ref": "#/definitions/ClientRole"
             },
             "type": {
-              "enum": [
-                "ClientPresenceChanged"
-              ],
+              "const": "ClientPresenceChanged",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "client_id",
-            "present",
             "role",
-            "type"
+            "present"
           ],
           "type": "object"
         },
@@ -1374,17 +1273,15 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "QuestionAsked"
-              ],
+              "const": "QuestionAsked",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "question_id",
-            "questions",
             "run_id",
-            "type"
+            "questions"
           ],
           "type": "object"
         },
@@ -1399,24 +1296,22 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "QuestionResolved"
-              ],
+              "const": "QuestionResolved",
               "type": "string"
             }
           },
           "required": [
-            "outcome",
+            "type",
             "question_id",
-            "type"
+            "outcome"
           ],
           "type": "object"
         },
         {
-          "description": "A filesystem checkpoint of the run's operating worktree was recorded (Adoption 04). `ordinal` is the 1-based user-turn ordinal within the run: 1 at launch, +1 per applied steering turn. `commit` is the checkpoint object's SHA; `kind` says how to restore it (`\"stash\"` needs `git stash apply`, `\"commit\"` is a plain reset target). The ref `refs/codypendent/checkpoints/<run_id>/<ordinal>` pins the object.",
+          "description": "A filesystem checkpoint of the run's operating worktree was recorded\n(Adoption 04). `ordinal` is the 1-based user-turn ordinal within the\nrun: 1 at launch, +1 per applied steering turn. `commit` is the\ncheckpoint object's SHA; `kind` says how to restore it (`\"stash\"` needs\n`git stash apply`, `\"commit\"` is a plain reset target). The ref\n`refs/codypendent/checkpoints/<run_id>/<ordinal>` pins the object.",
           "properties": {
             "base_commit": {
-              "description": "The commit the run's worktree was carved from — the \"state before this turn\" restore/fork target for a `commit`-kind checkpoint.",
+              "description": "The commit the run's worktree was carved from — the \"state before\nthis turn\" restore/fork target for a `commit`-kind checkpoint.",
               "type": "string"
             },
             "checkpoint_id": {
@@ -1431,7 +1326,7 @@
             },
             "ordinal": {
               "format": "uint32",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "run_id": {
@@ -1439,25 +1334,23 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "CheckpointRecorded"
-              ],
+              "const": "CheckpointRecorded",
               "type": "string"
             }
           },
           "required": [
-            "base_commit",
-            "checkpoint_id",
-            "commit",
-            "kind",
-            "ordinal",
+            "type",
             "run_id",
-            "type"
+            "checkpoint_id",
+            "ordinal",
+            "kind",
+            "commit",
+            "base_commit"
           ],
           "type": "object"
         },
         {
-          "description": "A checkpoint restore finished (Adoption 04). `restored` is false when the transactional restore failed and was rolled back losslessly.",
+          "description": "A checkpoint restore finished (Adoption 04). `restored` is false when\nthe transactional restore failed and was rolled back losslessly.",
           "properties": {
             "checkpoint_id": {
               "format": "uuid",
@@ -1471,22 +1364,20 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "CheckpointRestored"
-              ],
+              "const": "CheckpointRestored",
               "type": "string"
             }
           },
           "required": [
-            "checkpoint_id",
-            "restored",
+            "type",
             "run_id",
-            "type"
+            "checkpoint_id",
+            "restored"
           ],
           "type": "object"
         },
         {
-          "description": "This session was created by forking another at a checkpoint (Adoption 05). Appended once, immediately after the copied history, so the fork's own ledger records its origin. Clients render it as a \"forked from …\" marker; `Unknown` on older builds (RULE 1).",
+          "description": "This session was created by forking another at a checkpoint\n(Adoption 05). Appended once, immediately after the copied history, so\nthe fork's own ledger records its origin. Clients render it as a\n\"forked from …\" marker; `Unknown` on older builds (RULE 1).",
           "properties": {
             "checkpoint": {
               "format": "uuid",
@@ -1497,21 +1388,19 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "SessionForked"
-              ],
+              "const": "SessionForked",
               "type": "string"
             }
           },
           "required": [
-            "checkpoint",
+            "type",
             "from_session",
-            "type"
+            "checkpoint"
           ],
           "type": "object"
         },
         {
-          "description": "Full snapshot of the session's server-side pending-prompt queue after a mutation (Adoption 06). Latest-wins: a client folds it by REPLACING its queue projection, so replaying history converges on the final queue. Emitted from the same transaction as the mutation it records.",
+          "description": "Full snapshot of the session's server-side pending-prompt queue after\na mutation (Adoption 06). Latest-wins: a client folds it by REPLACING\nits queue projection, so replaying history converges on the final\nqueue. Emitted from the same transaction as the mutation it records.",
           "properties": {
             "prompts": {
               "items": {
@@ -1520,25 +1409,21 @@
               "type": "array"
             },
             "type": {
-              "enum": [
-                "PendingPromptsChanged"
-              ],
+              "const": "PendingPromptsChanged",
               "type": "string"
             }
           },
           "required": [
-            "prompts",
-            "type"
+            "type",
+            "prompts"
           ],
           "type": "object"
         },
         {
-          "description": "Forward-compatibility fallback for an event type this build does not know (RULE 1). Receivers render a placeholder and continue.",
+          "description": "Forward-compatibility fallback for an event type this build does not\nknow (RULE 1). Receivers render a placeholder and continue.",
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -1548,6 +1433,15 @@
           "type": "object"
         }
       ]
+    },
+    "LearningId": {
+      "description": "A curated fact or reusable procedure in the governed learning ledger.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "ModelId": {
+      "description": "Model identifiers are provider strings such as `\"claude-sonnet-5\"` or\n`\"qwen2.5-coder:32b\"`, not UUIDs.",
+      "type": "string"
     },
     "PendingPromptView": {
       "description": "One pending prompt, as carried on the `PendingPromptsChanged` snapshot.",
@@ -1567,22 +1461,20 @@
         }
       },
       "required": [
-        "delivery",
         "id",
+        "text",
         "mode",
-        "text"
+        "delivery"
       ],
       "type": "object"
     },
     "PromptDelivery": {
-      "description": "How a pending prompt is delivered (Adoption 06, cline's `PendingPromptDelivery`). `Steer` feeds the live run's steering channel at its next safe point; `Queue` waits for the session to go idle and launches a continuation run.",
+      "description": "How a pending prompt is delivered (Adoption 06, cline's\n`PendingPromptDelivery`). `Steer` feeds the live run's steering channel at\nits next safe point; `Queue` waits for the session to go idle and launches\na continuation run.",
       "oneOf": [
         {
           "properties": {
             "type": {
-              "enum": [
-                "Queue"
-              ],
+              "const": "Queue",
               "type": "string"
             }
           },
@@ -1594,9 +1486,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Steer"
-              ],
+              "const": "Steer",
               "type": "string"
             }
           },
@@ -1608,9 +1498,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -1622,7 +1510,7 @@
       ]
     },
     "ProposedAction": {
-      "description": "A side-effecting action an agent proposes, pending policy evaluation and possibly approval.\n\nThis started as the Phase 1 minimal subset of the Chapter 14 shape; Phase 3 adds `GitHubMutation` for remote GitHub writes. Further variants (`InstallPlugin`, structured `CommandRequest` / `NetworkDestination`) arrive in later phases. Paths and destinations are carried as strings on the wire.",
+      "description": "A side-effecting action an agent proposes, pending policy evaluation and\npossibly approval.\n\nThis started as the Phase 1 minimal subset of the Chapter 14 shape; Phase 3\nadds `GitHubMutation` for remote GitHub writes. Further variants\n(`InstallPlugin`, structured `CommandRequest` / `NetworkDestination`) arrive\nin later phases. Paths and destinations are carried as strings on the wire.",
       "oneOf": [
         {
           "properties": {
@@ -1633,15 +1521,13 @@
               "type": "array"
             },
             "type": {
-              "enum": [
-                "ReadFiles"
-              ],
+              "const": "ReadFiles",
               "type": "string"
             }
           },
           "required": [
-            "paths",
-            "type"
+            "type",
+            "paths"
           ],
           "type": "object"
         },
@@ -1652,15 +1538,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "WritePatch"
-              ],
+              "const": "WritePatch",
               "type": "string"
             }
           },
           "required": [
-            "patch",
-            "type"
+            "type",
+            "patch"
           ],
           "type": "object"
         },
@@ -1682,7 +1566,7 @@
             },
             "environment": {
               "default": [],
-              "description": "The child's *complete* environment as name/value pairs (empty means it inherits nothing). Carried on the action so the approver and the audit ledger see exactly what the command runs with: an unshown, model-controlled environment could otherwise smuggle execution-hijacking variables (`LD_PRELOAD`, `RUSTC_WRAPPER`, a shadowed `PATH`, …) past a benign-looking `run cargo test` approval. Defaulted so an older client that sends none still parses.",
+              "description": "The child's *complete* environment as name/value pairs (empty means it\ninherits nothing). Carried on the action so the approver and the audit\nledger see exactly what the command runs with: an unshown,\nmodel-controlled environment could otherwise smuggle\nexecution-hijacking variables (`LD_PRELOAD`, `RUSTC_WRAPPER`, a shadowed\n`PATH`, …) past a benign-looking `run cargo test` approval. Defaulted so\nan older client that sends none still parses.",
               "items": {
                 "items": [
                   {
@@ -1702,16 +1586,14 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "ExecuteCommand"
-              ],
+              "const": "ExecuteCommand",
               "type": "string"
             }
           },
           "required": [
-            "args",
+            "type",
             "program",
-            "type"
+            "args"
           ],
           "type": "object"
         },
@@ -1721,15 +1603,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "NetworkRequest"
-              ],
+              "const": "NetworkRequest",
               "type": "string"
             }
           },
           "required": [
-            "destination",
-            "type"
+            "type",
+            "destination"
           ],
           "type": "object"
         },
@@ -1739,15 +1619,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "GitCommit"
-              ],
+              "const": "GitCommit",
               "type": "string"
             }
           },
           "required": [
-            "repository",
-            "type"
+            "type",
+            "repository"
           ],
           "type": "object"
         },
@@ -1760,46 +1638,42 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "GitPush"
-              ],
+              "const": "GitPush",
               "type": "string"
             }
           },
           "required": [
-            "branch",
+            "type",
             "remote",
-            "type"
+            "branch"
           ],
           "type": "object"
         },
         {
-          "description": "A write to a remote GitHub resource (draft PR, review comment, PR update, check-run summary) via the GitHub API (Phase 3 STEP 3.1). Every such write is approval-gated and network-scoped to the GitHub API endpoint by the policy engine.",
+          "description": "A write to a remote GitHub resource (draft PR, review comment, PR\nupdate, check-run summary) via the GitHub API (Phase 3 STEP 3.1). Every\nsuch write is approval-gated and network-scoped to the GitHub API\nendpoint by the policy engine.",
           "properties": {
             "repository": {
               "description": "The `owner/repo` slug the mutation targets.",
               "type": "string"
             },
             "summary": {
-              "description": "A short human-readable description of the write, rendered on the approval card (e.g. `create draft PR on owner/repo`).",
+              "description": "A short human-readable description of the write, rendered on the\napproval card (e.g. `create draft PR on owner/repo`).",
               "type": "string"
             },
             "type": {
-              "enum": [
-                "GitHubMutation"
-              ],
+              "const": "GitHubMutation",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "repository",
-            "summary",
-            "type"
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Publish a document's deterministic Markdown render to a Git target (Phase 4 STEP 4.4). Every publish is approval-gated; the approval card renders `target`, `changed_files`, and `git_action` **verbatim** from the computed plan (STEP 4.4.2: \"every publish displays target, changed files, and resulting Git action before approval\").",
+          "description": "Publish a document's deterministic Markdown render to a Git target\n(Phase 4 STEP 4.4). Every publish is approval-gated; the approval card\nrenders `target`, `changed_files`, and `git_action` **verbatim** from\nthe computed plan (STEP 4.4.2: \"every publish displays target, changed\nfiles, and resulting Git action before approval\").",
           "properties": {
             "changed_files": {
               "description": "The repo-relative files the publish changes.",
@@ -1813,61 +1687,55 @@
               "type": "string"
             },
             "git_action": {
-              "description": "The resulting Git action (e.g. `commit docs/x.md on branch docs/publish`).",
+              "description": "The resulting Git action (e.g. `commit docs/x.md on branch\ndocs/publish`).",
               "type": "string"
             },
             "target": {
-              "description": "A short human description of the target (e.g. `repository file docs/architecture.md`).",
+              "description": "A short human description of the target (e.g. `repository file\ndocs/architecture.md`).",
               "type": "string"
             },
             "type": {
-              "enum": [
-                "PublishDocument"
-              ],
+              "const": "PublishDocument",
               "type": "string"
             }
           },
           "required": [
-            "changed_files",
+            "type",
             "document_id",
-            "git_action",
             "target",
-            "type"
+            "changed_files",
+            "git_action"
           ],
           "type": "object"
         },
         {
-          "description": "Post a typed artifact to a workflow run's blackboard (Phase 5 STEP 5.3) — the run-scoped coordination channel a workflow's agents share. Always permitted by policy within a workflow run (the `blackboard.post` tool is only offered when the run is a workflow node), but recorded as a proposed action so every board write is traced like any other tool call. Not a filesystem, repository, or remote write — it targets only the run's own board, so it never reaches the approval gate.",
+          "description": "Post a typed artifact to a workflow run's blackboard (Phase 5 STEP 5.3) —\nthe run-scoped coordination channel a workflow's agents share. Always\npermitted by policy within a workflow run (the `blackboard.post` tool is\nonly offered when the run is a workflow node), but recorded as a proposed\naction so every board write is traced like any other tool call. Not a\nfilesystem, repository, or remote write — it targets only the run's own\nboard, so it never reaches the approval gate.",
           "properties": {
             "kind": {
               "description": "The artifact kind being posted (`finding`, `decision`, …).",
               "type": "string"
             },
             "type": {
-              "enum": [
-                "BlackboardPost"
-              ],
+              "const": "BlackboardPost",
               "type": "string"
             },
             "workflow_run_id": {
-              "description": "The workflow run whose board is written (server-derived from the run context, never model-supplied).",
+              "description": "The workflow run whose board is written (server-derived from the run\ncontext, never model-supplied).",
               "type": "string"
             }
           },
           "required": [
-            "kind",
             "type",
-            "workflow_run_id"
+            "workflow_run_id",
+            "kind"
           ],
           "type": "object"
         },
         {
-          "description": "Query a workflow run's blackboard (Phase 5 STEP 5.3). A read of the run's own coordination channel; always permitted by policy within a workflow run and recorded so every board access is traced.",
+          "description": "Query a workflow run's blackboard (Phase 5 STEP 5.3). A read of the run's\nown coordination channel; always permitted by policy within a workflow run\nand recorded so every board access is traced.",
           "properties": {
             "type": {
-              "enum": [
-                "BlackboardQuery"
-              ],
+              "const": "BlackboardQuery",
               "type": "string"
             },
             "workflow_run_id": {
@@ -1882,18 +1750,18 @@
           "type": "object"
         },
         {
-          "description": "Call a tool on an external MCP server (PR B — MCP client). The server is operator-declared in the trusted `<config_dir>/codypendent/mcp.toml` (the model can never name one into existence) and the call is dispositioned by the policy engine's `[mcp]` section: allow-listed servers may skip the gate, everything else is approval-gated or denied. The approval card renders `summary` plus `args` **verbatim**; `args` is canonical JSON (recursively key-sorted) so the Run-scoped auto-approval digest matches exactly-identical repeats.",
+          "description": "Call a tool on an external MCP server (PR B — MCP client). The server is\noperator-declared in the trusted `<config_dir>/codypendent/mcp.toml` (the\nmodel can never name one into existence) and the call is dispositioned by\nthe policy engine's `[mcp]` section: allow-listed servers may skip the\ngate, everything else is approval-gated or denied. The approval card\nrenders `summary` plus `args` **verbatim**; `args` is canonical JSON\n(recursively key-sorted) so the Run-scoped auto-approval digest matches\nexactly-identical repeats.",
           "properties": {
             "args": {
-              "description": "The model-supplied arguments as canonical JSON text (a `String`, not a `Value`, so the enum stays `Eq` and the digest is stable).",
+              "description": "The model-supplied arguments as canonical JSON text (a `String`, not\na `Value`, so the enum stays `Eq` and the digest is stable).",
               "type": "string"
             },
             "server": {
-              "description": "The server name from `mcp.toml` (server-derived from the tool name's `mcp.<server>.<tool>` prefix, never free-form model text).",
+              "description": "The server name from `mcp.toml` (server-derived from the tool name's\n`mcp.<server>.<tool>` prefix, never free-form model text).",
               "type": "string"
             },
             "summary": {
-              "description": "A short human-readable description of the call, rendered on the approval card (e.g. `github.create_issue(\"…\")`).",
+              "description": "A short human-readable description of the call, rendered on the\napproval card (e.g. `github.create_issue(\"…\")`).",
               "type": "string"
             },
             "tool": {
@@ -1901,23 +1769,21 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "McpToolCall"
-              ],
+              "const": "McpToolCall",
               "type": "string"
             }
           },
           "required": [
-            "args",
+            "type",
             "server",
-            "summary",
             "tool",
-            "type"
+            "summary",
+            "args"
           ],
           "type": "object"
         },
         {
-          "description": "A permission request made by an external ACP agent. The agent owns its tool implementation, so Codypendent cannot truthfully coerce the call into one of its native command/filesystem variants. `details` is bounded, canonical JSON suitable for the approval card and stable action digest.",
+          "description": "A permission request made by an external ACP agent. The agent owns its\ntool implementation, so Codypendent cannot truthfully coerce the call\ninto one of its native command/filesystem variants. `details` is bounded,\ncanonical JSON suitable for the approval card and stable action digest.",
           "properties": {
             "agent": {
               "description": "Official registry id of the connected agent.",
@@ -1932,27 +1798,23 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "AcpToolCall"
-              ],
+              "const": "AcpToolCall",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "agent",
-            "details",
             "title",
-            "type"
+            "details"
           ],
           "type": "object"
         },
         {
-          "description": "Record a memory proposal note (the `memory.remember` core tool, smarter-memory M2). Appends a `NoteAppended` to the run's own ledger — no filesystem, command, network, or remote effect. Always policy-`Allow`ed (see the daemon policy engine's explicit arm); never serialized into a `ToolProposed` (never gated by approval), so it needs no golden wire vector.",
+          "description": "Record a memory proposal note (the `memory.remember` core tool, smarter-memory\nM2). Appends a `NoteAppended` to the run's own ledger — no filesystem, command,\nnetwork, or remote effect. Always policy-`Allow`ed (see the daemon policy\nengine's explicit arm); never serialized into a `ToolProposed` (never gated by\napproval), so it needs no golden wire vector.",
           "properties": {
             "type": {
-              "enum": [
-                "RecordMemory"
-              ],
+              "const": "RecordMemory",
               "type": "string"
             }
           },
@@ -1962,12 +1824,10 @@
           "type": "object"
         },
         {
-          "description": "Search the knowledge registry for the tools/skills that fit a task (the `skills.search` core tool, rubric 9). A READ of the daemon's own registry — no filesystem, command, network, or remote effect, and no model-supplied path (a skill's package directory comes from its registry row). Always policy-`Allow`ed, exactly like [`Self::RecordMemory`], and likewise never serialized into a `ToolProposed`, so it needs no golden wire vector.",
+          "description": "Search the knowledge registry for the tools/skills that fit a task (the\n`skills.search` core tool, rubric 9). A READ of the daemon's own registry\n— no filesystem, command, network, or remote effect, and no\nmodel-supplied path (a skill's package directory comes from its registry\nrow). Always policy-`Allow`ed, exactly like [`Self::RecordMemory`], and\nlikewise never serialized into a `ToolProposed`, so it needs no golden\nwire vector.",
           "properties": {
             "type": {
-              "enum": [
-                "SearchRegistry"
-              ],
+              "const": "SearchRegistry",
               "type": "string"
             }
           },
@@ -1977,41 +1837,37 @@
           "type": "object"
         },
         {
-          "description": "An agent `docs.*` tool call touching a collaborative document (rubric #4 doc-writer). Targets only the knowledge fabric's document store — not the filesystem, a command, the network, or any remote — and every content edit is still gated by the document's collaboration mode (organization docs default to Suggest, so an agent edit lands as a reviewable suggestion), while publishing to Git stays behind the separate approval-gated `PublishDocument` pipeline. Always policy-`Allow`ed like [`RecordMemory`](Self::RecordMemory) and recorded purely so the access is traced; never serialized into a `ToolProposed`, so it needs no golden wire vector.",
+          "description": "An agent `docs.*` tool call touching a collaborative document (rubric #4\ndoc-writer). Targets only the knowledge fabric's document store — not the\nfilesystem, a command, the network, or any remote — and every content\nedit is still gated by the document's collaboration mode (organization\ndocs default to Suggest, so an agent edit lands as a reviewable\nsuggestion), while publishing to Git stays behind the separate\napproval-gated `PublishDocument` pipeline. Always policy-`Allow`ed like\n[`RecordMemory`](Self::RecordMemory) and recorded purely so the access\nis traced; never serialized into a `ToolProposed`, so it needs no golden\nwire vector.",
           "properties": {
             "document_id": {
-              "description": "The document the tool call targets; empty for `docs.create` (the document does not exist yet) and `docs.read` listings.",
+              "description": "The document the tool call targets; empty for `docs.create` (the\ndocument does not exist yet) and `docs.read` listings.",
               "type": "string"
             },
             "summary": {
-              "description": "A short human description of the access (e.g. `docs.edit block p`), for the trace.",
+              "description": "A short human description of the access (e.g. `docs.edit block p`),\nfor the trace.",
               "type": "string"
             },
             "type": {
-              "enum": [
-                "DocumentEdit"
-              ],
+              "const": "DocumentEdit",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "document_id",
-            "summary",
-            "type"
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Query a durable workflow run's graph state (the `workflow.query` runtime tool, rubric 5): nodes, states, dependency edges, and measured costs. A pure read of Codypendent's own durable store — no filesystem, command, network, or remote effect — so it is always policy-`Allow`ed (see the daemon policy engine's explicit arm) and recorded only so the access is traced like any other tool call.",
+          "description": "Query a durable workflow run's graph state (the `workflow.query` runtime\ntool, rubric 5): nodes, states, dependency edges, and measured costs. A\npure read of Codypendent's own durable store — no filesystem, command,\nnetwork, or remote effect — so it is always policy-`Allow`ed (see the\ndaemon policy engine's explicit arm) and recorded only so the access is\ntraced like any other tool call.",
           "properties": {
             "type": {
-              "enum": [
-                "WorkflowQuery"
-              ],
+              "const": "WorkflowQuery",
               "type": "string"
             },
             "workflow_run_id": {
-              "description": "The workflow run being read, or empty when listing the repository's runs (server-derived from the run context / validated args).",
+              "description": "The workflow run being read, or empty when listing the repository's\nruns (server-derived from the run context / validated args).",
               "type": "string"
             }
           },
@@ -2022,15 +1878,13 @@
           "type": "object"
         },
         {
-          "description": "Persist a validated, reviewable workflow manifest in the user's workflow directory. The full structured draft stays tool-local; this bounded preview is what policy, approval UIs, and the audit ledger record.",
+          "description": "Persist a validated, reviewable workflow manifest in the user's workflow\ndirectory. The full structured draft stays tool-local; this bounded\npreview is what policy, approval UIs, and the audit ledger record.",
           "properties": {
             "summary": {
               "type": "string"
             },
             "type": {
-              "enum": [
-                "WorkflowCreate"
-              ],
+              "const": "WorkflowCreate",
               "type": "string"
             },
             "workflow_id": {
@@ -2038,26 +1892,24 @@
             }
           },
           "required": [
-            "summary",
             "type",
-            "workflow_id"
+            "workflow_id",
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Start a named persisted workflow or a validated inline workflow in the current run's repository. Both forms can spend model/tool budget and are therefore explicitly approval-gated.",
+          "description": "Start a named persisted workflow or a validated inline workflow in the\ncurrent run's repository. Both forms can spend model/tool budget and are\ntherefore explicitly approval-gated.",
           "properties": {
             "kind": {
-              "description": "`named` or `inline`, so approval surfaces distinguish persistence from an ephemeral manifest without decoding tool arguments.",
+              "description": "`named` or `inline`, so approval surfaces distinguish persistence\nfrom an ephemeral manifest without decoding tool arguments.",
               "type": "string"
             },
             "summary": {
               "type": "string"
             },
             "type": {
-              "enum": [
-                "WorkflowRun"
-              ],
+              "const": "WorkflowRun",
               "type": "string"
             },
             "workflow_id": {
@@ -2065,18 +1917,18 @@
             }
           },
           "required": [
-            "kind",
-            "summary",
             "type",
-            "workflow_id"
+            "workflow_id",
+            "kind",
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Write a card on the repository task board (the `task.create` / `task.update` / `task.move` runtime tools, rubric 10). Internal coordination state in Codypendent's own store — like a blackboard post it touches no file, command, network, or remote — so policy allows it without an approval gate; the action is recorded so every board write is traced and attributable.",
+          "description": "Write a card on the repository task board (the `task.create` /\n`task.update` / `task.move` runtime tools, rubric 10). Internal\ncoordination state in Codypendent's own store — like a blackboard post it\ntouches no file, command, network, or remote — so policy allows it\nwithout an approval gate; the action is recorded so every board write is\ntraced and attributable.",
           "properties": {
             "repository": {
-              "description": "The canonical repository whose board is written (server-derived from the run context, never model-supplied).",
+              "description": "The canonical repository whose board is written (server-derived from\nthe run context, never model-supplied).",
               "type": "string"
             },
             "summary": {
@@ -2084,41 +1936,37 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "TaskWrite"
-              ],
+              "const": "TaskWrite",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "repository",
-            "summary",
-            "type"
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Read the repository task board (the `task.list` runtime tool). A read of internal state; always policy-`Allow`ed and recorded for the trace.",
+          "description": "Read the repository task board (the `task.list` runtime tool). A read of\ninternal state; always policy-`Allow`ed and recorded for the trace.",
           "properties": {
             "repository": {
               "description": "The canonical repository whose board is read (server-derived).",
               "type": "string"
             },
             "type": {
-              "enum": [
-                "TaskRead"
-              ],
+              "const": "TaskRead",
               "type": "string"
             }
           },
           "required": [
-            "repository",
-            "type"
+            "type",
+            "repository"
           ],
           "type": "object"
         },
         {
-          "description": "Persist a validated multi-model council definition. The summary is a bounded policy preview; the full typed definition remains tool-local.",
+          "description": "Persist a validated multi-model council definition. The summary is a\nbounded policy preview; the full typed definition remains tool-local.",
           "properties": {
             "name": {
               "type": "string"
@@ -2127,21 +1975,19 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "CouncilCreate"
-              ],
+              "const": "CouncilCreate",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "name",
-            "summary",
-            "type"
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Convene a persisted council. This may fan out paid model requests, so it always reaches an explicit approval before execution.",
+          "description": "Convene a persisted council. This may fan out paid model requests, so it\nalways reaches an explicit approval before execution.",
           "properties": {
             "name": {
               "type": "string"
@@ -2150,16 +1996,14 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "CouncilRun"
-              ],
+              "const": "CouncilRun",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "name",
-            "summary",
-            "type"
+            "summary"
           ],
           "type": "object"
         },
@@ -2170,70 +2014,64 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "CouncilResultRead"
-              ],
+              "const": "CouncilResultRead",
               "type": "string"
             }
           },
           "required": [
-            "selector",
-            "type"
+            "type",
+            "selector"
           ],
           "type": "object"
         },
         {
-          "description": "Read the repository's derived code graph (the `graph.callers_of` / `graph.blast_radius` / `graph.tests_covering` runtime tools, outcome 5). A pure read of Codypendent's OWN derived projection — no filesystem, command, network, or remote effect, and the model-supplied symbol or path is matched against stored `code_nodes` rows, never opened. Always policy-`Allow`ed like [`Self::SearchRegistry`], and likewise never serialized into a `ToolProposed`, so it needs no golden wire vector.",
+          "description": "Read the repository's derived code graph (the `graph.callers_of` /\n`graph.blast_radius` / `graph.tests_covering` runtime tools, outcome 5).\nA pure read of Codypendent's OWN derived projection — no filesystem,\ncommand, network, or remote effect, and the model-supplied symbol or path\nis matched against stored `code_nodes` rows, never opened. Always\npolicy-`Allow`ed like [`Self::SearchRegistry`], and likewise never\nserialized into a `ToolProposed`, so it needs no golden wire vector.",
           "properties": {
             "repository": {
-              "description": "The canonical repository whose graph is read (server-derived from the run context, never model-supplied).",
+              "description": "The canonical repository whose graph is read (server-derived from the\nrun context, never model-supplied).",
               "type": "string"
             },
             "summary": {
-              "description": "A short human rendering of the question (e.g. `callers of Router::decide`), for the trace.",
+              "description": "A short human rendering of the question (e.g. `callers of\nRouter::decide`), for the trace.",
               "type": "string"
             },
             "type": {
-              "enum": [
-                "CodeGraphQuery"
-              ],
+              "const": "CodeGraphQuery",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "repository",
-            "summary",
-            "type"
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Assert an edge onto the repository's derived code graph (the `graph.assert_edge` runtime tool) — a relation the parser cannot see, such as a route handler to the service it dispatches to.\n\nA WRITE, and deliberately its own variant rather than a [`Self::CodeGraphQuery`]: recording it as a query would make the audit ledger say the agent read the graph when it changed it. What it writes is Codypendent's OWN derived projection — no filesystem, command, network or remote effect — and it cannot invent a node: both endpoints must already match stored `code_nodes` rows, which are never opened as paths. So it is allowed without an approval gate on the same reasoning as [`Self::TaskWrite`], and recorded so every assertion is traced and attributable. Never serialized into a `ToolProposed`, so it needs no golden wire vector.",
+          "description": "Assert an edge onto the repository's derived code graph (the\n`graph.assert_edge` runtime tool) — a relation the parser cannot see, such\nas a route handler to the service it dispatches to.\n\nA WRITE, and deliberately its own variant rather than a\n[`Self::CodeGraphQuery`]: recording it as a query would make the audit\nledger say the agent read the graph when it changed it. What it writes is\nCodypendent's OWN derived projection — no filesystem, command, network or\nremote effect — and it cannot invent a node: both endpoints must already\nmatch stored `code_nodes` rows, which are never opened as paths. So it is\nallowed without an approval gate on the same reasoning as\n[`Self::TaskWrite`], and recorded so every assertion is traced and\nattributable. Never serialized into a `ToolProposed`, so it needs no\ngolden wire vector.",
           "properties": {
             "repository": {
-              "description": "The canonical repository whose graph is written (server-derived from the run context, never model-supplied).",
+              "description": "The canonical repository whose graph is written (server-derived from\nthe run context, never model-supplied).",
               "type": "string"
             },
             "summary": {
-              "description": "A short human rendering of the assertion (e.g. `assert handle_charge calls ChargeService::run`), for the trace.",
+              "description": "A short human rendering of the assertion (e.g. `assert handle_charge\ncalls ChargeService::run`), for the trace.",
               "type": "string"
             },
             "type": {
-              "enum": [
-                "CodeGraphAssert"
-              ],
+              "const": "CodeGraphAssert",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "repository",
-            "summary",
-            "type"
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Ask the operator one or more structured questions (the `user.ask` core tool, adoption 03). Targets only the session's own human — no filesystem, command, network, or remote effect — so it is always policy-`Allow`ed like [`Self::RecordMemory`] and recorded purely so the ask is traced. Never serialized into a `ToolProposed`, so it needs no golden wire vector.",
+          "description": "Ask the operator one or more structured questions (the `user.ask` core\ntool, adoption 03). Targets only the session's own human — no filesystem,\ncommand, network, or remote effect — so it is always policy-`Allow`ed\nlike [`Self::RecordMemory`] and recorded purely so the ask is traced.\nNever serialized into a `ToolProposed`, so it needs no golden wire vector.",
           "properties": {
             "headers": {
               "description": "The bounded `header` of each question, for the trace.",
@@ -2245,25 +2083,23 @@
             "question_count": {
               "description": "How many questions the call carries.",
               "format": "uint",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "type": {
-              "enum": [
-                "AskUser"
-              ],
+              "const": "AskUser",
               "type": "string"
             }
           },
           "required": [
-            "headers",
+            "type",
             "question_count",
-            "type"
+            "headers"
           ],
           "type": "object"
         },
         {
-          "description": "Restore a run's worktree to a recorded filesystem checkpoint (Adoption 04). Destructive for work done after the checkpoint, so it is always approval-gated; the card names exactly what is rewound.",
+          "description": "Restore a run's worktree to a recorded filesystem checkpoint\n(Adoption 04). Destructive for work done after the checkpoint, so it is\nalways approval-gated; the card names exactly what is rewound.",
           "properties": {
             "commit": {
               "description": "The checkpoint commit being restored to.",
@@ -2272,7 +2108,7 @@
             "ordinal": {
               "description": "The checkpoint's turn ordinal within the run.",
               "format": "uint32",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "run_id": {
@@ -2280,9 +2116,7 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "RestoreCheckpoint"
-              ],
+              "const": "RestoreCheckpoint",
               "type": "string"
             },
             "worktree": {
@@ -2291,44 +2125,42 @@
             }
           },
           "required": [
-            "commit",
-            "ordinal",
-            "run_id",
             "type",
-            "worktree"
+            "run_id",
+            "ordinal",
+            "worktree",
+            "commit"
           ],
           "type": "object"
         },
         {
-          "description": "Write bytes to the standard input of a process the run already spawned (the `shell.write_stdin` unified-exec tool, adoption 09). Sending stdin to a live PTY child (e.g. an approved interactive `bash`) can drive arbitrary execution inside it, so it carries the SAME authority as spawning a command and is approval-gated exactly like [`Self::ExecuteCommand`] — never silently allowed. The raw bytes are deliberately NOT carried (only their length) so a model-echoed secret never lands in the approval card or the audit ledger; the process id and byte count are enough to render the write honestly and to keep an approval single-use per distinct write.",
+          "description": "Write bytes to the standard input of a process the run already spawned\n(the `shell.write_stdin` unified-exec tool, adoption 09). Sending stdin to\na live PTY child (e.g. an approved interactive `bash`) can drive arbitrary\nexecution inside it, so it carries the SAME authority as spawning a command\nand is approval-gated exactly like [`Self::ExecuteCommand`] — never\nsilently allowed. The raw bytes are deliberately NOT carried (only their\nlength) so a model-echoed secret never lands in the approval card or the\naudit ledger; the process id and byte count are enough to render the write\nhonestly and to keep an approval single-use per distinct write.",
           "properties": {
             "byte_len": {
-              "description": "The number of stdin bytes written (the payload itself is never carried, so no echoed secret reaches the ledger).",
+              "description": "The number of stdin bytes written (the payload itself is never carried,\nso no echoed secret reaches the ledger).",
               "format": "uint",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "process_id": {
-              "description": "The id of the already-running process whose stdin is written (server-tracked; the model names an existing process, never spawns one here).",
+              "description": "The id of the already-running process whose stdin is written\n(server-tracked; the model names an existing process, never spawns one\nhere).",
               "format": "int32",
               "type": "integer"
             },
             "type": {
-              "enum": [
-                "WriteProcessStdin"
-              ],
+              "const": "WriteProcessStdin",
               "type": "string"
             }
           },
           "required": [
-            "byte_len",
+            "type",
             "process_id",
-            "type"
+            "byte_len"
           ],
           "type": "object"
         },
         {
-          "description": "Offer the operator a mode switch and, on their approval, enqueue the next turn in `target` (adoption 19: `plan_enter` / `plan_exit`). Targets only the session's own human (a yes/no question) and its own prompt queue — no filesystem, command, network, or remote effect — so it is always policy-`Allow`ed like [`Self::AskUser`] and recorded purely so the transition offer is traced. Never serialized into a `ToolProposed`.",
+          "description": "Offer the operator a mode switch and, on their approval, enqueue the\nnext turn in `target` (adoption 19: `plan_enter` / `plan_exit`). Targets\nonly the session's own human (a yes/no question) and its own prompt\nqueue — no filesystem, command, network, or remote effect — so it is\nalways policy-`Allow`ed like [`Self::AskUser`] and recorded purely so the\ntransition offer is traced. Never serialized into a `ToolProposed`.",
           "properties": {
             "target": {
               "allOf": [
@@ -2336,46 +2168,40 @@
                   "$ref": "#/definitions/AgentMode"
                 }
               ],
-              "description": "The mode the accepted continuation runs in (`Plan` from `plan_enter`, `Build` from `plan_exit`)."
+              "description": "The mode the accepted continuation runs in (`Plan` from\n`plan_enter`, `Build` from `plan_exit`)."
             },
             "type": {
-              "enum": [
-                "PlanTransition"
-              ],
+              "const": "PlanTransition",
               "type": "string"
             }
           },
           "required": [
-            "target",
-            "type"
+            "type",
+            "target"
           ],
           "type": "object"
         },
         {
-          "description": "Read a named brokered secret via the secret broker (Milestone 5). Always policy-`Allow`ed within the declaration ceiling; secret material is resolved per call at the transport boundary without being handed to untrusted guest code.",
+          "description": "Read a named brokered secret via the secret broker (Milestone 5).\nAlways policy-`Allow`ed within the declaration ceiling; secret material\nis resolved per call at the transport boundary without being handed to\nuntrusted guest code.",
           "properties": {
             "name": {
               "type": "string"
             },
             "type": {
-              "enum": [
-                "ReadSecret"
-              ],
+              "const": "ReadSecret",
               "type": "string"
             }
           },
           "required": [
-            "name",
-            "type"
+            "type",
+            "name"
           ],
           "type": "object"
         },
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -2407,7 +2233,7 @@
       "description": "How a question was resolved.",
       "oneOf": [
         {
-          "description": "One answer array per question, in question order; each answer is the selected labels (custom text is carried verbatim as a label).",
+          "description": "One answer array per question, in question order; each answer is the\nselected labels (custom text is carried verbatim as a label).",
           "properties": {
             "answers": {
               "items": {
@@ -2419,20 +2245,18 @@
               "type": "array"
             },
             "type": {
-              "enum": [
-                "Answered"
-              ],
+              "const": "Answered",
               "type": "string"
             }
           },
           "required": [
-            "answers",
-            "type"
+            "type",
+            "answers"
           ],
           "type": "object"
         },
         {
-          "description": "The user dismissed the question; `feedback` is the optional typed correction fed back to the model (the CorrectedError port).",
+          "description": "The user dismissed the question; `feedback` is the optional typed\ncorrection fed back to the model (the CorrectedError port).",
           "properties": {
             "feedback": {
               "type": [
@@ -2441,9 +2265,7 @@
               ]
             },
             "type": {
-              "enum": [
-                "Rejected"
-              ],
+              "const": "Rejected",
               "type": "string"
             }
           },
@@ -2455,9 +2277,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -2469,7 +2289,7 @@
       ]
     },
     "QuestionPrompt": {
-      "description": "One question as asked. `custom` is carried on the wire but deliberately NOT advertised in the tool schema — the model can never disable free-text answers (opencode's Prompt/Info split).",
+      "description": "One question as asked. `custom` is carried on the wire but deliberately NOT\nadvertised in the tool schema — the model can never disable free-text\nanswers (opencode's Prompt/Info split).",
       "properties": {
         "custom": {
           "default": true,
@@ -2498,14 +2318,14 @@
         }
       },
       "required": [
+        "question",
         "header",
-        "options",
-        "question"
+        "options"
       ],
       "type": "object"
     },
     "Risk": {
-      "description": "A structured risk assessment attached to a proposed action or approval request. Chapter 14 leaves the exact shape open at Phase 1; this is the minimal reasonable form — a severity level plus human-readable reasons.",
+      "description": "A structured risk assessment attached to a proposed action or approval\nrequest. Chapter 14 leaves the exact shape open at Phase 1; this is the\nminimal reasonable form — a severity level plus human-readable reasons.",
       "properties": {
         "level": {
           "$ref": "#/definitions/RiskLevel"
@@ -2528,9 +2348,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Low"
-              ],
+              "const": "Low",
               "type": "string"
             }
           },
@@ -2542,9 +2360,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Medium"
-              ],
+              "const": "Medium",
               "type": "string"
             }
           },
@@ -2556,9 +2372,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "High"
-              ],
+              "const": "High",
               "type": "string"
             }
           },
@@ -2570,9 +2384,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Critical"
-              ],
+              "const": "Critical",
               "type": "string"
             }
           },
@@ -2584,9 +2396,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -2598,7 +2408,7 @@
       ]
     },
     "RunDisposition": {
-      "description": "The terminal outcome of a run, carried by `RunCompleted`.\n\nChapter 04 names the terminal `RunState`s but leaves the disposition detail open at Phase 1; this is the minimal reasonable shape — the terminal kind plus a short human-readable summary or reason.",
+      "description": "The terminal outcome of a run, carried by `RunCompleted`.\n\nChapter 04 names the terminal `RunState`s but leaves the disposition detail\nopen at Phase 1; this is the minimal reasonable shape — the terminal kind\nplus a short human-readable summary or reason.",
       "oneOf": [
         {
           "properties": {
@@ -2609,9 +2419,7 @@
               ]
             },
             "type": {
-              "enum": [
-                "Completed"
-              ],
+              "const": "Completed",
               "type": "string"
             }
           },
@@ -2631,21 +2439,19 @@
                   "type": "null"
                 }
               ],
-              "description": "The structured half of the failure: a stable code, whether a retry could succeed, and the affordance a client should offer — derived from the typed error where one exists, never from `reason`'s text. Absent from older daemons and from failures nothing has classified; a client reads it first and falls back to `reason`."
+              "description": "The structured half of the failure: a stable code, whether a retry\ncould succeed, and the affordance a client should offer — derived\nfrom the typed error where one exists, never from `reason`'s\ntext. Absent from older daemons and from failures nothing has\nclassified; a client reads it first and falls back to `reason`."
             },
             "reason": {
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Failed"
-              ],
+              "const": "Failed",
               "type": "string"
             }
           },
           "required": [
-            "reason",
-            "type"
+            "type",
+            "reason"
           ],
           "type": "object"
         },
@@ -2658,9 +2464,7 @@
               ]
             },
             "type": {
-              "enum": [
-                "Cancelled"
-              ],
+              "const": "Cancelled",
               "type": "string"
             }
           },
@@ -2672,9 +2476,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -2686,14 +2488,12 @@
       ]
     },
     "RunState": {
-      "description": "The lifecycle state of a run (Chapter 04). Transitions are persisted before they are exposed to clients.",
+      "description": "The lifecycle state of a run (Chapter 04). Transitions are persisted before\nthey are exposed to clients.",
       "oneOf": [
         {
           "properties": {
             "type": {
-              "enum": [
-                "Queued"
-              ],
+              "const": "Queued",
               "type": "string"
             }
           },
@@ -2705,9 +2505,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Preparing"
-              ],
+              "const": "Preparing",
               "type": "string"
             }
           },
@@ -2719,9 +2517,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Running"
-              ],
+              "const": "Running",
               "type": "string"
             }
           },
@@ -2733,9 +2529,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "WaitingForApproval"
-              ],
+              "const": "WaitingForApproval",
               "type": "string"
             }
           },
@@ -2747,9 +2541,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "WaitingForUserInput"
-              ],
+              "const": "WaitingForUserInput",
               "type": "string"
             }
           },
@@ -2761,9 +2553,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Paused"
-              ],
+              "const": "Paused",
               "type": "string"
             }
           },
@@ -2775,9 +2565,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Recovering"
-              ],
+              "const": "Recovering",
               "type": "string"
             }
           },
@@ -2789,9 +2577,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Completed"
-              ],
+              "const": "Completed",
               "type": "string"
             }
           },
@@ -2803,9 +2589,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Failed"
-              ],
+              "const": "Failed",
               "type": "string"
             }
           },
@@ -2817,9 +2601,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Cancelled"
-              ],
+              "const": "Cancelled",
               "type": "string"
             }
           },
@@ -2831,9 +2613,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -2845,14 +2625,12 @@
       ]
     },
     "ToolOutcome": {
-      "description": "The outcome of a completed tool call, carried by `ToolCompleted`.\n\nChapter 03 lists tool-completed as an event category without fixing its payload; this is the minimal reasonable shape — success, or failure with a short message. Bulk output travels as an `ArtifactRef`, never here.",
+      "description": "The outcome of a completed tool call, carried by `ToolCompleted`.\n\nChapter 03 lists tool-completed as an event category without fixing its\npayload; this is the minimal reasonable shape — success, or failure with a\nshort message. Bulk output travels as an `ArtifactRef`, never here.",
       "oneOf": [
         {
           "properties": {
             "type": {
-              "enum": [
-                "Succeeded"
-              ],
+              "const": "Succeeded",
               "type": "string"
             }
           },
@@ -2867,24 +2645,20 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Failed"
-              ],
+              "const": "Failed",
               "type": "string"
             }
           },
           "required": [
-            "message",
-            "type"
+            "type",
+            "message"
           ],
           "type": "object"
         },
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -2896,53 +2670,51 @@
       ]
     },
     "UsageCoverage": {
-      "description": "Completeness of the measured subtotal. Requests count calls to the model driver, including failed/cancelled calls; each measured dimension counts the calls that reported it. Retries without their own usage leave the subtotal partial even when the final attempt reports a measurement. Absent metadata on older events means coverage is unknown.",
+      "description": "Completeness of the measured subtotal. Requests count calls to the model\ndriver, including failed/cancelled calls; each measured dimension counts\nthe calls that reported it. Retries without their own usage leave the\nsubtotal partial even when the final attempt reports a measurement.\nAbsent metadata on older events means coverage is unknown.",
       "properties": {
         "completion_requests": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "cost_requests": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "prompt_requests": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "requests": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "unmeasured_retries": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "completion_requests",
-        "cost_requests",
+        "requests",
         "prompt_requests",
-        "requests"
+        "completion_requests",
+        "cost_requests"
       ],
       "type": "object"
     },
     "UserAction": {
-      "description": "A machine-readable hint about how the user could resolve an error, so the client can render the right affordance instead of parsing `message`.",
+      "description": "A machine-readable hint about how the user could resolve an error, so the\nclient can render the right affordance instead of parsing `message`.",
       "oneOf": [
         {
           "description": "Retry the same request.",
           "properties": {
             "type": {
-              "enum": [
-                "Retry"
-              ],
+              "const": "Retry",
               "type": "string"
             }
           },
@@ -2955,9 +2727,7 @@
           "description": "Re-establish identity or re-authorise.",
           "properties": {
             "type": {
-              "enum": [
-                "Reauthenticate"
-              ],
+              "const": "Reauthenticate",
               "type": "string"
             }
           },
@@ -2970,9 +2740,7 @@
           "description": "An approval is required before the action can proceed.",
           "properties": {
             "type": {
-              "enum": [
-                "GrantApproval"
-              ],
+              "const": "GrantApproval",
               "type": "string"
             }
           },
@@ -2985,9 +2753,7 @@
           "description": "The active policy must be widened or changed.",
           "properties": {
             "type": {
-              "enum": [
-                "AdjustPolicy"
-              ],
+              "const": "AdjustPolicy",
               "type": "string"
             }
           },
@@ -3000,9 +2766,7 @@
           "description": "The model or provider configuration needs attention.",
           "properties": {
             "type": {
-              "enum": [
-                "ReconfigureModel"
-              ],
+              "const": "ReconfigureModel",
               "type": "string"
             }
           },
@@ -3015,9 +2779,7 @@
           "description": "Nothing automatic; escalate to a human/support.",
           "properties": {
             "type": {
-              "enum": [
-                "ContactSupport"
-              ],
+              "const": "ContactSupport",
               "type": "string"
             }
           },
@@ -3029,9 +2791,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -3041,6 +2801,10 @@
           "type": "object"
         }
       ]
+    },
+    "UserId": {
+      "description": "User identifiers are strings in the personal product (OS user or configured\nidentity), not UUIDs.",
+      "type": "string"
     }
   },
   "properties": {
@@ -3070,15 +2834,15 @@
     },
     "sequence": {
       "format": "uint64",
-      "minimum": 0.0,
+      "minimum": 0,
       "type": "integer"
     }
   },
   "required": [
-    "actor",
-    "body",
+    "sequence",
     "occurred_at",
-    "sequence"
+    "actor",
+    "body"
   ],
   "title": "SessionEvent",
   "type": "object"

@@ -186,6 +186,50 @@ mod tests {
         let rendered = super::super::graph::render_graph_answer(&answer);
         assert!(rendered.chars().count() < 16_200);
         assert!(rendered.contains("Graph output truncated"));
+        assert!(rendered.contains(&answer.hits[0].id.to_string()));
+        assert!(rendered.contains("src/file.rs"));
         assert!(rendered.contains("next_offset: 1"));
+
+        let mut page = answer;
+        let mut rows = Vec::new();
+        for i in 0..40 {
+            let mut hit = page.hits[0].clone();
+            hit.id = codypendent_protocol::CodeNodeId::new();
+            hit.source_path = format!("src/{i}.rs");
+            rows.push(hit);
+        }
+        page.total = rows.len();
+        let mut seen = Vec::new();
+        let mut offset = 0;
+        loop {
+            page.hits = rows[offset..].to_vec();
+            let meta = page.traversal.as_mut().unwrap();
+            meta.offset = offset;
+            meta.limit = 40;
+            meta.next_offset = None;
+            let text = super::super::graph::render_graph_answer(&page);
+            assert!(text.chars().count() <= 16_000);
+            seen.extend(
+                text.lines()
+                    .filter_map(|line| line.strip_prefix("node_id: "))
+                    .map(|row| row.split_whitespace().next().unwrap().to_owned()),
+            );
+            let Some(next) = text
+                .lines()
+                .find_map(|line| line.strip_prefix("next_offset: "))
+            else {
+                break;
+            };
+            let next = next.parse::<usize>().unwrap();
+            assert!(next > offset);
+            assert_eq!(next, seen.len());
+            offset = next;
+        }
+        assert_eq!(
+            seen,
+            rows.iter()
+                .map(|hit| hit.id.to_string())
+                .collect::<Vec<_>>()
+        );
     }
 }

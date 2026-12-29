@@ -1,6 +1,11 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "UserId": {
+      "description": "Stable identity of a human user in the control plane.",
+      "format": "uuid",
+      "type": "string"
+    },
     "UserState": {
       "description": "Lifecycle state of a user account.",
       "oneOf": [
@@ -13,10 +18,8 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer state. Never treated as active.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
@@ -32,8 +35,7 @@
       "type": "string"
     },
     "id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/UserId"
     },
     "primary_email": {
       "type": [
@@ -50,10 +52,10 @@
     }
   },
   "required": [
-    "created_at",
-    "display_name",
     "id",
+    "display_name",
     "state",
+    "created_at",
     "updated_at"
   ],
   "title": "User",

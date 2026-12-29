@@ -3531,6 +3531,7 @@ fn markdown_style(role: SpanRole, theme: &Theme) -> Style {
             .add_modifier(Modifier::BOLD),
         SpanRole::TableCell => Style::default().fg(theme.agent.model_text),
         SpanRole::TableRule => Style::default().fg(theme.surface.border),
+        SpanRole::CodeLabel => theme.heading(),
         SpanRole::CodePlain => Style::default().fg(theme.text.primary),
         SpanRole::CodeToken(SyntaxRole::Keyword) => Style::default().fg(theme.syntax.keyword),
         SpanRole::CodeToken(SyntaxRole::Literal) => Style::default().fg(theme.syntax.literal),

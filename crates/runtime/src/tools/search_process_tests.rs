@@ -5,6 +5,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+// Executing a fresh script can take several seconds on a loaded host. Keep
+// startup separate from the virtual deadlines exercised by the timeout test.
+const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
+const SEARCH_BUDGET: Duration = Duration::from_secs(60);
+
 struct SearchFixture {
     root: tempfile::TempDir,
     executable: PathBuf,
@@ -68,7 +73,7 @@ async fn killed_search_retries_only_once_and_returns_the_successful_attempt() {
         fixture.match_line(),
         fixture.match_line(),
     ));
-    let result = fixture.search(Duration::from_secs(2)).await.unwrap();
+    let result = fixture.search(SEARCH_BUDGET).await.unwrap();
     assert_eq!(fixture.attempts(), 2);
     assert_eq!(result.matches.len(), 1);
     assert_eq!(result.matches[0].line_number, 7);
@@ -78,11 +83,7 @@ async fn killed_search_retries_only_once_and_returns_the_successful_attempt() {
 #[tokio::test]
 async fn repeated_kills_surface_the_actual_failure_after_two_attempts() {
     let fixture = SearchFixture::new("kill -KILL $$");
-    let error = fixture
-        .search(Duration::from_secs(2))
-        .await
-        .unwrap_err()
-        .to_string();
+    let error = fixture.search(SEARCH_BUDGET).await.unwrap_err().to_string();
     assert_eq!(fixture.attempts(), 2);
     assert!(error.contains("SIGKILL"), "{error}");
     assert!(
@@ -94,22 +95,14 @@ async fn repeated_kills_surface_the_actual_failure_after_two_attempts() {
 #[tokio::test]
 async fn interrupted_exit_137_is_retried_but_other_failures_are_not() {
     let fixture = SearchFixture::new("exit 137");
-    let error = fixture
-        .search(Duration::from_secs(2))
-        .await
-        .unwrap_err()
-        .to_string();
+    let error = fixture.search(SEARCH_BUDGET).await.unwrap_err().to_string();
     assert_eq!(fixture.attempts(), 2);
     assert!(error.contains("137"), "{error}");
     assert!(error.contains("2 attempts total"), "{error}");
 
     for message in ["regex parse error", "file not found", "permission denied"] {
         let fixture = SearchFixture::new(&format!("printf '%s' '{message}' >&2\nexit 2"));
-        let error = fixture
-            .search(Duration::from_secs(2))
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = fixture.search(SEARCH_BUDGET).await.unwrap_err().to_string();
         assert_eq!(fixture.attempts(), 1);
         assert!(error.contains(message), "{error}");
         assert!(error.contains('2'), "{error}");
@@ -124,11 +117,7 @@ async fn a_failed_search_does_not_return_partial_matches_as_a_success() {
         "printf '%s\\n' '{}'\nprintf 'unreadable directory' >&2\nexit 2",
         fixture.match_line(),
     ));
-    let error = fixture
-        .search(Duration::from_secs(2))
-        .await
-        .unwrap_err()
-        .to_string();
+    let error = fixture.search(SEARCH_BUDGET).await.unwrap_err().to_string();
     assert!(error.contains("unreadable directory"), "{error}");
     assert_eq!(fixture.attempts(), 1);
 }
@@ -136,7 +125,7 @@ async fn a_failed_search_does_not_return_partial_matches_as_a_success() {
 #[tokio::test]
 async fn no_matches_is_a_success_without_a_retry() {
     let fixture = SearchFixture::new("exit 1");
-    let result = fixture.search(Duration::from_secs(2)).await.unwrap();
+    let result = fixture.search(SEARCH_BUDGET).await.unwrap();
     assert!(result.matches.is_empty());
     assert!(!result.truncated);
     assert_eq!(fixture.attempts(), 1);
@@ -149,7 +138,7 @@ async fn intentional_match_cap_kills_are_successful_and_never_retried() {
         "while :; do printf '%s\\n' '{}'; done",
         fixture.match_line()
     ));
-    let result = fixture.search(Duration::from_secs(2)).await.unwrap();
+    let result = fixture.search(SEARCH_BUDGET).await.unwrap();
     assert_eq!(result.matches.len(), MATCH_CAP);
     assert!(result.truncated);
     assert_eq!(fixture.attempts(), 1);
@@ -157,22 +146,57 @@ async fn intentional_match_cap_kills_are_successful_and_never_retried() {
 
 #[tokio::test]
 async fn timed_out_search_gets_one_retry_inside_the_shared_deadline() {
+    // A blocking task prevents Tokio from auto-advancing the paused clock
+    // while the real subprocess starts. Advance only once the shell has
+    // committed to sleeping, so a slow exec never consumes a retry.
+    async fn wait_for_sleep(
+        fixture: &SearchFixture,
+        search: std::pin::Pin<
+            &mut impl std::future::Future<Output = Result<SearchResults, ToolError>>,
+        >,
+        attempt: u64,
+    ) {
+        let marker = fixture.executable.with_extension("slept");
+        let ready = tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            while !marker.metadata().is_ok_and(|m| m.len() >= attempt) {
+                assert!(
+                    started.elapsed() < CHILD_TIMEOUT,
+                    "attempt {attempt} did not start"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        tokio::select! {
+            result = search => panic!("search ended before timeout: {result:?}"),
+            result = ready => result.unwrap(),
+        }
+    }
+
     let fixture = SearchFixture::new("");
     fixture.write_body(&format!(
-        "if [ ! -f \"$0.slept\" ]; then : > \"$0.slept\"; exec /bin/sleep 5; fi\nprintf '%s\\n' '{}'",
+        "if [ ! -f \"$0.slept\" ]; then printf x >> \"$0.slept\"; exec /bin/sleep 120; fi\nprintf '%s\\n' '{}'",
         fixture.match_line(),
     ));
-    let result = fixture.search(Duration::from_secs(2)).await.unwrap();
+    tokio::time::pause();
+    let mut search = Box::pin(fixture.search(SEARCH_BUDGET));
+    wait_for_sleep(&fixture, search.as_mut(), 1).await;
+    tokio::time::advance(SEARCH_BUDGET / 2).await;
+    tokio::time::resume();
+    let result = search.await.unwrap();
     assert_eq!(result.matches.len(), 1);
     assert_eq!(fixture.attempts(), 2);
 
-    let fixture = SearchFixture::new("exec /bin/sleep 5");
-    let started = std::time::Instant::now();
-    let error = fixture
-        .search(Duration::from_millis(800))
-        .await
-        .unwrap_err();
-    let error = error.to_string();
+    let fixture = SearchFixture::new("printf x >> \"$0.slept\"\nexec /bin/sleep 120");
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let budget = Duration::from_millis(800);
+    let mut search = Box::pin(fixture.search(budget));
+    wait_for_sleep(&fixture, search.as_mut(), 1).await;
+    // Simulate a delayed first timeout. Only 200 ms can remain for the retry.
+    tokio::time::advance(Duration::from_millis(600)).await;
+    wait_for_sleep(&fixture, search.as_mut(), 2).await;
+    let error = search.await.unwrap_err().to_string();
     assert!(error.contains("workspace.search"), "{error}");
     assert!(error.contains("timed out"), "{error}");
     assert!(
@@ -180,7 +204,7 @@ async fn timed_out_search_gets_one_retry_inside_the_shared_deadline() {
         "{error}"
     );
     assert_eq!(fixture.attempts(), 2);
-    assert!(started.elapsed() < Duration::from_millis(1400));
+    assert!((budget..=budget + Duration::from_millis(1)).contains(&started.elapsed()));
 }
 
 #[tokio::test]
@@ -188,11 +212,7 @@ async fn stderr_is_drained_concurrently_and_kept_within_the_capture_bound() {
     let fixture = SearchFixture::new(
         "i=0; while [ $i -lt 2000 ]; do printf 'bounded-error-message' >&2; i=$((i+1)); done\nexit 2",
     );
-    let error = fixture
-        .search(Duration::from_secs(2))
-        .await
-        .unwrap_err()
-        .to_string();
+    let error = fixture.search(SEARCH_BUDGET).await.unwrap_err().to_string();
     assert!(error.contains("bounded-error-message"));
     assert!(error.ends_with('…'));
     assert!(error.len() < MAX_ERROR_BYTES + 100);
@@ -214,7 +234,7 @@ async fn retries_keep_the_original_pattern_glob_and_scope() {
         },
         &PathScope::new(vec![root.clone()], vec![root.join("source.rs")]),
         &fixture.executable,
-        Duration::from_secs(2),
+        SEARCH_BUDGET,
     )
     .await
     .unwrap();
@@ -231,24 +251,28 @@ async fn retries_keep_the_original_pattern_glob_and_scope() {
 
 #[tokio::test]
 async fn cancelling_the_search_kills_its_child_without_retrying() {
-    let fixture = SearchFixture::new("printf '%s' $$ > \"$0.pid\"\nexec /bin/sleep 5");
-    let mut search = Box::pin(fixture.search(Duration::from_secs(2)));
+    let fixture = SearchFixture::new("printf '%s' $$ > \"$0.pid\"\nexec /bin/sleep 120");
+    let mut search = Box::pin(fixture.search(SEARCH_BUDGET));
     let pid_file = fixture.executable.with_extension("pid");
-    let pid = tokio::time::timeout(Duration::from_secs(1), async {
+    let pid = tokio::time::timeout(CHILD_TIMEOUT, async {
         loop {
             tokio::select! {
                 result = &mut search => panic!("search ended before cancellation: {result:?}"),
                 _ = tokio::time::sleep(Duration::from_millis(5)) => {},
             }
-            if let Ok(pid) = std::fs::read_to_string(&pid_file) {
-                break rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap();
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|pid| pid.parse().ok())
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                break pid;
             }
         }
     })
     .await
     .unwrap();
     drop(search);
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(CHILD_TIMEOUT, async {
         while rustix::process::test_kill_process(pid).is_ok() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

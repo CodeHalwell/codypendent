@@ -1,5 +1,5 @@
 use codypendent_daemon::executor::RunLaunch;
-use codypendent_protocol::{ModelId, HOSTED_AUTO_MODEL_ID, HOSTED_CRITIQUE_MODEL_ID};
+use codypendent_protocol::{ModelId, RunId, HOSTED_AUTO_MODEL_ID, HOSTED_CRITIQUE_MODEL_ID};
 use codypendent_runtime::{
     harness_profile::is_hosted_auto_route,
     models::{ModelConfig, ModelRegistry},
@@ -12,6 +12,8 @@ use crate::hosted_difficulty::{HostedDifficulty, HostedTierPreference, DIFFICULT
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HostedAutoConfig {
+    #[serde(default)]
+    pub(crate) subscriptions: bool,
     primary: HostedTier,
     stronger: HostedTier,
 }
@@ -35,6 +37,9 @@ impl HostedTier {
 pub(crate) struct HostedChoice {
     pub model: ModelId,
     pub retry: Option<ModelId>,
+    /// Same subscription, selectable before the first prompt if the live
+    /// catalog lacks the preferred model. Never used for a verification retry.
+    pub acp_fallback: Option<ModelId>,
     pub note: String,
 }
 
@@ -46,6 +51,28 @@ pub(crate) fn is_hosted_auto(launch: &RunLaunch) -> bool {
 }
 
 impl HostedAutoConfig {
+    pub(crate) async fn select(
+        &self,
+        data: &std::path::Path,
+        registry: &ModelRegistry,
+        difficulty: HostedDifficulty,
+        run: Option<RunId>,
+        scope: &str,
+    ) -> Result<HostedChoice, String> {
+        if self.subscriptions {
+            return crate::subscription_auto::choose(
+                data,
+                registry,
+                self.primary.ids(),
+                self.stronger.ids(),
+                difficulty,
+                run,
+                scope,
+            );
+        }
+        self.choose(registry, difficulty).await
+    }
+
     fn validate_routes(&self, registry: &ModelRegistry) -> Result<(), String> {
         let primary = self.primary.ids();
         let stronger = self.stronger.ids();
@@ -79,6 +106,7 @@ impl HostedAutoConfig {
             return Ok(HostedChoice {
                 model: model.clone(),
                 retry: None,
+                acp_fallback: None,
                 note: format!(
                     "Hosted Auto selected `{model}` (stronger tier; {}; {DIFFICULTY_POLICY}).",
                     difficulty.reason,
@@ -106,6 +134,7 @@ impl HostedAutoConfig {
         Ok(HostedChoice {
             model: model.clone(),
             retry,
+            acp_fallback: None,
             note,
         })
     }

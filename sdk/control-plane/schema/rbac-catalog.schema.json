@@ -24,8 +24,7 @@
         "repositories": {
           "description": "Repositories to which this approval grant is restricted.",
           "items": {
-            "format": "uuid",
-            "type": "string"
+            "$ref": "#/definitions/RepositoryId"
           },
           "type": [
             "array",
@@ -36,48 +35,36 @@
       "type": "object"
     },
     "ControlPlaneRole": {
-      "description": "Standard control-plane roles.\n\nOrdering is by privilege, ascending, with `Unknown` lowest — but it is implemented via [`ControlPlaneRole::privilege_rank`] rather than derived. `#[serde(other)]` must sit on the **last** variant, while the fail-closed invariant needs `Unknown` to rank **below** every named role; a derived `Ord` cannot satisfy both, and deriving it after moving `Unknown` last would silently invert the ranking into \"unknown outranks everything\".",
+      "description": "Standard control-plane roles.\n\nOrdering is by privilege, ascending, with `Unknown` lowest — but it is\nimplemented via [`ControlPlaneRole::privilege_rank`] rather than derived.\n`#[serde(other)]` must sit on the **last** variant, while the fail-closed\ninvariant needs `Unknown` to rank **below** every named role; a derived `Ord`\ncannot satisfy both, and deriving it after moving `Unknown` last would\nsilently invert the ranking into \"unknown outranks everything\".",
       "oneOf": [
         {
+          "const": "observer",
           "description": "Read-only access to metadata.",
-          "enum": [
-            "observer"
-          ],
           "type": "string"
         },
         {
+          "const": "contributor",
           "description": "Read and write access to sessions, code graph, and artifacts.",
-          "enum": [
-            "contributor"
-          ],
           "type": "string"
         },
         {
+          "const": "approver",
           "description": "Authorized to grant approvals within an explicit action scope.",
-          "enum": [
-            "approver"
-          ],
           "type": "string"
         },
         {
+          "const": "maintainer",
           "description": "Administrative control over repositories and teams within the organization.",
-          "enum": [
-            "maintainer"
-          ],
           "type": "string"
         },
         {
+          "const": "organization-admin",
           "description": "Full administrative control over the entire organization.",
-          "enum": [
-            "organization-admin"
-          ],
           "type": "string"
         },
         {
-          "description": "Unrecognized or newer role name. Ranks below every named role and `permits` denies every action for it.",
-          "enum": [
-            "unknown"
-          ],
+          "const": "unknown",
+          "description": "Unrecognized or newer role name. Ranks below every named role and\n`permits` denies every action for it.",
           "type": "string"
         }
       ]
@@ -103,27 +90,36 @@
           ]
         },
         "repository_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RepositoryId"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "role": {
           "$ref": "#/definitions/ControlPlaneRole"
         },
         "team_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TeamId"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "user_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UserId"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },
@@ -131,6 +127,16 @@
         "role"
       ],
       "type": "object"
+    },
+    "GrantId": {
+      "description": "Stable identity of an RBAC role grant.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "OrganizationId": {
+      "description": "Stable identity of an organization.",
+      "format": "uuid",
+      "type": "string"
     },
     "RbacAction": {
       "description": "Granular actions protected by control-plane RBAC.",
@@ -150,20 +156,22 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer action name. No role ever permits it.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "RepositoryId": {
+      "description": "Stable identity of a registered repository in the control plane.",
+      "format": "uuid",
+      "type": "string"
     },
     "RevokeRoleGrantRequest": {
       "description": "Request to revoke an existing role grant.",
       "properties": {
         "grant_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/GrantId"
         }
       },
       "required": [
@@ -197,24 +205,24 @@
           "type": "string"
         },
         "granted_by": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/UserId"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/GrantId"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "repository_id": {
-          "description": "Optional repository scope (None = organization-wide).",
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RepositoryId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional repository scope (None = organization-wide)."
         },
         "revoked_at": {
           "format": "date-time",
@@ -227,29 +235,45 @@
           "$ref": "#/definitions/ControlPlaneRole"
         },
         "team_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TeamId"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "user_id": {
-          "description": "Exactly one of user_id or team_id must be set.",
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UserId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exactly one of user_id or team_id must be set."
         }
       },
       "required": [
-        "granted_at",
-        "granted_by",
         "id",
         "organization_id",
-        "role"
+        "role",
+        "granted_by",
+        "granted_at"
       ],
       "type": "object"
+    },
+    "TeamId": {
+      "description": "Stable identity of a team (or workspace) within an organization.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "UserId": {
+      "description": "Stable identity of a human user in the control plane.",
+      "format": "uuid",
+      "type": "string"
     }
   },
   "properties": {
@@ -273,12 +297,12 @@
     }
   },
   "required": [
+    "role",
     "action",
     "action_scope",
-    "create_grant",
     "grant",
-    "revoke_grant",
-    "role"
+    "create_grant",
+    "revoke_grant"
   ],
   "title": "RbacCatalog",
   "type": "object"

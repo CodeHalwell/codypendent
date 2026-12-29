@@ -87,7 +87,7 @@ pub fn for_tools(names: &[String]) -> String {
         }
     };
 
-    when_offered("graph.project", "Use paths returned from the active checkout. An empty filtered result can include suggested_call. A schema example does not establish that a file exists.");
+    when_offered("graph.project", "For a behaviour or bug, use view=discover and a short query to locate definitions, caller candidates and likely tests. Trace a call chain with caller -> callee, qualifying ambiguous names with path#symbol. Use inspection metadata on source reads or discovery pages to find relevant lines. Verify test candidates in source and respect limits on running checks. Use paths returned from the active checkout. An empty filtered result can include suggested_call. A schema example does not establish that a file exists.");
     when_offered("workspace.list_directory", "List one directory to see its immediate entries. Check truncation before claiming that a path is absent.");
     when_offered("workspace.read_file", "Read the relevant lines or byte page. Follow next_offset only if the missing evidence lies beyond this page.");
     when_offered(READ_FILES, "Read 2–4 known, independent paths in one call. Follow a page cursor with workspace.read_file.");

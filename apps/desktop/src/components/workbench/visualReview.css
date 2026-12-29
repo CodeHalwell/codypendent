@@ -1,0 +1,16 @@
+.visual-review { container-type:inline-size; flex:1; }
+.wb-preview .visual-review button { padding:6px 9px; font-size:12px; border:1px solid var(--cody-border); background:var(--cody-panel-raised); }
+.wb-preview .visual-review button.vr-primary { background:var(--cody-text); color:var(--cody-panel); }
+.visual-review .studio-row strong { margin-right:auto; }
+.visual-review .studio-row label { display:inline-flex; align-items:center; gap:5px; font-size:12px; }
+.visual-review .studio-row button { text-transform:capitalize; }
+.visual-review select { width:100%; margin:10px 0; }
+.visual-review code { overflow-wrap:anywhere; color:var(--cody-accent); }
+.vr-compare { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr)); gap:12px; }
+.vr-compare figure { min-width:0; margin:0; }
+.vr-compare figcaption { display:flex; justify-content:space-between; margin:5px 0; font-size:12px; }
+.vr-compare a { color:var(--cody-link); }
+.vr-frame { position:relative; margin:auto; border:1px solid var(--cody-border); border-radius:8px; overflow:hidden; }
+.vr-frame img { display:block; width:100%; }
+.vr-frame img[data-selectable=true] { cursor:crosshair; }
+.vr-frame i { position:absolute; outline:2px solid #4598ff; background:#4598ff35; pointer-events:none; }

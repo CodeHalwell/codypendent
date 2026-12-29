@@ -2,7 +2,7 @@ import { NAV_GROUPS, type DesktopView } from "../components/Navigation.js";
 
 const recipes = {
   onboarding: { tools: ["desktop.listModels", "desktop.listProviders"], userControls: "Choose a repository and complete only genuinely missing authentication or installation." },
-  sessions: { tools: ["desktop.getWorkspace", "desktop.readDraft", "desktop.setDraft", "desktop.focusComposer"], userControls: "Send messages, start or select chats, queue or steer follow-ups, pause/resume/cancel runs and decide approvals." },
+  sessions: { tools: ["desktop.terminal", "desktop.navigate", "desktop.getWorkspace", "desktop.readDraft", "desktop.setDraft", "desktop.focusComposer"], userControls: "Send messages, start or select chats, queue or steer follow-ups, pause/resume/cancel runs, decide approvals and share a terminal. Confirm each command and interrupt. The Codypendent TUI opens separately and stays private." },
   library: { tools: ["desktop.searchChats"], userControls: "Open, rename, pin, archive and export saved chats." },
   inbox: { tools: [], userControls: "Read notifications, resolve approvals/questions and manage inbox items." },
   analytics: { tools: [], userControls: "Inspect usage, measured cost, run history and outcomes." },
@@ -27,11 +27,13 @@ const recipes = {
 } satisfies Record<DesktopView, { tools: string[]; userControls: string }>;
 
 export const DESKTOP_VIEW_TOKENS = NAV_GROUPS.flatMap(({ views }) => views.map(([view]) => view));
+export const NAVIGABLE_PANES = ["files", "changes", "browser"] as const;
 
 export function featureCatalog() {
   return {
     availability: "This is a feature map, not a permission grant. Use only tools advertised for the current run and respect their schemas, mode, repository scope and approvals. Navigation opens a page; it does not execute its controls.",
     pages: NAV_GROUPS.flatMap(({ group, views }) => views.map(([view, label, description]) => ({ group, view, label, description, ...recipes[view] }))),
+    workbench: { tools: ["desktop.navigate"], view: "sessions", panes: [...NAVIGABLE_PANES], recipe: "Pass view 'sessions' and a pane to show it beside the chat. The user chooses files and URLs." },
     interactiveAnswers: { tools: ["generateSandboxedUi"], recipe: "Render a useful chart, diagram or interactive explanation as an isolated widget, with source kept inside tool arguments." },
     generatedTools: { tools: ["desktop.manageTools", "desktop.defineTool", "desktop.executeTool"], recipe: "List saved helpers; define a desktop.custom name with parameters, language, functionBody and declared capabilities; execute by name and args. Prefer Python in bounded Monty with host_call only for declared connected desktop tools. No direct filesystem, shell, network or native APIs." },
     codeChanges: { tools: ["workspace.search", "workspace.read_file", "workspace.write_file", "workspace.edit_file", "git.diff", "git.apply_patch", "shell.run", "repository.test"], recipe: "Use only when offered for the selected mode. Inspect before editing, preserve unrelated work, run focused verification and report real results. The private desktop MCP bridge exposes read/search; an installed agent owns its other coding tools." },

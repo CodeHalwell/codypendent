@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::agent::{
-    DeltaSink, ModelDriver, ModelResponseFailure, ModelUsage, ResponseProblem, StepOutcome,
-    ToolDefinition, TurnItem,
+    DeltaSink, ModelDriver, ModelResponseFailure, ModelUsage, RequestPresentation, ResponseProblem,
+    RetryNotice, StepOutcome, ToolDefinition, TurnItem,
 };
 
 /// Errors produced during VCR playback.
@@ -155,16 +155,27 @@ pub fn compute_fingerprint(
     transcript: &[TurnItem],
     tools: &[ToolDefinition],
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(model_id.0.as_bytes());
-    if let Ok(transcript_json) = serde_json::to_vec(transcript) {
-        hasher.update(&transcript_json);
-    }
-    for tool in tools {
-        hasher.update(tool.name.as_bytes());
-        hasher.update(tool.description.as_bytes());
-    }
-    hex::encode(hasher.finalize())
+    fingerprint(model_id, transcript, tools, RequestPresentation::default())
+}
+
+fn fingerprint(
+    model_id: &ModelId,
+    transcript: &[TurnItem],
+    tools: &[ToolDefinition],
+    presentation: RequestPresentation<'_>,
+) -> String {
+    let schemas = tools
+        .iter()
+        .map(|t| (&t.name, &t.description, &t.parameters))
+        .collect::<Vec<_>>();
+    let value = serde_json::json!([
+        2,
+        model_id,
+        transcript,
+        schemas,
+        presentation.cassette_identity(tools)
+    ]);
+    hex::encode(Sha256::digest(value.to_string().as_bytes()))
 }
 
 /// Computes a human-readable summary of the request for debug diffs.
@@ -205,6 +216,13 @@ impl<'a> DeltaSink for RecordingSink<'a> {
     fn on_thought(&mut self, chunk: &str) {
         self.inner.on_thought(chunk);
     }
+
+    fn on_model(&mut self, model: Option<&str>) {
+        self.inner.on_model(model);
+    }
+    fn on_retry(&mut self, notice: &RetryNotice) {
+        self.inner.on_retry(notice);
+    }
 }
 
 /// A `ModelDriver` that wraps an inner driver and records all requests and responses into a cassette.
@@ -243,18 +261,29 @@ impl<D: ModelDriver> ModelDriver for RecordingDriver<D> {
         sink: &mut dyn DeltaSink,
         recover_tool_protocol: bool,
     ) -> anyhow::Result<StepOutcome> {
-        let fingerprint = compute_fingerprint(&self.model_id(), transcript, tools);
+        self.next_step_with_presentation(
+            transcript,
+            tools,
+            sink,
+            RequestPresentation::for_recovery(recover_tool_protocol),
+        )
+        .await
+    }
+
+    async fn next_step_with_presentation(
+        &self,
+        transcript: &[TurnItem],
+        tools: &[ToolDefinition],
+        sink: &mut dyn DeltaSink,
+        presentation: RequestPresentation<'_>,
+    ) -> anyhow::Result<StepOutcome> {
+        let fingerprint = fingerprint(&self.model_id(), transcript, tools, presentation);
         let summary = compute_summary(transcript, tools);
 
         let mut recording_sink = RecordingSink::new(sink);
         let outcome = self
             .inner
-            .next_step_with_tool_recovery(
-                transcript,
-                tools,
-                &mut recording_sink,
-                recover_tool_protocol,
-            )
+            .next_step_with_presentation(transcript, tools, &mut recording_sink, presentation)
             .await;
         let recorded = match &outcome {
             Ok(step) => RecordedOutcome::Step(step.clone()),
@@ -319,6 +348,32 @@ impl ModelDriver for CassetteDriver {
         tools: &[ToolDefinition],
         sink: &mut dyn DeltaSink,
     ) -> anyhow::Result<StepOutcome> {
+        self.next_step_with_presentation(transcript, tools, sink, RequestPresentation::default())
+            .await
+    }
+    async fn next_step_with_tool_recovery(
+        &self,
+        transcript: &[TurnItem],
+        tools: &[ToolDefinition],
+        sink: &mut dyn DeltaSink,
+        recover: bool,
+    ) -> anyhow::Result<StepOutcome> {
+        self.next_step_with_presentation(
+            transcript,
+            tools,
+            sink,
+            RequestPresentation::for_recovery(recover),
+        )
+        .await
+    }
+
+    async fn next_step_with_presentation(
+        &self,
+        transcript: &[TurnItem],
+        tools: &[ToolDefinition],
+        sink: &mut dyn DeltaSink,
+        presentation: RequestPresentation<'_>,
+    ) -> anyhow::Result<StepOutcome> {
         let index = self.cursor.fetch_add(1, Ordering::SeqCst);
         let Some(interaction) = self.cassette.interactions.get(index) else {
             return Err(VcrError::Exhausted {
@@ -328,7 +383,7 @@ impl ModelDriver for CassetteDriver {
             .into());
         };
 
-        let actual_fingerprint = compute_fingerprint(&self.model_id(), transcript, tools);
+        let actual_fingerprint = fingerprint(&self.model_id(), transcript, tools, presentation);
         if actual_fingerprint != interaction.request_fingerprint {
             let actual_summary = compute_summary(transcript, tools);
             return Err(VcrError::Mismatch {
@@ -369,6 +424,19 @@ impl ModelDriver for CassetteDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cassette_identity_covers_schemas_and_protocol_recovery() {
+        let id = ModelId("test".into());
+        let mut tools = crate::agent::static_tool_definitions();
+        let original = compute_fingerprint(&id, &[], &tools);
+        assert_ne!(
+            original,
+            fingerprint(&id, &[], &tools, RequestPresentation::for_recovery(true))
+        );
+        tools[0].parameters = serde_json::json!({"type":"integer"});
+        assert_ne!(original, compute_fingerprint(&id, &[], &tools));
+    }
 
     #[test]
     fn reasoning_is_forwarded_without_recording_private_chunks() {

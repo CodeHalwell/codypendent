@@ -188,3 +188,47 @@ describe("patch review interaction", () => {
     expect(open).toHaveBeenCalledWith("src/main.ts", 5, "original-run");
   });
 });
+
+import { resolvePatchLink, RunPatchDialog } from "../src/components/RunPatchDialog.js";
+
+describe("generated worktree links in Build responses", () => {
+  const runId = "01a2bef6-7b31-7292-85ff-298dabfda19a";
+  const root = "/tmp/demo/Project";
+  const worktree = "/private/tmp/demo/codypendent-worktrees/Project/run-298dabfda19a/";
+  const item = {
+    id: "changeset", type: "system" as const, text: "", timestamp: "12:00",
+    patchRunId: runId, patchFiles: ["new.ts", "src/main.ts"], diffPreview: addition + patch,
+  };
+
+  it("matches the owned changed path and rejects other turns, files, traversal and normal repository links", () => {
+    const resolve = (path: string) => resolvePatchLink([item], root, runId, path);
+    expect(resolve(root + "/src/main.ts")).toBeUndefined();
+    expect(resolve("src/main.ts")).toBeUndefined();
+    expect(resolve(worktree + "other.ts")).toBeUndefined();
+    expect(resolve(worktree.replace("Project", "Another") + "new.ts")).toBeUndefined();
+    expect(resolve(worktree.replace("298dabfda19a", "298dabfda19b") + "new.ts")).toBeUndefined();
+    expect(resolvePatchLink([{ ...item, patchRunId: "other" }], root, runId, worktree + "new.ts")).toBeUndefined();
+    expect(resolvePatchLink([{ ...item, patchFiles: ["../new.ts"] }], root, runId, worktree + "../new.ts")).toBeUndefined();
+  });
+
+  it("opens the requested turn, file and hunk with a highlighted line and closes on Escape", () => {
+    const close = vi.fn();
+    const link = resolvePatchLink([item, { ...item, patchRunId: "another", diffPreview: addition }],
+      root, runId, worktree + "src/main.ts", 21)!;
+    render(<RunPatchDialog link={link} onClose={close} />);
+    const dialog = screen.getByRole("dialog", { name: "Proposed change" });
+    const diff = within(dialog).getByRole("region", { name: "Diff for src/main.ts" });
+    expect(diff.querySelector('[aria-current="location"]')?.textContent).toContain("final");
+    expect(within(dialog).queryByText("Open in editor")).toBeNull();
+    fireEvent.keyDown(within(dialog).getByRole("button", { name: "Close" }), { key: "Escape" });
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("selects the linked page inside a long addition", () => {
+    const n = REVIEW_PAGE_LINES + 5;
+    const source = addition.replace("+1,2", "+1," + n).replace("+first\n+second\n", "+a\n".repeat(n - 1) + "+end\n");
+    render(<PatchReview source={source} label="Test" location={{ path: "new.ts", line: n }} />);
+    const diff = screen.getByRole("region", { name: "Diff for new.ts" });
+    expect(diff.querySelector('[aria-current="location"]')?.textContent).toContain("end");
+  });
+});

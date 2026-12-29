@@ -31,16 +31,12 @@ members = [
 # workspace so Automerge/Yrs — pulled in only for the comparison — never enter
 # the product's dependency graph. Excluded here so a root `cargo` command never
 # tries to fold it into this workspace.
-# The SSTable backport is a third-party dependency, not a workspace member.
-exclude = ["benches/crdt-bench", "third_party/tantivy-sstable", "third_party/sqlx-sqlite"]
+exclude = ["benches/crdt-bench", "third_party/sqlx-sqlite"]
 
 [workspace.package]
 version = "0.14.0"
 edition = "2021"
-# 1.88 is the effective MSRV: the `agent-client-protocol` dep (ACP client) is
-# edition-2024 / requires Rust 1.88. The pinned toolchain (rust-toolchain.toml)
-# is newer, so builds are unaffected; this keeps the declared MSRV honest.
-rust-version = "1.88"
+rust-version = "1.94"
 repository = "https://github.com/CodeHalwell/codypendent"
 license = "MIT"
 
@@ -68,26 +64,30 @@ codypendent-federation = { path = "crates/federation" }
 codypendent-control-plane = { path = "crates/control-plane" }
 codypendent-control-plane-protocol = { path = "crates/control-plane-protocol" }
 
-# agent-framework-rs is pinned here in Phase 0 (roadmap requirement) and first
-# consumed by the runtime layer in Phase 1. The runtime crate selects providers
-# behind features (ADR-009: selected crates, never the umbrella `full`).
-agent-framework-core = "0.2.0"
-agent-framework-openai = "0.2.0"
-agent-framework-anthropic = "0.2.0"
+# Keep the individual framework crates in sync. Network providers remain
+# feature-gated in runtime. The host adapters use the focused libraries.
+agent-framework-core = "0.18.1"
+agent-framework-openai = "0.18.1"
+agent-framework-anthropic = "0.18.1"
+agent-framework-acp = "0.18.1"
+agent-framework-sandbox = "0.18.1"
+agent-framework-code = "0.18.1"
+agent-framework-router = "0.18.1"
+agent-framework-learning = "0.18.1"
 
 # TUI
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = "0.30"
+crossterm = "0.29"
 unicode-segmentation = "1.12"
 unicode-width = "0.2"
 
 # Hashing (content-addressed artifact store)
-sha2 = "0.10"
+sha2 = "0.11"
 hex = "0.4"
 # Deterministic `.cody-ui.tgz` packages are re-opened by the trusted UI host at
 # launch so the extracted tree can be matched to the artifact that was signed.
 flate2 = "1"
-bzip2 = "0.5"
+bzip2 = "0.6"
 tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
@@ -104,18 +104,18 @@ base64 = "0.23"
 # GitHub & IDE integrations (Phase 3). `reqwest` is the typed GitHub client's
 # HTTP transport (rustls, no system OpenSSL); `hmac` verifies webhook
 # `X-Hub-Signature-256`. `wiremock` (dev) is the mock GitHub server.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
-hmac = "0.12"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "query", "form", "stream"] }
+hmac = "0.13"
 wiremock = "0.6"
 
 # ACP (Agent Client Protocol) — Zed's reference Rust impl (agentclientprotocol/rust-sdk).
 # Used by crates/integrations' ACP *client* (acp_client.rs) to delegate a run to
 # an external agent subprocess over JSON-RPC 2.0 stdio. The only new external dep.
-agent-client-protocol = "2"
+agent-client-protocol = "5.9"
 
 # Async traits and config parsing
 async-trait = "0.1"
-toml = "0.8"
+toml = "1"
 toml_edit = "0.25"
 # Declarative workflow manifests (Phase 5, STEP 5.1) are YAML — the shape of
 # `docs/specs/workflow.yaml`. Kept out of every other crate's graph: only
@@ -134,7 +134,7 @@ futures = "0.3"
 # Identifiers and time
 uuid = { version = "1", features = ["v7", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
-croner = "2.1"
+croner = "5"
 chrono-tz = "0.10"
 url = "2.5.9"
 
@@ -145,23 +145,22 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Storage
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "chrono", "uuid"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "chrono", "uuid"] }
 zeroize = { version = "1.8", features = ["derive"] }
 
 # Knowledge fabric (Phase 2): full-text (BM25), tree-sitter code graph, fs watch.
 # The vector layer stays abstracted behind a trait — Phase 2 ships a small
 # embedded cosine index; Qdrant is a Phase 4+ option behind the same trait.
-tantivy = "0.22"
-tree-sitter = "0.26"
+tantivy = "0.27"
+tree-sitter = "0.27"
 # One grammar per language the code graph can fold. A repository whose files
 # none of these cover produces an EMPTY graph, so this list is the feature's
 # real reach — widen it here, and `codegraph::language_for` picks it up.
-tree-sitter-rust = "0.23"
-tree-sitter-python = "0.23"
+tree-sitter-rust = "0.24"
+tree-sitter-python = "0.25"
 tree-sitter-typescript = "0.23"
 tree-sitter-javascript = "0.25"
-notify = "7"
-fs4 = "0.8"
+notify = "9"
 
 # Collaborative-document CRDT (Phase 4, ADR-016). Selected over Automerge/Yrs by
 # the STEP 4.1 benchmark (`benches/crdt-bench`). The CRDT snapshot is
@@ -176,7 +175,7 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 # synoptic: pure-Rust, asset-free, per-language syntax highlighter (MIT). Its
 # heavy deps (regex 1.x, unicode-width) are already in the tree; it emits token
 # kinds we colour ourselves onto the semantic theme.syntax.* palette.
-synoptic = "2.2"
+synoptic = "3"
 
 # CLI and paths
 clap = { version = "4", features = ["derive"] }
@@ -193,16 +192,16 @@ rustix = { version = "1.1.6", features = ["fs", "process"] }
 # Unified exec PTY (adoption 09)
 portable-pty = "0.9.0"
 tokio-util = { version = "0.7", default-features = false }
-rand = "0.8"
+rand = "0.10"
 
 # File indexing and fuzzy matching (adoption 11 M2)
 ignore = "0.4"
 nucleo-matcher = "0.3.1"
 
 # Architecture and testing harness (adoption 12)
-vt100 = "0.15"
+vt100 = "0.18"
 insta = { version = "1", features = ["redactions"] }
-schemars = { version = "0.8", features = ["uuid1", "chrono"] }
+schemars = { version = "1.2", features = ["uuid1", "chrono04"] }
 
 # Benchmarking harness (dev-only, `[[bench]]` targets under `crates/*/benches/`).
 # `default-features = false` drops `plotters` (SVG report rendering) and `rayon`
@@ -305,7 +304,5 @@ debug = "line-tables-only"
 [profile.test.build-override]
 debug = 0
 
-# Preserve the existing Tantivy index format while patching its compression backend.
 [patch.crates-io]
-tantivy-sstable = { path = "third_party/tantivy-sstable" }
 sqlx-sqlite = { path = "third_party/sqlx-sqlite" }

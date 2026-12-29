@@ -8,9 +8,19 @@ import { useFocusTrap } from "../useFocusTrap.js";
  * nowhere but a `title` tooltip on the ⌘K button.
  */
 const SHORTCUTS: ReadonlyArray<{ keys: string; does: string }> = [
+  { keys: "Double Shift", does: "search files, classes, symbols and actions across workspace folders" },
+  { keys: "⌘P / ⇧⌘O", does: "open files or search symbols in the current editor" },
+  { keys: "⇧⌘R / ⌘.", does: "refactor a selection or review diagnostic fixes" },
+  { keys: "⌥\\ / ⌘I", does: "request an AI completion or edit a selection" },
   { keys: "⌘N / Ctrl-N", does: "start a new chat after the current run finishes; keep the draft" },
   { keys: "⌘B / Ctrl-B", does: "show or hide the sidebar" },
   { keys: "⌘K / Ctrl-K", does: "open the command palette from anywhere" },
+  { keys: "Ctrl+`", does: "open the workspace terminal" },
+  { keys: "Ctrl+Shift+`", does: "open the Codypendent TUI for this repository" },
+  { keys: "⌘F / Ctrl-F", does: "find text in the focused editor" },
+  { keys: "⌘G / Ctrl-G", does: "go to a line or column in the focused editor" },
+  { keys: "F12 / Shift-F12", does: "open a definition or find references with a language server" },
+  { keys: "Ctrl-Space / Ctrl-I", does: "suggest completions or show symbol information" },
   { keys: "/", does: "open the command palette (when not typing in a field)" },
   { keys: "Esc", does: "close the topmost overlay, else go back to the previous view" },
   { keys: "Enter", does: "send the composer message · confirm the open dialog" },

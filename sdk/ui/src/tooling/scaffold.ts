@@ -136,14 +136,14 @@ function packageJson(id: string, template: ScaffoldTemplate): string {
       typecheck: "tsc --noEmit", test: "vitest run", check: "npm run typecheck && npm test && npm run build",
       dev: "codypendent-ui dev", validate: "codypendent-ui validate", package: "codypendent-ui package",
     },
-    dependencies: { "@codypendent/ui": "^1.1.0", ...(template === "react" ? { react: "19.0.0", "react-reconciler": "0.31.0" } : {}) },
-    devDependencies: { "@types/node": "^22.13.4", ...(template === "react" ? { "@types/react": "19.0.12" } : {}), esbuild: "^0.25.0", typescript: "^5.7.3", vitest: "^4.1.10" },
+    dependencies: { "@codypendent/ui": "^1.1.0", ...(template === "react" ? { react: "19.3.1", "react-reconciler": "0.34.0" } : {}) },
+    devDependencies: { "@types/node": "^26.6.12", ...(template === "react" ? { "@types/react": "19.3.3" } : {}), esbuild: "^0.28.2", typescript: "^7.0.2", vitest: "^5.1.2" },
     engines: { node: ">=22.13" },
   }, null, 2)}\n`;
 }
 
 function tsconfig(template: ScaffoldTemplate): string { return `${JSON.stringify({ compilerOptions: {
-  target: "ES2022", lib: ["ES2022", "DOM"], module: "ESNext", moduleResolution: "Bundler", strict: true,
+  target: "ES2022", types: ["node"], lib: ["ES2022", "DOM"], module: "ESNext", moduleResolution: "Bundler", strict: true,
   noUncheckedIndexedAccess: true, exactOptionalPropertyTypes: true, jsx: "react-jsx",
   jsxImportSource: template === "pure" ? "@codypendent/ui" : "react", skipLibCheck: true,
 }, include: ["src", "test"] }, null, 2)}\n`; }

@@ -103,8 +103,8 @@ pub fn next_cron_occurrence_after(
     let tz: Tz = timezone
         .parse()
         .map_err(|_| invalid_request(format!("invalid cron timezone '{timezone}'")))?;
-    let cron = Cron::new(expression)
-        .parse()
+    let cron = expression
+        .parse::<Cron>()
         .map_err(|e| invalid_request(format!("invalid cron expression '{expression}': {e}")))?;
     let after_in_tz = after.with_timezone(&tz);
     let next = cron

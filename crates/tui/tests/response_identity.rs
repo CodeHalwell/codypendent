@@ -68,6 +68,40 @@ fn screen(state: &AppState) -> String {
 }
 
 #[test]
+fn replies_keep_the_same_plain_margin_when_markdown_finishes() {
+    let mut state = AppState::new();
+    let run_id = started(&mut state);
+    delta(
+        &mut state,
+        run_id,
+        "provider/test",
+        "Begin here.\n\n```python\nprint(42)\n```\n\nEnd here.",
+        false,
+    );
+    let streaming = screen(&state);
+    event(
+        &mut state,
+        Actor::System,
+        EventBody::RunStateChanged {
+            run_id,
+            state: codypendent_protocol::RunState::Completed,
+        },
+    );
+    for output in [streaming, screen(&state)] {
+        let margin = |label: &str| {
+            let row = output.lines().find(|row| row.contains(label)).unwrap();
+            row.split_once(label).unwrap().0
+        };
+        let indent = margin("codypendent · provider/test");
+        assert!(indent.trim().is_empty(), "{output}");
+        for text in ["Begin here.", "print(42)", "End here."] {
+            assert_eq!(margin(text), indent, "{output}");
+        }
+        assert!(!output.contains(['▎', '▌', '⏺']), "{output}");
+    }
+}
+
+#[test]
 fn run_telemetry_model_is_not_blanked_by_an_empty_actor_model() {
     use codypendent_protocol::ToolOutcome;
     let mut state = AppState::new();
@@ -155,7 +189,7 @@ fn response_labels_survive_tools_completion_and_picker_changes() {
     let output = screen(&state);
     let headers: Vec<_> = output
         .lines()
-        .filter(|line| line.contains("⏺ codypendent"))
+        .filter(|line| line.trim_start().starts_with("codypendent"))
         .collect();
     assert!(
         headers
@@ -205,7 +239,7 @@ fn unknown_response_does_not_inherit_a_previous_response_model() {
         let output = screen(&state);
         let headers: Vec<_> = output
             .lines()
-            .filter(|line| line.contains("⏺ codypendent"))
+            .filter(|line| line.trim_start().starts_with("codypendent"))
             .collect();
         assert_eq!(headers.len(), 2, "{output}");
         assert_eq!(
@@ -267,7 +301,7 @@ fn reasoning_chunks_keep_their_response_identity_and_accessible_labels() {
     let output = screen(&state);
     let headers: Vec<_> = output
         .lines()
-        .filter(|line| line.contains("⏺ codypendent"))
+        .filter(|line| line.trim_start().starts_with("codypendent"))
         .collect();
     assert_eq!(headers.len(), 2, "{output}");
     assert!(headers[0].contains("provider/thinking"), "{output}");

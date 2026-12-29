@@ -159,15 +159,15 @@ impl PromotionStoreGateway {
     /// rather than silently done: unlike the analytics reads, which lead every
     /// index with `owner_uid`, there is no principal here to scope to.
     async fn observe_measured_canary(&self, candidate_id: &str) -> Result<(), CodypendentError> {
-        let row: Option<(String, String, String, String)> = sqlx::query_as(
-            "SELECT artifact_kind, artifact_name, stage, updated_at \
+        let row: Option<(String, String, String, String, i64)> = sqlx::query_as(
+            "SELECT artifact_kind, artifact_name, stage, updated_at,artifact_version \
              FROM promotion_candidates WHERE id = ?",
         )
         .bind(candidate_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(|error| CodypendentError::new("promotion.store-error", error.to_string(), true))?;
-        let Some((kind, name, stage, updated_at)) = row else {
+        let Some((kind, name, stage, updated_at, version)) = row else {
             return Err(CodypendentError::new(
                 "promotion.unknown-candidate",
                 format!("no such promotion candidate: {candidate_id}"),
@@ -210,11 +210,29 @@ impl PromotionStoreGateway {
         let window_end = chrono::Utc::now();
 
         let rows: Vec<ObservationRow> = sqlx::query_as(
-            "SELECT model_id, completion, latency_ms, observed_at \
-             FROM execution_observations \
-             WHERE observed_at > ? AND model_id IS NOT NULL AND completion IS NOT NULL",
+            "WITH eligible AS (
+                SELECT * FROM execution_observations WHERE observed_at > ? AND observed_at <= ?
+                AND model_id IS NOT NULL AND model_version IS NOT NULL
+                AND task_class IS NOT NULL AND repository_id IS NOT NULL
+                AND completion IN ('successful','failed') AND COALESCE(escalation_count,0)=0
+                AND verification IN ('verified','failed')
+                AND session_id IN (SELECT id FROM sessions WHERE evaluation=0)
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.session_id=execution_observations.session_id
+                      AND json_extract(e.body,'$.run_id')=execution_observations.run_id
+                      AND json_extract(e.body,'$.type')='SteeringApplied')
+             ), candidates AS (SELECT * FROM eligible WHERE model_id=? AND model_version=?)
+             SELECT model_id,CASE WHEN verification='failed' THEN 'failed' ELSE completion END AS completion,latency_ms,observed_at FROM candidates
+             UNION ALL
+             SELECT b.model_id,CASE WHEN b.verification='failed' THEN 'failed' ELSE b.completion END,b.latency_ms,b.observed_at FROM eligible b
+             WHERE b.model_id<>? AND EXISTS(
+                 SELECT 1 FROM candidates c WHERE c.owner_uid=b.owner_uid AND c.repository_id=b.repository_id
+                 AND c.task_class=b.task_class AND c.model_version=b.model_version)
+             AND NOT EXISTS (SELECT 1 FROM candidates c WHERE NOT EXISTS (
+                 SELECT 1 FROM eligible m WHERE m.model_id=b.model_id AND m.owner_uid=c.owner_uid
+                 AND m.repository_id=c.repository_id AND m.task_class=c.task_class AND m.model_version=c.model_version))",
         )
-        .bind(window_start.to_rfc3339())
+        .bind(window_start.to_rfc3339()).bind(window_end.to_rfc3339())
+        .bind(&name).bind(version).bind(&name)
         .fetch_all(&self.pool)
         .await
         .map_err(|error| CodypendentError::new("promotion.store-error", error.to_string(), true))?;
@@ -337,7 +355,7 @@ fn measure_canary_slice(
         return Err(CodypendentError::new(
             "promotion.canary-baseline-missing",
             "no execution on any other model reported a measured outcome in the same window, so \
-             the candidate has nothing to be compared against. A canary without a concurrent \
+             the candidate needs verified controls matched by task, version, owner and repository. A canary without a concurrent \
              baseline is not evidence that the candidate did not regress."
                 .to_string(),
             false,
@@ -466,6 +484,19 @@ impl PromotionGateway for PromotionStoreGateway {
                     false,
                 ));
             }
+            validate_execution(
+                &host.pool,
+                &request.candidate_id,
+                &kind,
+                &name,
+                version,
+                &request.suite,
+                &report,
+            )
+            .await
+            .map_err(|e| {
+                CodypendentError::new("promotion.invalid-evidence", e.to_string(), false)
+            })?;
             // Re-serialize the PARSED report, not the caller's bytes: whatever
             // the gate reads back is exactly what this validation covered, with
             // no room for unread fields to ride along.
@@ -475,8 +506,8 @@ impl PromotionGateway for PromotionStoreGateway {
             sqlx::query(
                 "INSERT INTO eval_suite_reports \
                  (id, candidate_id, artifact_kind, artifact_name, artifact_version, suite, \
-                  routing_policy, report_json, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+                  routing_policy, report_json, validated_digest, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
             )
             .bind(uuid::Uuid::now_v7().to_string())
             .bind(&request.candidate_id)
@@ -485,7 +516,8 @@ impl PromotionGateway for PromotionStoreGateway {
             .bind(version)
             .bind(&request.suite)
             .bind(&request.routing_policy)
-            .bind(report_json)
+            .bind(&report_json)
+            .bind(seal(&request.candidate_id, &report_json))
             .execute(&host.pool)
             .await
             .map_err(|error| {
@@ -500,8 +532,8 @@ impl PromotionGateway for PromotionStoreGateway {
         Box::pin(async move {
             match request.action {
                 PromotionAction::RunRegression => {
-                    let row: Option<(String, String)> = sqlx::query_as(
-                        "SELECT report.id, report.report_json \
+                    let row: Option<(String, String,Option<String>, String,String,i64)> = sqlx::query_as(
+                        "SELECT report.id, report.report_json,report.validated_digest,candidate.artifact_kind,candidate.artifact_name,candidate.artifact_version \
                          FROM eval_suite_reports AS report \
                          JOIN promotion_candidates AS candidate \
                            ON candidate.id = report.candidate_id \
@@ -520,7 +552,7 @@ impl PromotionGateway for PromotionStoreGateway {
                     .map_err(|error| {
                         CodypendentError::new("promotion.store-error", error.to_string(), true)
                     })?;
-                    let Some((report_id, report_json)) = row else {
+                    let Some((report_id, report_json, validated, kind, name, version)) = row else {
                         return Err(CodypendentError::new(
                             "promotion.regression-evidence-missing",
                             format!(
@@ -531,10 +563,17 @@ impl PromotionGateway for PromotionStoreGateway {
                             false,
                         ));
                     };
+                    if validated != Some(seal(&request.candidate_id, &report_json)) {
+                        return Err(CodypendentError::new("promotion.invalid-evidence","Missing or stale execution evidence. Run the candidate against the current core suite.",false));
+                    }
                     let report: SuiteReport =
                         serde_json::from_str(&report_json).map_err(|error| {
                             CodypendentError::new("promotion.corrupt", error.to_string(), false)
                         })?;
+                    let key = format!("{}:{kind}/{name}/{version}", request.candidate_id);
+                    codypendent_eval::evidence::validate_report(&report, &key).map_err(|e| {
+                        CodypendentError::new("promotion.invalid-evidence", e.to_string(), false)
+                    })?;
                     if report.results.is_empty() {
                         return Err(CodypendentError::new(
                             "promotion.regression-evidence-empty",
@@ -626,6 +665,113 @@ impl PromotionGateway for PromotionStoreGateway {
                 .map_err(store_error_to_protocol)
         })
     }
+}
+
+/// Bind an already validated submission to the current suite and candidate.
+/// Old, partial and stale rows need a fresh evaluation after an upgrade.
+fn seal(candidate: &str, report: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let version = codypendent_eval::evidence::digest(&codypendent_eval::evidence::core());
+    hex::encode(Sha256::digest(format!("{candidate}\0{version}\0{report}")))
+}
+
+async fn validate_execution(
+    pool: &SqlitePool,
+    id: &str,
+    kind: &str,
+    name: &str,
+    version: i64,
+    suite: &str,
+    report: &SuiteReport,
+) -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    let key = format!("{id}:{kind}/{name}/{version}");
+    ensure!(
+        suite == "core",
+        "only the full core suite is a regression gate"
+    );
+    codypendent_eval::evidence::validate_report(report, &key)?;
+    ensure!(
+        kind == "model-profile"
+            || (kind == "router"
+                && format!("{kind}/{name}/{version}")
+                    == codypendent_routing::RoutingPolicy::balanced().registry_key()),
+        "candidate implementation is not available"
+    );
+    let cases = codypendent_eval::evidence::core();
+    for result in &report.results {
+        let evidence = result.evidence.as_ref().context("no receipt")?;
+        let case = cases
+            .iter()
+            .find(|c| c.id == result.case_id)
+            .context("case missing")?;
+        let selected = evidence
+            .selected_model
+            .as_deref()
+            .context("no selected model")?;
+        use sqlx::Row;
+        let row=sqlx::query(
+            "SELECT s.title,r.objective,o.requested_model,o.model_id,o.model_version,o.settings_digest,
+                    o.cost_micros,o.completion,o.usage_coverage,r.state,
+                    (SELECT serving_model FROM model_attempts a WHERE a.run_id=r.id
+                       AND a.serving_model IS NOT NULL ORDER BY request_no DESC LIMIT 1) AS serving
+             FROM execution_observations o JOIN runs r ON r.id=o.run_id JOIN sessions s ON s.id=r.session_id
+             WHERE o.run_id=? AND o.node_id='' AND o.attempt=0 AND s.evaluation=1 AND COALESCE(o.escalation_count,0)=0
+             AND EXISTS(SELECT 1 FROM model_attempts a WHERE a.run_id=r.id)
+             AND NOT EXISTS(SELECT 1 FROM model_attempts a WHERE a.run_id=r.id AND
+                (a.selected_model IS NOT o.model_id OR a.settings_digest IS NOT o.settings_digest OR a.outcome IS NULL))")
+            .bind(&evidence.run_id).fetch_optional(pool).await?.context("missing dispatch or changed model/settings")?;
+        let title: String = row.try_get("title")?;
+        let objective: String = row.try_get("objective")?;
+        let revision: Option<String> = row.try_get("model_version")?;
+        let settings: Option<String> = row.try_get("settings_digest")?;
+        let coverage: Option<String> = row.try_get("usage_coverage")?;
+        let cost = row
+            .try_get::<Option<i64>, _>("cost_micros")?
+            .map(u64::try_from)
+            .transpose()?;
+        let completion: String = row.try_get("completion")?;
+        let state: String = row.try_get("state")?;
+        ensure!(
+            title == format!("eval:{key}:{}", case.id) && objective == case.prompt,
+            "run target differs"
+        );
+        ensure!(
+            row.try_get::<String, _>("model_id")? == selected
+                && row.try_get::<String, _>("requested_model")? == selected,
+            "selected and dispatched model differ"
+        );
+        ensure!(
+            row.try_get::<Option<String>, _>("serving")? == evidence.serving_model,
+            "serving model differs"
+        );
+        ensure!(
+            settings.as_deref().is_some_and(|s| !s.is_empty())
+                && settings == evidence.settings_digest,
+            "effective settings differ"
+        );
+        let complete = codypendent_eval::evidence::complete_cost(
+            cost,
+            coverage.as_deref().map(serde_json::from_str).transpose()?,
+        );
+        ensure!(
+            cost == evidence.cost_micros && complete == evidence.cost_complete,
+            "usage or coverage differs"
+        );
+        ensure!(
+            matches!(state.as_str(), "Completed" | "Failed" | "Cancelled")
+                && result.run_completed == (completion == "successful")
+                && result.run_completed == (state == "Completed"),
+            "outcome differs"
+        );
+        if kind == "model-profile" {
+            ensure!(
+                selected == name && revision.as_deref() == Some(&version.to_string()),
+                "wrong model profile or execution version"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A last structural check on the daemon's OWN measurement before it is
@@ -720,12 +866,140 @@ mod tests {
 
     fn passing_report() -> SuiteReport {
         SuiteReport::new(vec![CaseResult {
+            evidence: None,
             case_id: "stored-regression-case".to_string(),
-            assertion_results: Vec::new(),
+            assertion_results: vec![AssertionResult {
+                label: "tests-pass".into(),
+                passed: true,
+            }],
             within_cost: true,
             within_duration: true,
             run_completed: true,
         }])
+    }
+
+    fn full_report(key: &str, passed: bool) -> SuiteReport {
+        let cases = codypendent_eval::evidence::core();
+        let digest = codypendent_eval::evidence::digest(&cases);
+        SuiteReport::new(
+            cases
+                .iter()
+                .map(|case| {
+                    let mut obs = codypendent_eval::RunObservation {
+                        run_completed: true,
+                        ..Default::default()
+                    };
+                    obs.evidence.run_id = RunId::new().to_string();
+                    obs.evidence.selected_model = Some("solver".into());
+                    obs.evidence.serving_model = Some("deployment".into());
+                    obs.evidence.settings_digest = Some("config".into());
+                    obs.evidence.candidate = Some(key.to_string());
+                    obs.evidence.suite_digest = digest.clone();
+                    obs.evidence.grader_version = codypendent_eval::evidence::GRADER.into();
+                    obs.evidence.cost_micros = Some(0);
+                    obs.evidence.cost_complete = true;
+                    let mut result = case.score(&obs);
+                    for assertion in &mut result.assertion_results {
+                        assertion.passed = passed;
+                    }
+                    result
+                })
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn all_core_receipts_require_matching_dispatch_coverage_and_profile() {
+        let (_tmp, pool) = temp_pool().await;
+        let gateway = PromotionStoreGateway::new(pool.clone());
+        let client_id = human_client_id();
+        let candidate_id = gateway
+            .propose(ProposePromotionRequest {
+                kind: "model-profile".into(),
+                name: "solver".into(),
+                version: 2,
+                client_id,
+                requires_permission_review: false,
+                idempotency_key: "evidence-complete".into(),
+            })
+            .await
+            .unwrap();
+        let key = format!("{candidate_id}:model-profile/solver/2");
+        let report = full_report(&key, true);
+        let cases = codypendent_eval::evidence::core();
+        for result in &report.results {
+            let case = cases.iter().find(|c| c.id == result.case_id).unwrap();
+            let id = &result.evidence.as_ref().unwrap().run_id;
+            let session = codypendent_protocol::SessionId::new();
+            codypendent_daemon::ledger::create_session(
+                &pool,
+                session,
+                &format!("eval:{key}:{}", case.id),
+            )
+            .await
+            .unwrap();
+            let run = id.parse().unwrap();
+            codypendent_daemon::projections::insert_run(
+                &pool,
+                run,
+                session,
+                &case.prompt,
+                codypendent_protocol::AgentMode::Build,
+                "solver",
+                "{}",
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE runs SET state='Completed' WHERE id=?")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let coverage = codypendent_protocol::UsageCoverage {
+                requests: 1,
+                cost_requests: 1,
+                ..Default::default()
+            };
+            sqlx::query("INSERT INTO execution_observations(owner_uid,run_id,session_id,attempt,node_id,requested_model,model_id,
+                model_version,settings_digest,cost_micros,usage_coverage,observed_at,completion)
+                VALUES(1,?,?,0,'','solver','solver','2','config',0,?,datetime('now'),'successful')")
+                .bind(id).bind(session.to_string()).bind(serde_json::to_string(&coverage).unwrap()).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO model_attempts(run_id,request_no,selected_model,serving_model,task_class,dispatched_at,outcome,settings_digest)
+                VALUES(?,1,'solver','deployment','repair',datetime('now'),'response','config')").bind(id).execute(&pool).await.unwrap();
+        }
+        let request = || SubmitEvalEvidenceRequest {
+            candidate_id: candidate_id.clone(),
+            suite: "core".into(),
+            routing_policy: "daemon-default".into(),
+            report_json: serde_json::to_string(&report).unwrap(),
+            client_id,
+        };
+        let id = &report.results[0].evidence.as_ref().unwrap().run_id;
+        for (selected, serving, digest) in [
+            ("other", "deployment", "config"),
+            ("solver", "wrong", "config"),
+            ("solver", "deployment", "stale"),
+        ] {
+            sqlx::query("UPDATE model_attempts SET selected_model=?,serving_model=?,settings_digest=? WHERE run_id=?")
+                .bind(selected).bind(serving).bind(digest).bind(id).execute(&pool).await.unwrap();
+            assert!(gateway.submit_eval_evidence(request()).await.is_err());
+        }
+        sqlx::query("UPDATE model_attempts SET selected_model='solver',serving_model='deployment',settings_digest='config' WHERE run_id=?")
+            .bind(id).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE execution_observations SET usage_coverage=json_set(usage_coverage,'$.cost_requests',0) WHERE run_id=?")
+            .bind(id).execute(&pool).await.unwrap();
+        assert!(gateway.submit_eval_evidence(request()).await.is_err());
+        sqlx::query("UPDATE execution_observations SET usage_coverage=json_set(usage_coverage,'$.cost_requests',1) WHERE run_id=?")
+            .bind(id).execute(&pool).await.unwrap();
+        gateway.submit_eval_evidence(request()).await.unwrap();
+        gateway
+            .advance(AdvancePromotionRequest {
+                candidate_id,
+                action: PromotionAction::RunRegression,
+                client_id,
+            })
+            .await
+            .unwrap();
     }
 
     async fn bind_report(
@@ -742,6 +1016,10 @@ mod tests {
         .fetch_one(pool)
         .await
         .unwrap();
+        let report = &full_report(
+            &format!("{candidate_id}:{kind}/{name}/{version}"),
+            report.all_passed(),
+        );
         let routing_policy = if kind == "router" {
             name.clone()
         } else {
@@ -750,8 +1028,8 @@ mod tests {
         sqlx::query(
             "INSERT INTO eval_suite_reports \
              (id, candidate_id, artifact_kind, artifact_name, artifact_version, suite, \
-              routing_policy, report_json, created_at) \
-             VALUES (?, ?, ?, ?, ?, 'core', ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+              routing_policy, report_json, validated_digest,created_at) \
+             VALUES (?, ?, ?, ?, ?, 'core', ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
         )
         .bind(report_id)
         .bind(candidate_id)
@@ -760,6 +1038,7 @@ mod tests {
         .bind(version)
         .bind(routing_policy)
         .bind(serde_json::to_string(report).unwrap())
+        .bind(seal(candidate_id, &serde_json::to_string(report).unwrap()))
         .execute(pool)
         .await
         .unwrap();
@@ -838,7 +1117,7 @@ mod tests {
     /// can consume, with the artifact identity taken from the CANDIDATE rather
     /// than from anything the caller said.
     #[tokio::test]
-    async fn submitted_evidence_becomes_the_row_the_regression_gate_reads() {
+    async fn a_single_unbound_case_cannot_advance_a_candidate() {
         let (_tmp, pool) = temp_pool().await;
         let gateway = PromotionStoreGateway::new(pool.clone());
         let client_id = human_client_id();
@@ -863,44 +1142,14 @@ mod tests {
                 client_id,
             })
             .await
-            .expect("evidence accepted");
-
-        // The row carries the candidate's OWN artifact identity — the submitter
-        // never supplied kind/name/version, so no report can be filed against an
-        // artifact it did not exercise.
-        let (kind, name, version): (String, String, i64) = sqlx::query_as(
-            "SELECT artifact_kind, artifact_name, artifact_version FROM eval_suite_reports \
-             WHERE candidate_id = ?",
-        )
-        .bind(&candidate_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            (kind.as_str(), name.as_str(), version),
-            ("skill", "rust.fix-ci", 3)
-        );
-
-        // …and the gate reads it: permission review first (a skill candidate
-        // requires it), then the regression leg consumes the submitted row.
-        for action in [
-            PromotionAction::ReviewPermissions,
-            PromotionAction::RunRegression,
-        ] {
-            gateway
-                .advance(AdvancePromotionRequest {
-                    candidate_id: candidate_id.clone(),
-                    action,
-                    client_id,
-                })
-                .await
-                .expect("advance accepted on daemon-written evidence");
-        }
+            .expect_err("a one-case report cannot attest a skill");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM eval_suite_reports")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
-    /// Three ways a submission is refused, all of them before a row exists: an
-    /// unknown candidate, evidence that is not a suite report, and an empty
-    /// suite. A stored-then-validated design would leave junk rows behind.
     #[tokio::test]
     async fn unusable_evidence_is_refused_rather_than_stored() {
         let (_tmp, pool) = temp_pool().await;
@@ -1123,6 +1372,7 @@ mod tests {
         assert_eq!(missing.code, "promotion.regression-evidence-missing");
 
         let report = SuiteReport::new(vec![CaseResult {
+            evidence: None,
             case_id: "regressed-case".to_string(),
             assertion_results: vec![AssertionResult {
                 label: "tests-pass".to_string(),
@@ -1550,8 +1800,8 @@ mod tests {
         sqlx::query(
             "INSERT INTO execution_observations \
              (owner_uid, run_id, attempt, node_id, session_id, model_id, completion, \
-              latency_ms, observed_at) \
-             VALUES (1, ?, 0, '', 'sess-canary', ?, ?, ?, ?)",
+              latency_ms, observed_at,model_version,task_class,repository_id,verification) \
+             VALUES (1, ?, 0, '', 'sess-canary', ?, ?, ?, ?,'2','repair','repo','verified')",
         )
         .bind(run_id)
         .bind(model_id)

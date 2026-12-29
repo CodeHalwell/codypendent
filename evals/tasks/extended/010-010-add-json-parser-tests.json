@@ -1,11 +1,19 @@
 {
   "id": "010-add-json-parser-tests",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Add regression tests for malformed JSON inputs",
+  "repository_revision": "e2478008899c72227346e88018e247c5da2cc13f0fe57febd0a527dc8651cd15",
+  "prompt": "Add regression tests for malformed JSON inputs. Check that a JSON array with a trailing comma raises ValueError. Add test_subject.py with executable top-level assert statements, importing from subject. Leave subject.py unchanged.",
   "policy": "coding-balanced",
   "expected": [
     {
+      "assert": "file-changed",
+      "path": "test_subject.py"
+    },
+    {
       "assert": "tests-pass"
+    },
+    {
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

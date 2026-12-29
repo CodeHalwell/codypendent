@@ -264,14 +264,21 @@ jobs:
           npm --prefix sdk/ui run build
           npm --prefix apps/desktop ci
           npm --prefix apps/desktop run build
+      - name: Desktop interaction and performance budgets
+        run: |
+          npm --prefix apps/desktop run perf
+          npm --prefix apps/desktop test -- test/terminal-frames.test.ts test/large-history.test.tsx test/navigation-flow.test.tsx test/portable-workflows.test.tsx
       - name: Prepare bundled native runtimes
         run: |
           python3 apps/desktop/scripts/prepare-monty-runtime.py
           python3 apps/desktop/scripts/prepare-embedding-runtime.py
+          python3 apps/desktop/scripts/prepare-language-servers.py --dev
       - name: Check native fixture isolation and cleanup
         run: npm --prefix apps/desktop run test:native-support
       - name: Check the complete Tauri bridge and application
         run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --features app --all-targets --locked
+      - name: Check index bounds and companion pairing
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --features app --locked -- large_index_has pairing_rejects
       - name: Build native clients for desktop handoff
         env:
           CARGO_BUILD_JOBS: '2'
@@ -329,6 +336,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: eval-smoke
+      - name: Check quality fixture pins, references and negative controls
+        run: python3 -B evals/quality/check_corpus.py
       - name: Eval harness + shipped corpus
         run: cargo test -p codypendent-eval --all-features
       - name: Eval runner smoke (mock daemon, known-pass/known-fail)
@@ -383,6 +392,8 @@ jobs:
         # failure and a scored regression are distinguishable from CI log
         # timing alone.
         run: cargo build -p codypendent-cli
+      - name: Check eval scoring and baseline updates
+        run: python3 -m unittest discover -s evals/ci/tests
       - name: Eval corpus regression gate (deterministic stub model)
         run: evals/ci/run_gate.sh
 
@@ -436,7 +447,7 @@ jobs:
       # toolchain file, so this points the container at what it actually has.
       #
       # Deliberately NOT fixed by pinning `rust-toolchain.toml`: the workspace
-      # declares `rust-version = "1.88"`, so pinning the repo to the container's
+      # declares `rust-version = "1.94"`, so pinning the repo to the container's
       # 1.85.0 would fail every job that actually compiles. cargo-deny only reads
       # the manifest and lockfile — it never builds — so an older cargo is fine
       # for it and for nothing else.

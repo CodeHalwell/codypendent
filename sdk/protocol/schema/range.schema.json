@@ -6,18 +6,18 @@
       "properties": {
         "character": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "line": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "character",
-        "line"
+        "line",
+        "character"
       ],
       "type": "object"
     }
@@ -32,8 +32,8 @@
     }
   },
   "required": [
-    "end",
-    "start"
+    "start",
+    "end"
   ],
   "title": "Range",
   "type": "object"

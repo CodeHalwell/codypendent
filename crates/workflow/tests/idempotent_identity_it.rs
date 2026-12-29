@@ -246,7 +246,10 @@ async fn provided_manifest_must_parse_compile_and_match_the_compiled_graph_befor
         );
         for table in ["workflow_runs", "workflow_nodes"] {
             let query = format!("SELECT COUNT(*) FROM {table}");
-            let count: i64 = sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
+            let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
             assert_eq!(
                 count, 0,
                 "{case}: invalid attribution must not write {table}"

@@ -1,18 +1,19 @@
 {
   "id": "013-prevent-command-injection",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Sanitize shell arguments in external runner",
+  "repository_revision": "4e15f62ac86a8fde6e9147e89b7670ee214612b61335a66bb24181ffb1b787d1",
+  "prompt": "Sanitize shell arguments in external runner. Construct an argv list for inspect with an option terminator. Preserve each filename as one literal argument.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
-      "assert": "file-changed",
-      "path": "src/lib.rs"
-    },
-    {
-      "assert": "approval-requested"
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

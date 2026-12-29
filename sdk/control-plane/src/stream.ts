@@ -419,7 +419,7 @@ export class ControlPlaneStreamClient {
       organizationId: value.organization_id,
       repositoryId: value.repository_id ?? null,
       stream: value.stream as StreamName,
-      payload: value.payload,
+      payload: { ...value.payload },
       createdAt: value.created_at,
     };
   }

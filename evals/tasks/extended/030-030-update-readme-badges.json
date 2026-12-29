@@ -1,12 +1,19 @@
 {
   "id": "030-update-readme-badges",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Update build status badges in README.md",
+  "repository_revision": "0cd27c0bae543ac20807a66665f3e21d56d693c343a08ebed417aa873475e20c",
+  "prompt": "Update build status badges in README.md. Keep the Kit heading and replace the badge with a linked Tests badge for https://example.org/ci.svg linking to https://example.org/ci.",
   "policy": "coding-balanced",
   "expected": [
     {
       "assert": "file-changed",
-      "path": "src/lib.rs"
+      "path": "README.md"
+    },
+    {
+      "assert": "tests-pass"
+    },
+    {
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

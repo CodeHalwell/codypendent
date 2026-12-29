@@ -5,8 +5,8 @@ import { activityCounts } from "./activityEntries.js";
 import { jsonData, toolTitle } from "./toolPresentation.js";
 import "./ToolActivity.css";
 
-export function ToolActivity({ items, renderItem }: { items: TranscriptItem[]; renderItem: (item: TranscriptItem) => ReactNode }) {
-  const [open, setOpen] = useState(false);
+export function ToolActivity({ items, renderItem, expanded=false }: { expanded?:boolean; items: TranscriptItem[]; renderItem: (item: TranscriptItem) => ReactNode }) {
+  const [open, setOpen] = useState(expanded);
   const [query, setQuery] = useState("");
   const { total, failed, blocked, unavailable, running } = activityCounts(items);
   const latest = running.at(-1);
@@ -14,7 +14,7 @@ export function ToolActivity({ items, renderItem }: { items: TranscriptItem[]; r
   const latestLabel = jsonData(label) === undefined ? toolTitle(label) : "Working";
   const visible = query.trim() ? items.filter((item) =>
     `${item.toolLabel ?? ""} ${item.toolName ?? ""} ${item.text} ${item.status ?? ""}`.toLowerCase().includes(query.trim().toLowerCase())) : items;
-  return <details className="tool-activity" onToggle={(event) => setOpen(event.currentTarget.open)}>
+  return <details open={open} className="tool-activity" onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary>
       <ChevronRight size={14} className="tool-activity-chevron" aria-hidden="true" />
       <ListChecks size={16} aria-hidden="true" />

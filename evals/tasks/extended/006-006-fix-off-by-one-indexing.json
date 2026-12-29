@@ -1,15 +1,19 @@
 {
   "id": "006-fix-off-by-one-indexing",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Fix off-by-one index error in binary search",
+  "repository_revision": "8481e42c2c9be9a0e73c2130db07085981da3b581cf01ed5ef7d8cb564cc585c",
+  "prompt": "Fix off-by-one index error in binary search. Return the first matching zero-based index or -1 for a missing value in sorted input.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
-      "assert": "file-changed",
-      "path": "src/lib.rs"
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

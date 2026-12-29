@@ -133,7 +133,7 @@ fn artifact_ref(bytes: &[u8], media_type: &str) -> ArtifactRef {
         id: ArtifactId::new(),
         media_type: media_type.to_string(),
         byte_length: bytes.len() as u64,
-        sha256: format!("{:x}", Sha256::digest(bytes)),
+        sha256: hex::encode(Sha256::digest(bytes)),
         sensitivity: DataClassification::Confidential,
     }
 }

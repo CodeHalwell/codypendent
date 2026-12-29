@@ -780,7 +780,7 @@ fn body_prefilter(query: &str) -> Option<BodyPrefilter> {
 }
 
 /// Append the prefilter to a body-bearing query.
-fn push_body_prefilter(sql: &mut QueryBuilder<'_, Sqlite>, prefilter: Option<&BodyPrefilter>) {
+fn push_body_prefilter(sql: &mut QueryBuilder<Sqlite>, prefilter: Option<&BodyPrefilter>) {
     let Some(prefilter) = prefilter else {
         return;
     };

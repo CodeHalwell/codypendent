@@ -1,0 +1,13 @@
+{
+  "tailwindcss-language-server": "node_modules/@tailwindcss/language-server/bin/tailwindcss-language-server",
+  "bash-language-server": "node_modules/bash-language-server/out/cli.js",
+  "docker-langserver": "node_modules/dockerfile-language-server-nodejs/bin/docker-langserver",
+  "graphql-lsp": "node_modules/graphql-language-service-cli/bin/graphql.js",
+  "pyright-langserver": "node_modules/pyright/langserver.index.js",
+  "typescript-language-server": "node_modules/typescript-language-server/lib/cli.mjs",
+  "vscode-css-language-server": "node_modules/vscode-langservers-extracted/bin/vscode-css-language-server",
+  "vscode-eslint-language-server": "node_modules/vscode-langservers-extracted/bin/vscode-eslint-language-server",
+  "vscode-html-language-server": "node_modules/vscode-langservers-extracted/bin/vscode-html-language-server",
+  "vscode-json-language-server": "node_modules/vscode-langservers-extracted/bin/vscode-json-language-server",
+  "yaml-language-server": "node_modules/yaml-language-server/bin/yaml-language-server"
+}

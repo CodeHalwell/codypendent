@@ -502,7 +502,7 @@ pub(crate) fn event_run_id(body: &EventBody) -> Option<RunId> {
         | EventBody::ToolCompleted { run_id, .. }
         | EventBody::PatchProposed { run_id, .. }
         | EventBody::SteeringQueued { run_id }
-        | EventBody::SteeringApplied { run_id }
+        | EventBody::SteeringApplied { run_id, .. }
         | EventBody::BudgetWarning { run_id, .. }
         | EventBody::RunCompleted { run_id, .. }
         | EventBody::RunUsage { run_id, .. }
@@ -545,7 +545,11 @@ mod tests {
                 thought: false,
             },
             EventBody::SteeringQueued { run_id: run },
-            EventBody::SteeringApplied { run_id: run },
+            EventBody::SteeringApplied {
+                run_id: run,
+                text: None,
+                prompt_id: None,
+            },
             EventBody::BudgetWarning {
                 run_id: run,
                 dimension: BudgetDimension::WallClock,

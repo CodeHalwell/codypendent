@@ -22,24 +22,26 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     ConfigOptionUpdate, ContentBlock, ContentChunk, CurrentModeUpdate, SessionConfigKind,
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelect,
-    SessionConfigSelectOptions, SessionUpdate, ToolCall, ToolCallLocation, ToolCallStatus,
-    ToolCallUpdate, ToolKind,
+    SessionConfigSelectOption, SessionConfigSelectOptions, SessionUpdate, ToolCall,
+    ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 // The ACP *client* surface (see the client section below). `ContentBlock` above
 // is shared with the Task 6 mapping; the rest are client-only.
-use agent_client_protocol::schema::v1::{
-    AuthenticateRequest, CancelNotification, InitializeRequest, InitializeResponse,
-    McpServer as WireMcpServer, McpServerStdio, NewSessionRequest, NewSessionResponse,
-    PermissionOption as WirePermissionOption, PermissionOptionKind, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::{
+    AuthenticateRequest, CancelNotification, CloseSessionRequest, InitializeRequest,
+    InitializeResponse, McpServer as WireMcpServer, McpServerStdio, NewSessionRequest,
+    NewSessionResponse, PermissionOption as WirePermissionOption, PermissionOptionKind,
+    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionConfigId, SessionConfigOptionValue, SessionNotification,
     SetSessionConfigOptionRequest, StopReason, TextContent,
 };
-use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::{AcpAgentConfig, Agent, Client, ConnectTo, ConnectionTo, Lines};
+use agent_client_protocol::v1::{ConnectionTo, PreparedRequest};
+use agent_client_protocol::{Agent, Client, ConnectTo, Lines};
+use agent_framework_acp::{providers, AgentCommand};
 
 use crate::acp::PermissionOption;
 pub use crate::acp_process::AcpProcessScope;
@@ -47,6 +49,9 @@ use crate::acp_process::{abort_driver, join_driver, owned_transport, Driver};
 use crate::acp_tool_failure::AcpToolFailure;
 use crate::poison::lock_recovering;
 use codypendent_protocol::{EventBody, RunId, ToolOutcome};
+
+#[path = "acp_command.rs"]
+mod command;
 
 /// Map one ACP `session/update` payload onto zero or more Codypendent events
 /// for the run it belongs to.
@@ -135,8 +140,8 @@ fn config_option_notes(update: &ConfigOptionUpdate, run_id: RunId) -> Vec<EventB
             let current = select.current_value.to_string();
             let name = select_entries(select)
                 .into_iter()
-                .find(|(id, _)| *id == current)
-                .map(|(_, name)| name);
+                .find(|entry| entry.value == select.current_value)
+                .map(|entry| entry.name.clone());
             let text = match name {
                 Some(name) if name != current => {
                     format!("ACP agent {label} is now `{name}` ({current})")
@@ -151,23 +156,43 @@ fn config_option_notes(update: &ConfigOptionUpdate, run_id: RunId) -> Vec<EventB
         .collect()
 }
 
-/// Flatten a select option's `(value id, display name)` pairs, whether the
-/// agent grouped them or not. An options shape this build does not know
-/// (`SessionConfigSelectOptions` is `#[non_exhaustive]`) flattens to nothing
-/// rather than failing.
-fn select_entries(select: &SessionConfigSelect) -> Vec<(String, String)> {
+fn select_entries(select: &SessionConfigSelect) -> Vec<&SessionConfigSelectOption> {
     match &select.options {
-        SessionConfigSelectOptions::Ungrouped(options) => options
-            .iter()
-            .map(|option| (option.value.to_string(), option.name.clone()))
-            .collect(),
+        SessionConfigSelectOptions::Ungrouped(options) => options.iter().collect(),
         SessionConfigSelectOptions::Grouped(groups) => groups
             .iter()
             .flat_map(|group| group.options.iter())
-            .map(|option| (option.value.to_string(), option.name.clone()))
             .collect(),
         _ => Vec::new(),
     }
+}
+
+fn claude_pin(option: &SessionConfigSelectOption) -> Option<String> {
+    let alias = option.value.to_string();
+    let family = alias.strip_suffix("[1m]").unwrap_or(&alias);
+    if !matches!(family, "sonnet" | "haiku" | "opus" | "fable") {
+        return None;
+    }
+    let label = option.description.as_deref()?.split('·').next()?.trim();
+    let (name, version) = label.split_once(' ')?;
+    if !name.eq_ignore_ascii_case(family) {
+        return None;
+    }
+    let (version, context) = if alias.ends_with("[1m]") {
+        (version.strip_suffix(" with 1M context")?, "[1m]")
+    } else {
+        (version, "")
+    };
+    if !version
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(format!(
+        "claude-{family}-{}{context}",
+        version.replace('.', "-")
+    ))
 }
 
 /// A chunk of the agent's reply or internal reasoning, streamed as
@@ -362,7 +387,7 @@ fn acp_tool_display_label(
     }
 }
 
-fn bounded_label_text(text: &str, limit: usize) -> String {
+pub(crate) fn bounded_label_text(text: &str, limit: usize) -> String {
     let mut chars = Vec::with_capacity(limit);
     let mut space = false;
     for ch in text.chars() {
@@ -401,8 +426,8 @@ fn tool_outcome(status: ToolCallStatus, failure: Option<&AcpToolFailure>) -> Opt
 // ACP CLIENT — spawn/connect an external agent, handshake, delegate a prompt.
 // ===========================================================================
 //
-// The real `agent-client-protocol` 2.0.0 client API is closure-scoped: one
-// `Client.builder()…connect_with(transport, main_fn)` call owns the connection
+// The ACP v1 client API is closure-scoped: one
+// `Client.v1()…connect_with(transport, main_fn)` call owns the connection
 // for the whole lifetime of `main_fn`, and the agent's streamed `session/update`
 // notifications + `session/request_permission` requests are delivered to
 // callbacks registered on the *builder* (not to a `Client` trait we implement,
@@ -422,19 +447,31 @@ const PROMPT_QUEUE_DEPTH: usize = 8;
 const PROMPT_EVENT_QUEUE_DEPTH: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Why an ACP prompt turn ended. Mirrors [`crate::acp::StopReason`] (the server
-/// role's type) but is owned by the client role so the two directions stay
-/// independent. The ACP wire distinguishes more terminal reasons than
-/// Codypendent models: `max_tokens` / `max_turn_requests` collapse into
-/// `EndTurn` (the turn simply ended), and any future variant does too.
+/// Why an ACP prompt turn ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcpStopReason {
-    /// The agent finished its turn (ACP `end_turn`, `max_tokens`, `max_turn_requests`).
+    /// The agent finished its turn (ACP `end_turn`).
     EndTurn,
+    /// The agent stopped before finishing the turn.
+    Incomplete(AcpInterruption),
     /// The turn was cancelled (ACP `cancelled`).
     Cancelled,
     /// The agent declined to act on the prompt (ACP `refusal`).
     Refusal,
+}
+
+/// A premature ACP stop can still leave a reviewable patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AcpInterruption {
+    /// The token budget was exhausted.
+    #[error("The ACP agent reached its token limit before finishing the turn.")]
+    MaxTokens,
+    /// The request budget for this turn was exhausted.
+    #[error("The ACP agent reached its request limit before finishing the turn.")]
+    MaxTurnRequests,
+    /// The installed protocol supports a new stop reason.
+    #[error("The ACP agent stopped without confirming that the turn finished.")]
+    Unknown,
 }
 
 /// A failure in the ACP client.
@@ -452,18 +489,38 @@ pub enum AcpClientError {
 }
 
 fn process_diagnostic(error: AcpClientError, diagnostic: &str) -> AcpClientError {
-    if error.to_string().contains(diagnostic) {
+    // The transport can finish first with a JSON-escaped copy of stderr.
+    // Keep a single raw exit diagnostic even if escaping defeats a text match.
+    let rendered = error.to_string();
+    let budget = crate::acp_process::STDERR_BYTES + 512;
+    if rendered.len() <= budget && rendered.contains(diagnostic) {
         return error;
     }
+    let combine = |message: &str| {
+        let summary = if diagnostic.starts_with("ACP process exited with ") {
+            message
+                .split_once("ACP process exited with ")
+                .map_or(message, |(prefix, _)| prefix)
+        } else {
+            message
+        };
+        if summary == message && message.len() + diagnostic.len() + 2 <= budget {
+            return format!("{message}; {diagnostic}");
+        }
+        let prefix = &summary[..summary.floor_char_boundary(256)];
+        if prefix.is_empty() {
+            diagnostic.to_owned()
+        } else {
+            format!("{prefix}…; {diagnostic}")
+        }
+    };
     match error {
         AcpClientError::Io(error) => AcpClientError::Io(std::io::Error::new(
             error.kind(),
-            format!("{error}; {diagnostic}"),
+            combine(&error.to_string()),
         )),
-        AcpClientError::Handshake(error) => {
-            AcpClientError::Handshake(format!("{error}; {diagnostic}"))
-        }
-        AcpClientError::Prompt(error) => AcpClientError::Prompt(format!("{error}; {diagnostic}")),
+        AcpClientError::Handshake(error) => AcpClientError::Handshake(combine(&error)),
+        AcpClientError::Prompt(error) => AcpClientError::Prompt(combine(&error)),
     }
 }
 
@@ -552,6 +609,8 @@ pub struct AcpSessionOptions {
     /// Original Google home; the process receives an isolated MCP configuration.
     pub google_home: Option<PathBuf>,
     pub process_scope: AcpProcessScope,
+    /// Strip paid-provider overrides for Hosted Auto subscription routes.
+    pub subscription_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -563,11 +622,93 @@ pub struct AcpCachedAuth {
 pub struct AcpResolvedConnection {
     pub client: AcpClient,
     pub spec: crate::acp_registry::AcpLaunchSpec,
-    /// An exact advertised replacement; present only after Google's retirement response.
+    /// The exact Gemini selector used when a saved Google profile moves to Antigravity.
     pub selected_model: Option<String>,
 }
 
+/// Both the local executable and the registry launcher use the same subscription.
+#[must_use]
+pub fn is_copilot_agent(agent: &str) -> bool {
+    matches!(
+        crate::acp_registry::agent_id_from_coordinate(agent).as_str(),
+        "copilot" | "github-copilot-cli"
+    )
+}
+
+/// Copilot CLI calls this Fusion and exposes it to ACP as `auto`.
+pub const COPILOT_FUSION: &str = "auto";
+
+/// Prefer this Sol release on Codex when the signed-in session offers it.
+pub const CODEX_SOL: &str = "gpt-6.2-sol";
+
+/// Defaults that don't depend on live discovery. When connected, use
+/// [`AcpClient::default_model`] to account for the signed-in model catalog.
+#[must_use]
+pub fn default_acp_model(agent: &str) -> Option<&'static str> {
+    (crate::acp_registry::agent_model_from_coordinate(agent).is_none() && is_copilot_agent(agent))
+        .then_some(COPILOT_FUSION)
+}
+
+/// Copilot sometimes returns this whole message with a successful ACP stop.
+/// Quoted errors and other agents must not affect provider availability.
+#[must_use]
+pub fn copilot_quota_notice(agent: &str, text: &str) -> bool {
+    if !is_copilot_agent(agent) {
+        return false;
+    }
+    let Some(rest) = text
+        .trim()
+        .strip_prefix("Error: You have exceeded your monthly quota")
+    else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .strip_prefix(" (Request ID: ")
+            .and_then(|s| s.strip_suffix(')'))
+            .is_some_and(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
+}
+
 impl AcpSessionOptions {
+    /// Use the installed sign-in without inheriting API billing overrides.
+    #[must_use]
+    pub fn subscription_only(mut self) -> Self {
+        self.subscription_only = true;
+        self
+    }
+
+    /// Keep the registry's pinned command, including the official
+    /// Antigravity adapter. Using Provider::command here could choose an
+    /// unpinned npx fallback. Apply every preset's exclusions because a
+    /// child may launch another provider (including via MCP). LaunchSpec
+    /// sets explicit env *after* removals, so filter both sources.
+    fn launch_command(
+        &self,
+        program: &str,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+    ) -> AgentCommand {
+        let mut command = AgentCommand::new(program).args(args);
+        if self.subscription_only {
+            for key in providers::ALL
+                .into_iter()
+                .flat_map(|provider| provider.billing_env)
+            {
+                command = command.env_remove(*key);
+            }
+        }
+        for (key, value) in env {
+            if !command
+                .env_remove
+                .iter()
+                .any(|blocked| blocked.eq_ignore_ascii_case(std::ffi::OsStr::new(&key)))
+            {
+                command = command.env(key, value);
+            }
+        }
+        command
+    }
+
     /// Only the official Google family requires an explicit cached-sign-in step.
     #[must_use]
     pub fn for_agent(spec: &crate::acp_registry::AcpLaunchSpec) -> Self {
@@ -698,6 +839,99 @@ fn same_google_account(auth: &AcpCachedAuth, spec: &crate::acp_registry::AcpLaun
     legacy.is_some() && legacy == current
 }
 
+fn google_replacement(
+    spec: &crate::acp_registry::AcpLaunchSpec,
+    coordinate: &str,
+    data_dir: &std::path::Path,
+) -> Option<(crate::acp_registry::AcpLaunchSpec, AcpSessionOptions)> {
+    if coordinate.split('#').next() != Some("gemini") || spec.registry_id != "gemini" {
+        return None;
+    }
+    let replacement = crate::acp_registry::AcpRegistryStore::new(data_dir)
+        .launch_spec("antigravity-acp")
+        .ok()?;
+    let options = AcpSessionOptions::for_agent(&replacement);
+    same_google_account(options.cached_auth.as_ref()?, spec).then_some((replacement, options))
+}
+
+fn transient_google_startup(error: &AcpClientError) -> bool {
+    if matches!(error, AcpClientError::Prompt(_)) {
+        return false;
+    }
+    let detail = error.to_string().to_ascii_lowercase();
+    if [
+        "invalid_grant",
+        "invalid_client",
+        "permission denied",
+        "unauthorized",
+        "invalid credentials",
+        "access_denied",
+        "revoked",
+        "certificate",
+        "shutdown failed",
+        "cancelled",
+        "canceled",
+        "quota",
+        "rate limit",
+    ]
+    .iter()
+    .any(|reason| detail.contains(reason))
+    {
+        return false;
+    }
+    let network = [
+        "oauth", "https://", "tls", "ssl", "socket", "network", "tcp",
+    ]
+    .iter()
+    .any(|marker| detail.contains(marker));
+    network
+        && [
+            "eof",
+            "reset by peer",
+            "econnreset",
+            "etimedout",
+            "timed out",
+            "handshake timeout",
+            "socket hang up",
+            "connection closed",
+            "disconnected before secure tls",
+        ]
+        .iter()
+        .any(|reason| detail.contains(reason))
+}
+
+#[cfg(test)]
+#[test]
+fn google_startup_retries_only_transport_failures_before_prompt() {
+    for message in [
+        "Post https://oauth2.googleapis.com/token: EOF",
+        "TLS handshake timeout",
+        "oauth: read tcp: connection reset by peer",
+        "network socket disconnected before secure TLS",
+    ] {
+        assert!(transient_google_startup(&AcpClientError::Handshake(
+            message.into()
+        )));
+        assert!(!transient_google_startup(&AcpClientError::Prompt(
+            message.into()
+        )));
+    }
+    for message in [
+        "invalid_grant",
+        "TLS certificate error: EOF",
+        "reading config: EOF",
+        "oauth invalid_grant: EOF",
+        "oauth: EOF; ACP shutdown failed: timed out",
+        "Google authorization required",
+        "quota exhausted",
+        "cancelled during TLS: EOF",
+    ] {
+        assert!(!transient_google_startup(&AcpClientError::Handshake(
+            message.into()
+        )));
+    }
+}
+
 fn retired_google_individual_client(error: &AcpClientError) -> bool {
     let message = error.to_string().to_ascii_lowercase();
     message.contains("no longer supported")
@@ -808,6 +1042,8 @@ pub fn forwardable_mcp_servers(mcp_toml: &std::path::Path) -> Vec<AcpMcpServer> 
 struct AcpDiscovery {
     auth_methods: Vec<AcpAuthMethod>,
     models: Vec<AcpModel>,
+    claude_agent: bool,
+    claude_aliases: BTreeMap<String, String>,
     modes: Vec<AcpMode>,
     /// The `SessionConfigId` of the Model-category selector, kept so
     /// [`AcpClient::set_model`] can target it.
@@ -820,6 +1056,26 @@ struct AcpDiscovery {
 }
 
 impl AcpDiscovery {
+    fn default_model(&self, agent: &str) -> Option<&'static str> {
+        if crate::acp_registry::agent_model_from_coordinate(agent).is_some() {
+            return None;
+        }
+        if crate::acp_registry::agent_id_from_coordinate(agent) == "codex-acp"
+            && self.models.iter().any(|model| model.id == CODEX_SOL)
+        {
+            return Some(CODEX_SOL);
+        }
+        default_acp_model(agent)
+    }
+
+    fn advertised_model_id(&self, requested: &str) -> Option<String> {
+        self.models
+            .iter()
+            .find(|m| m.id == requested)
+            .map(|m| m.id.clone())
+            .or_else(|| self.claude_aliases.get(requested).cloned())
+    }
+
     fn current_model(&self) -> Option<String> {
         self.models
             .iter()
@@ -828,6 +1084,10 @@ impl AcpDiscovery {
     }
 
     fn apply_initialize(&mut self, response: &InitializeResponse) {
+        self.claude_agent = response
+            .agent_info
+            .as_ref()
+            .is_some_and(|info| info.name == "@agentclientprotocol/claude-agent-acp");
         self.auth_methods = response
             .auth_methods
             .iter()
@@ -901,6 +1161,7 @@ impl AcpDiscovery {
     /// entry by entry — an agent that drops its model selector leaves no stale
     /// model list behind to pin a run to.
     fn apply_config_options(&mut self, options: &[SessionConfigOption]) {
+        self.claude_aliases.clear();
         let mut models = Vec::new();
         let mut model_config_id = None;
         let mut modes = Vec::new();
@@ -908,15 +1169,24 @@ impl AcpDiscovery {
             let SessionConfigKind::Select(select) = &option.kind else {
                 continue;
             };
-            let current = select.current_value.to_string();
             let entries = || {
-                select_entries(select)
-                    .into_iter()
-                    .map(|(id, name)| (id == current, id, name))
+                select_entries(select).into_iter().map(|entry| {
+                    (
+                        entry.value == select.current_value,
+                        entry.value.to_string(),
+                        entry.name.clone(),
+                    )
+                })
             };
             match option.category {
                 Some(SessionConfigOptionCategory::Model) => {
                     model_config_id = Some(option.id.to_string());
+                    if self.claude_agent {
+                        self.claude_aliases = select_entries(select)
+                            .into_iter()
+                            .filter_map(|entry| Some((claude_pin(entry)?, entry.value.to_string())))
+                            .collect();
+                    }
                     models = entries()
                         .map(|(current, id, name)| AcpModel { id, name, current })
                         .collect();
@@ -993,6 +1263,22 @@ fn authentication_required(message: &str) -> bool {
 #[async_trait]
 pub trait AcpEventSink: Send {
     async fn on_model(&mut self, _: Option<&str>) {}
+    async fn on_usage(&mut self, _used: u64, _size: u64, _window: Option<(u8, i64)>) {}
+
+    /// Ephemeral command input, before mapped events for this notification.
+    /// Empty means the supplied command cannot be represented safely. Parse
+    /// immediately and never persist or log this potentially sensitive input.
+    async fn on_command(&mut self, _tool: &str, _command: &str) {}
+
+    /// Enable structured command receipts only for a registered Codex Build.
+    /// The adapter's self-reported name alone cannot opt into this path.
+    fn codex_verification_root(&self) -> Option<&std::path::Path> {
+        None
+    }
+
+    /// Ephemeral result of a Claude tool or a bound Codex process, keyed by ACP ID.
+    /// Only consume for a recognised command. Never persist or log raw output.
+    async fn on_command_output(&mut self, _tool: &str, _output: &str) {}
 
     /// A Codypendent event mapped from a streamed `session/update`.
     async fn on_event(&mut self, event: EventBody);
@@ -1045,10 +1331,20 @@ impl AcpCancelHandle {
 
 impl Drop for AcpClient {
     fn drop(&mut self) {
-        // `JoinHandle` normally detaches on drop. An ACP prompt may still be
-        // awaiting the external agent, so detaching would also retain its child
-        // process. Aborting drops the SDK transport's process-group guard.
-        abort_driver(&self.driver);
+        // Early returns (e.g. a rejected model selection) must still retire
+        // the session. Explicit shutdown has already consumed this signal.
+        if self.driver.request_close() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let scope = self.process_scope.clone();
+                runtime.spawn(async move {
+                    if let Err(error) = scope.shutdown().await {
+                        tracing::warn!(%error, "ACP shutdown on drop failed");
+                    }
+                });
+            } else {
+                abort_driver(&self.driver);
+            }
+        }
     }
 }
 
@@ -1063,9 +1359,8 @@ impl Drop for PendingConnection {
 }
 
 impl AcpClient {
-    /// Orderly teardown of this connection AND its whole process scope: every
-    /// driver is aborted and every owned process killed. The scope must not be
-    /// shared with another live connection (see [`AcpProcessScope`]).
+    /// Retire the session before closing stdio and reaping the owned processes.
+    /// A driver that fails to drain is forcibly stopped by [`AcpProcessScope`].
     pub async fn shutdown(&mut self) -> Result<(), AcpClientError> {
         self.process_scope
             .shutdown()
@@ -1137,9 +1432,11 @@ impl AcpClient {
                 home.path().to_string_lossy().into_owned(),
             );
         }
-        let config = AcpAgentConfig::new(command).args(args).envs(env);
+        let config = options.launch_command(command, args, env);
         let scope = options.process_scope.clone();
-        let (reader, writer, process) = scope.spawn(&config, google_home.clone())?;
+        let (reader, writer, process) = scope
+            .spawn(config.to_launch_spec(), google_home.clone())
+            .await?;
         let transport = owned_transport(tokio_transport(reader, writer), process.clone());
         let mut client = match Self::connect_transport(transport, cwd, options).await {
             Ok(client) => client,
@@ -1160,7 +1457,43 @@ impl AcpClient {
         Ok(client)
     }
 
-    /// Recover only Google's explicitly retired individual-client route before any prompt.
+    // A failed handshake is fully reaped by spawn_with before we try again.
+    // Never replay a prompt, a cancelled session, or a rejected credential.
+    async fn spawn_adapter(
+        spec: &crate::acp_registry::AcpLaunchSpec,
+        cwd: &str,
+        options: AcpSessionOptions,
+    ) -> Result<Self, AcpClientError> {
+        let mut retries = 0;
+        loop {
+            let result = Self::spawn_with(
+                &spec.command.to_string_lossy(),
+                &spec.args,
+                &spec.env,
+                cwd,
+                options.clone(),
+            )
+            .await;
+            match result {
+                Err(ref error)
+                    if spec.registry_id == "antigravity-acp"
+                        && retries < 2
+                        && transient_google_startup(error) =>
+                {
+                    let delay = [400, 1200][retries];
+                    retries += 1;
+                    tracing::warn!(
+                        retries,
+                        "Transient Antigravity startup failure, retrying handshake"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                _ => return result,
+            }
+        }
+    }
+
+    /// Only migrate an existing Google profile when both sessions have the same account.
     pub async fn spawn_with_google_recovery(
         spec: &crate::acp_registry::AcpLaunchSpec,
         coordinate: &str,
@@ -1168,63 +1501,40 @@ impl AcpClient {
         cwd: &str,
         options: AcpSessionOptions,
     ) -> Result<AcpResolvedConnection, AcpClientError> {
-        let original = match Self::spawn_with(
-            &spec.command.to_string_lossy(),
-            &spec.args,
-            &spec.env,
-            cwd,
-            options.clone(),
-        )
-        .await
-        {
-            Ok(client) => {
-                return Ok(AcpResolvedConnection {
-                    client,
-                    spec: spec.clone(),
-                    selected_model: None,
-                })
+        let replacement = google_replacement(spec, coordinate, data_dir);
+        let direct = coordinate == "gemini" && replacement.is_some();
+        if !direct {
+            match Self::spawn_adapter(spec, cwd, options.clone()).await {
+                Ok(client) => {
+                    return Ok(AcpResolvedConnection {
+                        client,
+                        spec: spec.clone(),
+                        selected_model: None,
+                    })
+                }
+                Err(error)
+                    if replacement.is_none() || !retired_google_individual_client(&error) =>
+                {
+                    return Err(error)
+                }
+                Err(_) => {}
             }
-            Err(error) => error,
-        };
-        if crate::acp_registry::agent_id_from_coordinate(coordinate) != "gemini"
-            || !retired_google_individual_client(&original)
-        {
-            return Err(original);
         }
-        let Ok(replacement) =
-            crate::acp_registry::AcpRegistryStore::new(data_dir).launch_spec("antigravity-acp")
-        else {
-            return Err(original);
-        };
-        let mut replacement_options = AcpSessionOptions::for_agent(&replacement);
-        replacement_options.process_scope = options.process_scope.clone();
-        if !replacement_options
-            .cached_auth
-            .as_ref()
-            .is_some_and(|auth| same_google_account(auth, spec))
-        {
-            return Err(original);
-        }
+        let (replacement, mut replacement_options) = replacement
+            .ok_or_else(|| AcpClientError::Handshake("No matching Antigravity session".into()))?;
+        replacement_options.subscription_only = options.subscription_only;
+        replacement_options.process_scope = options.process_scope;
         replacement_options.mcp_servers = options.mcp_servers;
-        let client = Self::spawn_with(
-            &replacement.command.to_string_lossy(),
-            &replacement.args,
-            &replacement.env,
-            cwd,
-            replacement_options,
-        )
-        .await
-        .map_err(|error| {
-            AcpClientError::Handshake(format!(
-                "{original}; the existing Antigravity session could not connect: {error}"
-            ))
-        })?;
-        let Some(selected_model) = recovery_gemini_model(
+        let client = Self::spawn_adapter(&replacement, cwd, replacement_options).await?;
+        let selected_model = recovery_gemini_model(
             &client.discovered_models(),
             crate::acp_registry::agent_model_from_coordinate(coordinate),
-        ) else {
-            return Err(original);
-        };
+        )
+        .ok_or_else(|| {
+            AcpClientError::Handshake(format!(
+                "Antigravity did not advertise a Gemini model matching `{coordinate}`"
+            ))
+        })?;
         Ok(AcpResolvedConnection {
             client,
             spec: replacement,
@@ -1254,6 +1564,7 @@ impl AcpClient {
             ..AcpDiscovery::default()
         }));
         let process_scope = options.process_scope.clone();
+        let (close, closing) = oneshot::channel();
         let spawned = tokio::spawn(run_connection(
             transport,
             cwd,
@@ -1261,9 +1572,10 @@ impl AcpClient {
             Arc::clone(&discovery),
             ready_tx,
             command_rx,
+            closing,
         ));
         let mut pending = PendingConnection(Some(spawned.abort_handle()));
-        let driver = process_scope.track_driver(spawned);
+        let driver = process_scope.track_driver(spawned, close);
         let result = match tokio::time::timeout(HANDSHAKE_TIMEOUT, ready_rx).await {
             Err(_) => {
                 abort_driver(&driver);
@@ -1290,6 +1602,11 @@ impl AcpClient {
             // The driver dropped `ready_tx` without signalling (e.g. the
             // transport itself failed before `main_fn` ran): recover its error.
             Ok(Err(_)) => match join_driver(&driver).await {
+                // The transport can fail before the initialize request reports
+                // its own error. No prompt can have been sent before readiness.
+                Some(Ok(Err(AcpClientError::Prompt(message)))) => {
+                    Err(AcpClientError::Handshake(message))
+                }
                 Some(Ok(Err(error))) => Err(error),
                 Some(Ok(Ok(()))) | None => Err(AcpClientError::Handshake(
                     "acp connection closed before completing the handshake".to_string(),
@@ -1321,6 +1638,7 @@ impl AcpClient {
             .send(PromptCommand::Prompt {
                 objective: objective.to_string(),
                 run_id,
+                codex_root: sink.codex_verification_root().map(ToOwned::to_owned),
                 events,
             })
             .await
@@ -1331,6 +1649,15 @@ impl AcpClient {
         let mut assistant_text = String::new();
         while let Some(message) = incoming.recv().await {
             match message {
+                PromptOut::Usage(used, size, window) => sink.on_usage(used, size, window).await,
+                PromptOut::Command(data) => {
+                    if let Some(command) = data.command {
+                        sink.on_command(&data.tool, &command).await;
+                    }
+                    if let Some(output) = data.output {
+                        sink.on_command_output(&data.tool, &output).await;
+                    }
+                }
                 PromptOut::Event { event, model } => {
                     if let EventBody::ModelStreamDelta {
                         text,
@@ -1381,6 +1708,13 @@ impl AcpClient {
         lock_recovering(&self.discovery).models.clone()
     }
 
+    /// Select a default only for unpinned sessions. If the preferred Codex
+    /// release is absent, leave the adapter's own selection untouched.
+    #[must_use]
+    pub fn default_model(&self, agent: &str) -> Option<&'static str> {
+        lock_recovering(&self.discovery).default_model(agent)
+    }
+
     /// The session modes the agent advertised, in the agent's own order.
     #[must_use]
     pub fn discovered_modes(&self) -> Vec<AcpMode> {
@@ -1393,26 +1727,33 @@ impl AcpClient {
         lock_recovering(&self.discovery).auth_methods.clone()
     }
 
+    /// Find an exact live model ID or a version confirmed by the Claude adapter.
+    #[must_use]
+    pub fn advertised_model_id(&self, requested: &str) -> Option<String> {
+        lock_recovering(&self.discovery).advertised_model_id(requested)
+    }
+
     /// Select a model through the advertised current or legacy protocol.
     /// Legacy requests require an exact advertised identifier.
     pub async fn set_model(&mut self, model_id: &str) -> Result<(), AcpClientError> {
-        let config_id = {
+        let (config_id, selected) = {
             let discovery = lock_recovering(&self.discovery);
-            if discovery.model_config_id.is_none()
-                && (!discovery.models_from_legacy
-                    || !discovery.models.iter().any(|model| model.id == model_id))
-            {
-                return Err(AcpClientError::Prompt(format!(
-                    "the agent advertises no model selector matching `{model_id}`"
-                )));
-            }
-            discovery.model_config_id.clone()
+            let selected = if discovery.model_config_id.is_some() && !discovery.claude_agent {
+                model_id.to_owned()
+            } else {
+                discovery.advertised_model_id(model_id).ok_or_else(|| {
+                    AcpClientError::Prompt(format!(
+                        "the agent advertises no model selector matching `{model_id}`"
+                    ))
+                })?
+            };
+            (discovery.model_config_id.clone(), selected)
         };
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(PromptCommand::SetConfigOption {
                 config_id,
-                value: model_id.to_string(),
+                value: selected.clone(),
                 reply,
             })
             .await
@@ -1420,7 +1761,20 @@ impl AcpClient {
                 AcpClientError::Prompt("acp connection is no longer running".to_string())
             })?;
         match answer.await {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) => {
+                if selected != model_id {
+                    let discovery = lock_recovering(&self.discovery);
+                    if discovery.current_model().as_deref() != Some(selected.as_str())
+                        || discovery.advertised_model_id(model_id).as_deref()
+                            != Some(selected.as_str())
+                    {
+                        return Err(AcpClientError::Prompt(format!(
+                            "the agent did not confirm `{model_id}`"
+                        )));
+                    }
+                }
+                Ok(())
+            }
             Ok(Err(reason)) => Err(AcpClientError::Prompt(reason)),
             Err(_) => Err(AcpClientError::Prompt(
                 "acp connection closed before set_config_option resolved".to_string(),
@@ -1448,6 +1802,7 @@ struct ActivePrompt {
     run_id: RunId,
     events: mpsc::Sender<PromptOut>,
     tools: Arc<Mutex<crate::acp_tool_history::AcpToolHistory>>,
+    codex: Arc<Mutex<Option<command::CodexCommands>>>,
 }
 
 /// A command from an [`AcpClient`] handle (or [`AcpCancelHandle`]) to its
@@ -1456,6 +1811,7 @@ enum PromptCommand {
     Prompt {
         objective: String,
         run_id: RunId,
+        codex_root: Option<PathBuf>,
         events: mpsc::Sender<PromptOut>,
     },
     /// `session/set_config_option` — switch a select option (the model) and
@@ -1471,8 +1827,27 @@ enum PromptCommand {
     Cancel,
 }
 
+fn subscription_window(value: &Value, now: i64) -> Option<(u8, i64)> {
+    value
+        .as_object()?
+        .values()
+        .filter_map(|v| {
+            let used = v
+                .get("used_percent")
+                .or_else(|| v.get("usedPercent"))?
+                .as_f64()?;
+            let reset = v.get("resets_at").or_else(|| v.get("resetsAt"))?.as_i64()?;
+            (reset > now && (0.0..=100.0).contains(&used))
+                .then_some(((100.0 - used).ceil() as u8, reset))
+        })
+        .min_by_key(|w| w.0)
+}
+
 /// One item streamed from the connection driver back to an in-flight `prompt`.
 enum PromptOut {
+    Usage(u64, u64, Option<(u8, i64)>),
+    /// Private, transient metadata. Never convert into a ledger event.
+    Command(command::Metadata),
     /// A Codypendent event mapped from a `session/update`.
     Event {
         event: EventBody,
@@ -1490,8 +1865,10 @@ enum PromptOut {
     Failed(String),
 }
 
+// Register the response callback before sending so an immediate session/update
+// cannot be overwritten by the earlier session snapshot.
 async fn ordered_response<T: Send + 'static>(
-    request: agent_client_protocol::SentRequest<T>,
+    request: PreparedRequest<T>,
 ) -> Result<T, agent_client_protocol::Error> {
     let (reply, response) = oneshot::channel();
     request.on_receiving_result(async move |result| {
@@ -1500,7 +1877,7 @@ async fn ordered_response<T: Send + 'static>(
     })?;
     response
         .await
-        .map_err(|error| agent_client_protocol::util::internal_error(error.to_string()))?
+        .map_err(agent_client_protocol::Error::into_internal_error)?
 }
 
 /// Drive one ACP connection: run the builder's `connect_with`, complete the
@@ -1514,6 +1891,7 @@ async fn run_connection<T>(
     discovery: Arc<Mutex<AcpDiscovery>>,
     ready: oneshot::Sender<Result<(), AcpClientError>>,
     mut commands: mpsc::Receiver<PromptCommand>,
+    mut closing: oneshot::Receiver<()>,
 ) -> Result<(), AcpClientError>
 where
     T: ConnectTo<Client> + Send + 'static,
@@ -1521,7 +1899,7 @@ where
     let active: Arc<Mutex<Option<ActivePrompt>>> = Arc::new(Mutex::new(None));
 
     let outcome = Client
-        .builder()
+        .v1()
         .name("codypendent-acp-client")
         // Every streamed `session/update` maps through the single Task 6 point.
         // Config/mode announcements ALSO refresh the shared discovery state, so
@@ -1531,7 +1909,7 @@ where
                 let active = Arc::clone(&active);
                 let discovery = Arc::clone(&discovery);
                 async move |notification: SessionNotification, _cx| {
-                    let model = {
+                    let (model, claude) = {
                         let mut state = lock_recovering(&discovery);
                         match &notification.update {
                             SessionUpdate::ConfigOptionUpdate(update) => {
@@ -1542,12 +1920,27 @@ where
                             }
                             _ => {}
                         }
-                        state.current_model()
+                        (state.current_model(), state.claude_agent)
                     };
                     let current = lock_recovering(&active).clone();
                     if let Some(prompt) = current {
+                        if let SessionUpdate::UsageUpdate(u)=&notification.update{
+                            // Context usage is not an allowance. Accept only explicit windows.
+                            let limit=u.meta.as_ref().and_then(|m|m.get("rate_limits").or_else(||m.get("rateLimits")));
+                            let now=std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs() as i64;
+                            let window=limit.and_then(|v|subscription_window(v,now));
+                            let _=prompt.events.send(PromptOut::Usage(u.used,u.size,window)).await;
+                        }
                         let events = lock_recovering(&prompt.tools)
                             .events(&notification.update, prompt.run_id);
+                        let data = command::metadata(
+                            &notification.update,
+                            claude,
+                            lock_recovering(&prompt.codex).as_mut(),
+                        );
+                        if let Some(data) = data {
+                            let _ = prompt.events.send(PromptOut::Command(data)).await;
+                        }
                         for event in events {
                             let _ = prompt
                                 .events
@@ -1578,19 +1971,26 @@ where
             // Handshake. The responses are KEPT: `initialize` advertises auth
             // methods (actionable errors), `session/new` advertises the
             // agent's models/modes (the rubric's automatic model discovery).
-            match cx
+            let supports_close = match cx
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await
             {
-                Ok(response) => lock_recovering(&discovery).apply_initialize(&response),
+                Ok(response) => {
+                    lock_recovering(&discovery).apply_initialize(&response);
+                    response
+                        .agent_capabilities
+                        .session_capabilities
+                        .close
+                        .is_some()
+                }
                 Err(error) => {
                     let _ = ready.send(Err(AcpClientError::Handshake(format!(
                         "initialize failed: {error}"
                     ))));
                     return Err(error);
                 }
-            }
+            };
             if let Some(auth) = &options.cached_auth {
                 let advertised = lock_recovering(&discovery)
                     .auth_methods
@@ -1631,12 +2031,11 @@ where
                 NewSessionRequest::new(cwd).mcp_servers(mcp_servers),
             )?;
             let session_discovery = Arc::clone(&discovery);
-            let session = cx.send_request(request).map(move |response| {
+            let session = cx.prepare_request(request).map(move |response| {
                 let parsed: NewSessionResponse =
                     serde_json::from_value(response.clone()).map_err(|error| {
-                        agent_client_protocol::util::internal_error(format!(
-                            "invalid session/new response: {error}"
-                        ))
+                        agent_client_protocol::Error::internal_error()
+                            .data(format!("invalid session/new response: {error}"))
                     })?;
                 let mut slot = lock_recovering(&session_discovery);
                 slot.apply_session(&parsed);
@@ -1666,17 +2065,27 @@ where
             // One delegated prompt turn per command. The `active` slot lets the
             // concurrently-dispatched update/permission callbacks reach this
             // turn's event channel and run id while the request is in flight.
-            while let Some(command) = commands.recv().await {
+            'session: loop {
+                let command = tokio::select! {
+                    biased;
+                    _ = &mut closing => break,
+                    command = commands.recv() => match command {
+                        Some(command) => command,
+                        None => break,
+                    },
+                };
                 match command {
                     PromptCommand::Prompt {
                         objective,
                         run_id,
+                        codex_root,
                         events,
                     } => {
                         *lock_recovering(&active) = Some(ActivePrompt {
                             run_id,
                             events: events.clone(),
                             tools: Arc::new(Mutex::new(Default::default())),
+                            codex: Arc::new(Mutex::new(codex_root.map(command::CodexCommands::new))),
                         });
                         let request = cx
                             .send_request(PromptRequest::new(
@@ -1689,12 +2098,9 @@ where
                         // a `Cancel` must reach the agent as `session/cancel`
                         // DURING the prompt or graceful cancellation could
                         // never work.
-                        let mut commands_open = true;
                         let result = loop {
-                            if !commands_open {
-                                break request.as_mut().await;
-                            }
                             tokio::select! {
+                                _ = &mut closing => break 'session,
                                 result = request.as_mut() => break result,
                                 command = commands.recv() => match command {
                                     Some(PromptCommand::Cancel) => {
@@ -1717,7 +2123,7 @@ where
                                             ))
                                             .await;
                                     }
-                                    None => commands_open = false,
+                                    None => break 'session,
                                 },
                             }
                         };
@@ -1741,22 +2147,22 @@ where
                                 serde_json::json!({"sessionId":session_id,"modelId":value}),
                             )?;
                             let model_discovery = Arc::clone(&discovery);
-                            let request = cx.send_request(request).map(move |_| {
+                            let request = cx.prepare_request(request).map(move |_| {
                                 for model in &mut lock_recovering(&model_discovery).models {
                                     model.current = model.id == value;
                                 }
                                 Ok(())
                             });
-                            let outcome = match ordered_response(request).await {
-                                Ok(()) => Ok(()),
-                                Err(error) => Err(format!("session/set_model failed: {error}")),
+                            let outcome = tokio::select! {
+                                _ = &mut closing => break 'session,
+                                result = ordered_response(request) => result.map_err(|error| format!("session/set_model failed: {error}")),
                             };
                             let _ = reply.send(outcome);
                             continue;
                         };
                         let model_discovery = Arc::clone(&discovery);
                         let request = cx
-                            .send_request(SetSessionConfigOptionRequest::new(
+                            .prepare_request(SetSessionConfigOptionRequest::new(
                                 session_id.clone(),
                                 SessionConfigId::new(config_id),
                                 SessionConfigOptionValue::value_id(value),
@@ -1769,15 +2175,28 @@ where
                                     .apply_config_options(&response.config_options);
                                 Ok(())
                             });
-                        let outcome = match ordered_response(request).await {
-                            Ok(()) => Ok(()),
-                            Err(error) => Err(format!("session/set_config_option failed: {error}")),
+                        let outcome = tokio::select! {
+                            _ = &mut closing => break 'session,
+                            result = ordered_response(request) => result.map_err(|error| format!("session/set_config_option failed: {error}")),
                         };
                         let _ = reply.send(outcome);
                     }
                     PromptCommand::Cancel => {
                         let _ = cx.send_notification(CancelNotification::new(session_id.clone()));
                     }
+                }
+            }
+            *lock_recovering(&active) = None;
+            // A helper may be in its own process group. Give the adapter
+            // the exact session handle while it can still release its tools.
+            if supports_close {
+                let request = cx
+                    .send_request(CloseSessionRequest::new(session_id))
+                    .block_task();
+                match tokio::time::timeout(Duration::from_secs(2), request).await {
+                    Ok(Ok(_)) => tracing::info!("ACP session closed"),
+                    Ok(Err(_)) => tracing::warn!("ACP session close rejected, closing transport"),
+                    Err(_) => tracing::warn!("ACP session close timed out, closing transport"),
                 }
             }
             Ok(())
@@ -1798,9 +2217,8 @@ async fn resolve_permission(
     let Some(prompt) = current else {
         return RequestPermissionOutcome::Cancelled;
     };
-    // The agent's `ToolCallUpdate` is passed to the sink as opaque JSON — the
-    // approval flow decides on it; we never re-model it.
-    let tool_call = serde_json::to_value(&request.tool_call).unwrap_or(Value::Null);
+    let mut tool_call = serde_json::to_value(&request.tool_call).unwrap_or(Value::Null);
+    lock_recovering(&prompt.tools).enrich_permission(&mut tool_call);
     let options = request
         .options
         .iter()
@@ -1849,23 +2267,19 @@ fn permission_kind_wire(kind: PermissionOptionKind) -> &'static str {
     }
 }
 
-/// Map the ACP `stopReason` onto the client's [`AcpStopReason`]. `max_tokens` and
-/// `max_turn_requests` — and any future variant (`StopReason` is
-/// `#[non_exhaustive]`) — collapse into `EndTurn`: the turn ended.
 fn map_stop_reason(reason: StopReason) -> AcpStopReason {
     match reason {
-        StopReason::EndTurn | StopReason::MaxTokens | StopReason::MaxTurnRequests => {
-            AcpStopReason::EndTurn
-        }
+        StopReason::EndTurn => AcpStopReason::EndTurn,
+        StopReason::MaxTokens => AcpStopReason::Incomplete(AcpInterruption::MaxTokens),
+        StopReason::MaxTurnRequests => AcpStopReason::Incomplete(AcpInterruption::MaxTurnRequests),
         StopReason::Cancelled => AcpStopReason::Cancelled,
         StopReason::Refusal => AcpStopReason::Refusal,
-        _ => AcpStopReason::EndTurn,
+        _ => AcpStopReason::Incomplete(AcpInterruption::Unknown),
     }
 }
 
-/// Build the crate's line transport from a tokio reader/writer pair without any
-/// `tokio-util` compat shim (the workspace has only `futures` + `tokio`, and ACP
-/// is the sole new dependency): newline-framed JSON in, newline-framed JSON out.
+/// Keep the host's ordered stream of permission requests, tool evidence and
+/// final updates over the framework's process pipes.
 fn tokio_transport<R, W>(
     reader: R,
     writer: W,
@@ -1899,7 +2313,7 @@ where
 #[cfg(test)]
 mod mapping_tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         Content, ImageContent, Plan, SessionConfigSelectOption, TextContent, ToolCallContent,
         ToolCallUpdateFields,
     };
@@ -1908,12 +2322,161 @@ mod mapping_tests {
         RunId::new()
     }
 
+    #[tokio::test]
+    async fn transport_failure_before_readiness_is_a_handshake_failure() {
+        struct FailingTransport;
+
+        impl ConnectTo<Client> for FailingTransport {
+            async fn connect_to(
+                self,
+                _client: impl ConnectTo<Agent>,
+            ) -> agent_client_protocol::Result<()> {
+                Err(agent_client_protocol::Error::internal_error().data("TLS handshake timeout"))
+            }
+        }
+
+        let error =
+            AcpClient::connect_transport(FailingTransport, ".", AcpSessionOptions::default())
+                .await
+                .err()
+                .expect("the transport never initialized");
+        assert!(matches!(error, AcpClientError::Handshake(_)), "{error}");
+        assert!(transient_google_startup(&error));
+    }
+
+    #[test]
+    fn acp_stop_only_end_turn_signals_completion() {
+        for (wire, expected) in [
+            ("end_turn", AcpStopReason::EndTurn),
+            ("cancelled", AcpStopReason::Cancelled),
+            ("refusal", AcpStopReason::Refusal),
+            (
+                "max_tokens",
+                AcpStopReason::Incomplete(AcpInterruption::MaxTokens),
+            ),
+            (
+                "max_turn_requests",
+                AcpStopReason::Incomplete(AcpInterruption::MaxTurnRequests),
+            ),
+        ] {
+            let reason = serde_json::from_value(Value::from(wire)).unwrap();
+            assert_eq!(map_stop_reason(reason), expected);
+        }
+    }
+
     #[test]
     fn confirmed_process_diagnostics_are_not_appended_twice() {
         let diagnostic = format!("ACP process exited with 7: {}", "x".repeat(64 * 1024));
         let error = AcpClientError::Prompt(diagnostic.clone());
         let expected = error.to_string();
         assert_eq!(process_diagnostic(error, &diagnostic).to_string(), expected);
+    }
+
+    #[test]
+    fn escaped_process_diagnostics_keep_one_bounded_stderr_tail() {
+        let diagnostic = format!(
+            "ACP process exited with 7: {}END\n",
+            "x".repeat(64 * 1024 - 4)
+        );
+        let error =
+            AcpClientError::Handshake(format!("transport: {}", serde_json::json!(&diagnostic)));
+        let message = process_diagnostic(error, &diagnostic).to_string();
+        assert_eq!(message.matches("END").count(), 1);
+        assert!(message.contains("transport"));
+        assert!(message.contains(&diagnostic));
+        assert!(message.len() < 66 * 1024);
+    }
+
+    #[test]
+    fn subscription_launch_keeps_pinned_command_and_removes_billing_overrides() {
+        let env = BTreeMap::from([
+            ("OPENAI_API_KEY".into(), "unused".into()),
+            ("ANTHROPIC_AUTH_TOKEN".into(), "unused".into()),
+            ("GOOGLE_CLOUD_PROJECT".into(), "unused".into()),
+            ("GEMINI_API_KEY".into(), "unused".into()),
+            ("GEMINI_HOME".into(), "isolated".into()),
+        ]);
+        let spec = AcpSessionOptions::default()
+            .subscription_only()
+            .launch_command(
+                "/pinned/agy_acp_server.par",
+                vec!["--uid=".into()],
+                env.clone(),
+            )
+            .to_launch_spec();
+        assert_eq!(spec.program, "/pinned/agy_acp_server.par");
+        assert_eq!(spec.args, [std::ffi::OsString::from("--uid=")]);
+        assert_eq!(spec.env.len(), 1);
+        assert_eq!(spec.env[0].0, "GEMINI_HOME");
+        assert_eq!(spec.env[0].1, "isolated");
+        for provider in providers::ALL {
+            for &key in provider.billing_env {
+                assert!(spec.env_remove.contains(&key.into()));
+            }
+        }
+        let manual = AcpSessionOptions::default().launch_command("custom", vec![], env.clone());
+        assert_eq!(manual.env.len(), env.len());
+        assert!(manual.env_remove.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_process_uses_framework_boundary_for_subscription_adapters() {
+        let options = AcpSessionOptions::default().subscription_only();
+        let command = options.launch_command(
+            "python3",
+            vec![
+                "-IS".into(), "-c".into(),
+                "import os; print(bool(os.getenv('AGENT_FRAMEWORK_PROCESS_OWNER')), 'CODEX_API_KEY' in os.environ, os.getpid() == os.getpgrp())".into(),
+            ],
+            BTreeMap::from([("CODEX_API_KEY".into(), "unused".into())]),
+        );
+        let (reader, writer, _) = options
+            .process_scope
+            .spawn(command.to_launch_spec(), None)
+            .await
+            .unwrap();
+        drop(writer);
+        let mut result = String::new();
+        BufReader::new(reader).read_line(&mut result).await.unwrap();
+        options.process_scope.shutdown().await.unwrap();
+        assert_eq!(result.trim(), "True False True");
+    }
+
+    #[test]
+    fn copilot_fusion_only_defaults_unpinned_copilot_sessions() {
+        for id in ["copilot", "github-copilot-cli@1.2.3"] {
+            assert_eq!(default_acp_model(id), Some("auto"));
+        }
+        for id in [
+            "copilot#gpt-6.2-sol",
+            "github-copilot-cli@1.2.3#claude-sonnet-5",
+            "copilot#auto",
+            "codex-acp",
+            "other-copilot",
+        ] {
+            assert_eq!(default_acp_model(id), None);
+        }
+    }
+
+    #[test]
+    fn codex_sol_default_requires_a_live_offer_and_respects_pins() {
+        let mut discovery = AcpDiscovery::default();
+        assert_eq!(discovery.default_model("codex-acp"), None);
+        for id in ["gpt-6.1-sol", "gpt-6.2-sol-preview", "gpt-6.2-sol"] {
+            discovery.models.push(AcpModel {
+                id: id.into(),
+                name: id.into(),
+                current: id == "gpt-6.1-sol",
+            });
+            assert_eq!(
+                discovery.default_model("codex-acp@1.2.3"),
+                (id == "gpt-6.2-sol").then_some("gpt-6.2-sol")
+            );
+        }
+        assert_eq!(discovery.default_model("codex-acp#gpt-6.1-sol"), None);
+        assert_eq!(discovery.default_model("copilot"), Some("auto"));
+        assert_eq!(discovery.default_model("claude-acp"), None);
     }
 
     #[test]
@@ -2016,6 +2579,7 @@ mod mapping_tests {
             run_id: rid(),
             events,
             tools: Arc::new(Mutex::new(Default::default())),
+            codex: Arc::new(Mutex::new(None)),
         });
         let resolved = tokio::spawn({
             let active = Arc::clone(&active);
@@ -2346,8 +2910,20 @@ mod mapping_tests {
     }
 
     #[test]
+    fn subscription_window_skips_expired_and_context_only_samples() {
+        let event = serde_json::json!({"primary":{"usedPercent":100,"resetsAt":90},"secondary":{"used_percent":85,"resets_at":200}});
+        assert_eq!(subscription_window(&event, 80), Some((0, 90)));
+        assert_eq!(subscription_window(&event, 91), Some((15, 200)));
+        assert_eq!(subscription_window(&event, 201), None);
+        assert_eq!(
+            subscription_window(&serde_json::json!({"used":1234,"size":10000}), 80),
+            None
+        );
+    }
+
+    #[test]
     fn usage_update_produces_no_events() {
-        use agent_client_protocol::schema::v1::UsageUpdate;
+        use agent_client_protocol::v1::schema::UsageUpdate;
 
         let run_id = rid();
         let update = SessionUpdate::UsageUpdate(UsageUpdate::new(100, 1000));
@@ -2412,7 +2988,7 @@ mod mapping_tests {
                 "verbose",
                 "Verbose",
                 SessionConfigKind::Boolean(
-                    agent_client_protocol::schema::v1::SessionConfigBoolean::new(true),
+                    agent_client_protocol::v1::schema::SessionConfigBoolean::new(true),
                 ),
             )
             .category(SessionConfigOptionCategory::Model),
@@ -2433,7 +3009,7 @@ mod mapping_tests {
 
     #[test]
     fn grouped_select_options_flatten_for_notes() {
-        use agent_client_protocol::schema::v1::SessionConfigSelectGroup;
+        use agent_client_protocol::v1::schema::SessionConfigSelectGroup;
 
         let run_id = rid();
         let grouped = SessionConfigOption::new(
@@ -2482,7 +3058,7 @@ mod mapping_tests {
 
     #[test]
     fn a_dedicated_modes_state_outranks_a_mode_category_config_option() {
-        use agent_client_protocol::schema::v1::{SessionMode, SessionModeState};
+        use agent_client_protocol::v1::schema::{SessionMode, SessionModeState};
 
         let mut discovery = AcpDiscovery::default();
         let response = NewSessionResponse::new("s-1")
@@ -2535,8 +3111,11 @@ mod client_tests {
         let script = root.path().join("agent.py");
         let ticks = root.path().join("writes");
         std::fs::write(&script, r#"
-import json, pathlib, sys, threading, time
+import json, pathlib, subprocess, sys, threading, time
 mode, path = sys.argv[1], pathlib.Path(sys.argv[2])
+def mark(event):
+    with path.with_suffix('.lifecycle').open('a') as log:
+        print(event, file=log)
 def writer():
     while True:
         with path.open('ab') as output: output.write(b'x')
@@ -2555,7 +3134,35 @@ for line in sys.stdin:
             sys.stderr.flush()
             sys.exit(7)
         result = {'protocolVersion': 1, 'agentCapabilities': {}}
-    elif method == 'session/new': result = {'sessionId': 'process-test'}
+        if mode in ('close', 'cancel', 'hung-close'):
+            result['agentCapabilities']['sessionCapabilities'] = {'close': {}}
+    elif method == 'session/new':
+        mark('new')
+        if mode == 'close':
+            # A separate process group survives a kill of the adapter's group.
+            # Pipe EOF also releases it if the test fails before sending close.
+            # Only start timing session shutdown after the detached helper
+            # has started its interpreter and is ready to read the stop byte sequence.
+            helper = subprocess.Popen(
+                [sys.executable, '-IS', '-c',
+                 "import sys; print('ready', flush=True); sys.exit(sys.stdin.buffer.read(4) != b'stop')"],
+                start_new_session=True, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            if helper.stdout.readline() != b'ready\n':
+                raise RuntimeError("detached helper failed to start")
+        result = {'sessionId': 'process-test'}
+    elif method in ('session/set_model', 'session/set_config_option'):
+        mark(method)
+        continue
+    elif method == 'session/close':
+        mark('close ' + value['params']['sessionId'])
+        if mode == 'hung-close':
+            time.sleep(30)
+        if mode == 'close':
+            helper.communicate(input=b'stop', timeout=2)
+            if helper.returncode == 0:
+                mark('helper exited')
+        result = {}
     elif method == 'session/prompt':
         if mode == 'cancel':
             pending = ident
@@ -2571,6 +3178,7 @@ for line in sys.stdin:
         continue
     else: continue
     send({'jsonrpc':'2.0','id':ident,'result':result})
+mark('eof')
 "#).unwrap();
         let args = vec![
             script.to_string_lossy().into_owned(),
@@ -2589,7 +3197,7 @@ for line in sys.stdin:
     }
 
     #[cfg(unix)]
-    async fn finish_process_fixture(mode: &str) {
+    async fn finish_process_fixture(mode: &str) -> String {
         let (root, args, ticks) = process_fixture(mode);
         let mut client = AcpClient::spawn(
             "python3",
@@ -2630,26 +3238,129 @@ for line in sys.stdin:
             "final reply drained for mode {mode}: {:?}",
             events.lock().unwrap()
         );
-        client.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            client.shutdown().await.unwrap();
+            client.shutdown().await.unwrap();
+        })
+        .await
+        .expect("bounded, repeatable ACP shutdown");
         assert_process_writes_stopped(&ticks).await;
+        std::fs::read_to_string(ticks.with_extension("lifecycle")).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_process_close_releases_detached_helper_before_eof() {
+        assert_eq!(
+            finish_process_fixture("close").await,
+            "new\nclose process-test\nhelper exited\neof\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_process_drop_after_handshake_closes_session_with_live_cancel_handle() {
+        let (root, args, ticks) = process_fixture("close");
+        let client = AcpClient::spawn(
+            "python3",
+            &args,
+            &BTreeMap::new(),
+            root.path().to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let _cancel = client.cancel_handle();
+        let scope = client.process_scope.clone();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while !std::fs::read_to_string(ticks.with_extension("lifecycle"))
+                .unwrap()
+                .ends_with("eof\n")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("an early return still closes the session and transport");
+        scope.shutdown().await.unwrap();
+        assert_process_writes_stopped(&ticks).await;
+        assert_eq!(
+            std::fs::read_to_string(ticks.with_extension("lifecycle")).unwrap(),
+            "new\nclose process-test\nhelper exited\neof\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_process_shutdown_interrupts_stalled_model_selection() {
+        for (config_id, method) in [
+            (None, "session/set_model"),
+            (Some("model".to_owned()), "session/set_config_option"),
+        ] {
+            let (root, args, ticks) = process_fixture("close");
+            let mut client = AcpClient::spawn(
+                "python3",
+                &args,
+                &BTreeMap::new(),
+                root.path().to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+            let (reply, _answer) = oneshot::channel();
+            client
+                .commands
+                .send(PromptCommand::SetConfigOption {
+                    config_id,
+                    value: "test-model".into(),
+                    reply,
+                })
+                .await
+                .unwrap();
+            let log = ticks.with_extension("lifecycle");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !std::fs::read_to_string(&log).unwrap().contains(method) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("model request reached the adapter");
+            client.shutdown().await.unwrap();
+            assert_eq!(
+                std::fs::read_to_string(log).unwrap(),
+                format!("new\n{method}\nclose process-test\nhelper exited\neof\n")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_process_hung_close_falls_back_to_reaping() {
+        assert_eq!(
+            finish_process_fixture("hung-close").await,
+            "new\nclose process-test\n"
+        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn owned_process_normal_prompt_stops_writes_before_shutdown_returns() {
-        finish_process_fixture("normal").await;
+        let lifecycle = finish_process_fixture("normal").await;
+        assert!(!lifecycle.contains("close"), "unadvertised session/close");
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn owned_process_cancelled_prompt_stops_writes_before_shutdown_returns() {
-        finish_process_fixture("cancel").await;
+        assert_eq!(
+            finish_process_fixture("cancel").await,
+            "new\nclose process-test\neof\n"
+        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn owned_process_successful_exit_drains_its_final_reply() {
-        finish_process_fixture("exit").await;
+        assert_eq!(finish_process_fixture("exit").await, "new\n");
     }
 
     #[cfg(unix)]
@@ -2994,6 +3705,7 @@ for line in sys.stdin:
     /// no permission ask, stream a text chunk + a tool call, end the turn.
     #[derive(Clone, Default)]
     struct Script {
+        agent_info: Option<Value>,
         /// `initialize` advertises these `authMethods`.
         auth_methods: Value,
         /// `session/new` answers with this JSON-RPC `error` instead of a result.
@@ -3010,6 +3722,7 @@ for line in sys.stdin:
         /// `session/update` payloads streamed before the turn resolves.
         updates: Vec<Value>,
         final_text: Option<String>,
+        stop: Option<&'static str>,
         /// Park the turn until the client sends `session/cancel`, then resolve
         /// with `stopReason: cancelled` instead of `end_turn`.
         await_cancel: bool,
@@ -3026,7 +3739,7 @@ for line in sys.stdin:
             if self.await_cancel {
                 "cancelled"
             } else {
-                "end_turn"
+                self.stop.unwrap_or("end_turn")
             }
         }
     }
@@ -3124,6 +3837,7 @@ for line in sys.stdin:
                             "result": {
                                 "protocolVersion": 1,
                                 "agentCapabilities": {},
+                                "agentInfo": script.agent_info,
                                 "authMethods": script.auth_methods,
                             }
                         }),
@@ -3344,6 +4058,71 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn claude_pin_uses_only_the_version_confirmed_in_the_live_selector() {
+        let mut selector =
+            wire_model_selector("other", &[("sonnet", "Sonnet"), ("other", "Other")]);
+        selector["options"][0]["description"] = json!("Sonnet 5 · Efficient for routine tasks");
+        let mut options = serde_json::Map::new();
+        options.insert("configOptions".into(), json!([selector]));
+        selector["currentValue"] = json!("sonnet");
+        let mut script = Script {
+            session_new_extra: options,
+            set_config_options: Some(json!([selector])),
+            ..Script::default()
+        };
+        let pin = "claude-sonnet-5";
+        let (other, _) = connect_to_scripted_agent(script.clone()).await;
+        assert_eq!(other.advertised_model_id(pin), None);
+        script.agent_info =
+            Some(json!({"name":"@agentclientprotocol/claude-agent-acp","version":"0.66.0"}));
+        let (mut client, sent) = connect_to_scripted_agent(script.clone()).await;
+        assert_eq!(client.advertised_model_id(pin).as_deref(), Some("sonnet"));
+        for absent in [
+            "claude-sonnet-5-1",
+            "claude-sonnet-50",
+            "claude-opus-5",
+            "claude-sonnet-5[1m]",
+        ] {
+            assert!(client.set_model(absent).await.is_err());
+        }
+        assert!(sent_method(&sent, "session/set_config_option").is_none());
+        client.set_model(pin).await.unwrap();
+        let request = sent_method(&sent, "session/set_config_option").unwrap();
+        assert_eq!(request["params"]["value"], "sonnet");
+        selector["options"][0]["description"] = json!("Sonnet 5.1 · Updated");
+        script.set_config_options = Some(json!([selector]));
+        let (mut changed, _) = connect_to_scripted_agent(script).await;
+        assert!(changed.set_model(pin).await.is_err());
+        assert_eq!(changed.advertised_model_id(pin), None);
+        assert_eq!(
+            changed.advertised_model_id("claude-sonnet-5-1").as_deref(),
+            Some("sonnet")
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_stop_streamed_progress_cannot_complete_an_interrupted_turn() {
+        for (wire, cause) in [
+            ("max_tokens", AcpInterruption::MaxTokens),
+            ("max_turn_requests", AcpInterruption::MaxTurnRequests),
+        ] {
+            let (mut client, _) = connect_to_scripted_agent(Script {
+                final_text: Some("I edited the file".into()),
+                stop: Some(wire),
+                ..Script::default()
+            })
+            .await;
+            let mut sink = ModelRecordingSink::default();
+            let stop = client
+                .prompt("repair", RunId::new(), &mut sink)
+                .await
+                .unwrap();
+            assert_eq!(sink.chunks[0].0, "I edited the file");
+            assert_eq!(stop, AcpStopReason::Incomplete(cause));
+        }
+    }
+
+    #[tokio::test]
     async fn client_rejects_a_provider_error_streamed_as_an_end_turn_answer() {
         let script = Script {
             final_text: Some(r#"{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"The selected model is unavailable for this account."}}"#.to_string()),
@@ -3513,6 +4292,64 @@ for line in sys.stdin:
                 .unwrap(),
             )
             .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn command_hooks_precede_their_mapped_events() {
+        #[derive(Default)]
+        struct Sink(Vec<&'static str>);
+        #[async_trait]
+        impl AcpEventSink for Sink {
+            async fn on_command(&mut self, tool: &str, command: &str) {
+                assert_eq!((tool, command), ("acp:run", "python3 -m unittest"));
+                self.0.push("command");
+            }
+
+            async fn on_command_output(&mut self, tool: &str, output: &str) {
+                assert_eq!((tool, output), ("acp:run", "Ran 3 tests in 0.01s\nOK"));
+                self.0.push("output");
+            }
+
+            async fn on_event(&mut self, event: EventBody) {
+                match event {
+                    EventBody::ToolStarted { tool, .. } if tool == "acp:run" => {
+                        self.0.push("start")
+                    }
+                    EventBody::ToolCompleted { tool, .. } if tool == "acp:run" => {
+                        self.0.push("end")
+                    }
+                    _ => {}
+                }
+            }
+
+            async fn on_permission(
+                &mut self,
+                _: Value,
+                _: Vec<PermissionOption>,
+            ) -> Option<String> {
+                None
+            }
+        }
+        for claude in [false, true] {
+            let (mut client, _) = connect_to_scripted_agent(Script {
+                agent_info: claude.then(|| json!({"name":"@agentclientprotocol/claude-agent-acp","version":"0.66.0"})),
+                updates: vec![
+                    json!({"sessionUpdate":"tool_call","toolCallId":"run","title":"Terminal","kind":"execute","status":"in_progress","rawInput":{"command":"python3 -m unittest"},"rawOutput":"partial"}),
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":"run","status":"completed","rawOutput":"Ran 3 tests in 0.01s\nOK"}),
+                ],
+                ..Script::default()
+            }).await;
+            let mut sink = Sink::default();
+            client
+                .prompt("verify", RunId::new(), &mut sink)
+                .await
+                .unwrap();
+            if claude {
+                assert_eq!(sink.0, ["command", "start", "output", "end"]);
+            } else {
+                assert_eq!(sink.0, ["command", "start", "end"]);
+            }
         }
     }
 

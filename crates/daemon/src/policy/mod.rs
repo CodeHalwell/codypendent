@@ -212,6 +212,9 @@ impl EvalContext {
 /// Evaluates proposed actions against a merged policy.
 #[derive(Debug, Clone)]
 pub struct PolicyEngine {
+    // Integrations are admitted after load. Keep the repository's explicit
+    // allow-list so those admissions cannot undo a narrower repository layer.
+    network_ceiling: Option<Vec<String>>,
     merged: MergedPolicy,
     version: PolicyVersion,
 }
@@ -273,12 +276,16 @@ impl PolicyEngine {
                 merged.apply_trusted_overlay(&raw);
             }
         }
+        let mut network_ceiling = None;
         if let Some(path) = repo_policy {
             if let Some(raw) = config::load_layer(path)? {
                 merged.apply_untrusted_overlay(&raw);
+                network_ceiling = raw.network.and_then(|network| network.allow);
             }
         }
-        Ok(Self::from_merged(merged))
+        let mut engine = Self::from_merged(merged);
+        engine.network_ceiling = network_ceiling;
+        Ok(engine)
     }
 
     /// Widen an ALREADY-MERGED engine's network allow-list, admitting
@@ -291,13 +298,24 @@ impl PolicyEngine {
     /// nothing on its own — every GitHub write still returns
     /// `RequireApproval` ([`eval_github_mutation`](Self::eval_github_mutation)).
     pub fn admitting_network(mut self, endpoints: impl IntoIterator<Item = String>) -> Self {
-        self.merged.network_allow.extend(endpoints);
-        Self::from_merged(self.merged)
+        self.merged
+            .network_allow
+            .extend(endpoints.into_iter().filter(|endpoint| {
+                self.network_ceiling
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(endpoint))
+            }));
+        self.version = version_of(&self.merged);
+        self
     }
 
     fn from_merged(merged: MergedPolicy) -> Self {
         let version = version_of(&merged);
-        Self { merged, version }
+        Self {
+            merged,
+            version,
+            network_ceiling: None,
+        }
     }
 
     /// The version identifying this engine's merged policy.
@@ -2038,6 +2056,26 @@ mod tests {
     /// admitted on top of whatever the file layers already granted, and
     /// admitting it alone still requires approval for a GitHub mutation
     /// (grants nothing on its own).
+    #[test]
+    fn configured_github_cannot_override_repository_network_refusal() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("policy.toml");
+        std::fs::write(&path, "[network]\nallow = []\n").unwrap();
+        let engine = PolicyEngine::load(Some(&path), None)
+            .unwrap()
+            .admitting_network([GITHUB_API_ENDPOINT.to_owned()]);
+        let action = ProposedAction::GitHubMutation {
+            repository: "owner/project".into(),
+            summary: "edit PR".into(),
+        };
+        assert_eq!(
+            engine
+                .evaluate(&action, &ctx(dir.path(), dir.path()))
+                .decision,
+            Decision::Deny
+        );
+    }
+
     #[test]
     fn admitting_network_composes_with_a_loaded_policy() {
         let dir = tempdir().unwrap();

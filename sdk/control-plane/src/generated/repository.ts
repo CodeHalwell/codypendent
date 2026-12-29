@@ -4,6 +4,11 @@
  */
 
 /**
+ * A 64-character lowercase hexadecimal SHA-256 digest representing a repository's
+ * cross-machine identity. The control plane never sees local paths.
+ */
+type FederatedRepositoryId = string;
+/**
  * Data sensitivity classification hierarchy.
  */
 type DataClassification = "public" | "internal" | "confidential" | "secret" | "unknown";
@@ -12,6 +17,14 @@ type DataClassification = "public" | "internal" | "confidential" | "secret" | "u
  */
 type PublicationClass =
   "private-local" | "metadata-shared" | "content-shared" | "organization-knowledge" | "public-marketplace" | "unknown";
+/**
+ * Stable identity of a registered repository in the control plane.
+ */
+type RepositoryId = string;
+/**
+ * Stable identity of an organization.
+ */
+type OrganizationId = string;
 
 export interface RepositoryCatalog {
   register_request: RegisterRepositoryRequest;
@@ -24,7 +37,7 @@ export interface RepositoryCatalog {
  */
 export interface RegisterRepositoryRequest {
   display_name: string;
-  federated_id: string;
+  federated_id: FederatedRepositoryId;
   max_classification?: DataClassification | null;
   max_publication_class?: PublicationClass | null;
 }
@@ -37,11 +50,11 @@ export interface Repository {
   /**
    * Cross-machine federated identity (SHA-256 hex).
    */
-  federated_id: string;
-  id: string;
+  federated_id: FederatedRepositoryId;
+  id: RepositoryId;
   max_classification: DataClassification;
   max_publication_class: PublicationClass;
-  organization_id: string;
+  organization_id: OrganizationId;
   policy_version: number;
 }
 /**
@@ -50,11 +63,11 @@ export interface Repository {
 export interface RepositorySummary {
   created_at: string;
   display_name: string;
-  federated_id: string;
-  id: string;
+  federated_id: FederatedRepositoryId;
+  id: RepositoryId;
   max_classification: DataClassification;
   max_publication_class: PublicationClass;
-  organization_id: string;
+  organization_id: OrganizationId;
   published_object_count: number;
   shared_session_count: number;
 }

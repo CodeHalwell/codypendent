@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use axum::{
     extract::{FromRef, FromRequestParts},
     http::{header, request::Parts},
@@ -6,8 +5,8 @@ use axum::{
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::Utc;
-use hmac::{Hmac, Mac};
-use rand::{rngs::OsRng, RngCore};
+use hmac::{Hmac, KeyInit, Mac};
+use rand::{rngs::SysRng, TryRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -194,7 +193,7 @@ pub fn hash_token(token: &str) -> Vec<u8> {
 /// use independent random bytes and are rendered URL-safe without padding.
 pub(crate) fn random_opaque_token(prefix: &str) -> Result<String, ControlPlaneError> {
     let mut bytes = [0_u8; 32];
-    OsRng.try_fill_bytes(&mut bytes).map_err(|error| {
+    SysRng.try_fill_bytes(&mut bytes).map_err(|error| {
         ControlPlaneError::Internal(format!("secure random generator unavailable: {error}"))
     })?;
     Ok(format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes)))
@@ -253,7 +252,6 @@ pub fn create_daemon_token(
 
 pub struct AuthPrincipal(pub Principal);
 
-#[async_trait]
 impl<S> FromRequestParts<S> for AuthPrincipal
 where
     AppState: FromRef<S>,

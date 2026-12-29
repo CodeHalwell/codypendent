@@ -1,0 +1,7 @@
+.folder-switch { padding-block: 5px; border-bottom: 1px solid var(--cody-border); }
+.folder-switch > div { display: flex; align-items: center; padding-right: 4px; }
+.folder-switch .wb-row { flex: 1; min-width: 0; }
+.folder-switch .wb-row[aria-pressed=true] { color: var(--cody-accent); background: var(--cody-info-bg); }
+.folder-switch p, .folder-switch small { font-size: 11px; color: var(--cody-text-muted); line-height: 1.45; }
+.folder-switch p { margin: 7px 12px; overflow-wrap: anywhere; }
+.folder-switch [role=alert] { color: var(--cody-danger-text); }

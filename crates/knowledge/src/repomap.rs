@@ -159,7 +159,7 @@ async fn map_rows(
         "SELECT qualified_name, kind FROM code_nodes \
          WHERE repository = ? AND kind IN ({placeholders})"
     );
-    let mut query = sqlx::query_as(&sql).bind(repository.to_string());
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(repository.to_string());
     for scalar in MAP_KIND_SCALARS {
         query = query.bind(scalar);
     }

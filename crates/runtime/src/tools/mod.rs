@@ -33,6 +33,7 @@
 
 mod artifact;
 mod blackboard;
+pub mod browser;
 mod council;
 mod docs;
 mod edit_file;
@@ -112,6 +113,7 @@ pub use list_directory::{
 };
 pub use memory::{parse_memory_remember, MemoryRemember, MemoryRememberInput};
 pub use plan::{PlanEnter, PlanExit};
+pub use project_graph::read_project_graph;
 pub(crate) use project_graph::ProjectGraph;
 pub use question::{parse_ask_user, render_answers, render_rejection, AskUser};
 pub use read_file::{FileExcerpt, FilePage, ReadFile, ReadFileInput};

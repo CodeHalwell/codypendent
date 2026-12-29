@@ -58,6 +58,42 @@ fn linked(
 }
 
 #[tokio::test]
+async fn concurrent_scans_commit_symbols_and_resolve_imports_in_each_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = db::open(&dir.path().join("graph.db")).await.unwrap();
+    let files = [
+        (
+            "pkg/main.py",
+            "from .service import run\ndef main():\n    run()\n",
+        ),
+        ("pkg/service.py", "def run():\n    return 42\n"),
+    ];
+    let revision = GitRevision("parallel".into());
+    let scan =
+        |repo| codegraph::rebuild_repository(&pool, repo, &revision, files, ScanCoverage::Complete);
+
+    // Distinct repositories can scan concurrently in the same daemon. Putting
+    // the caller first requires each scan's second pass to repair its edge.
+    let repos = [
+        RepositoryId::new(),
+        RepositoryId::new(),
+        RepositoryId::new(),
+    ];
+    tokio::try_join!(scan(repos[0]), scan(repos[1]), scan(repos[2])).unwrap();
+    for repo in repos {
+        let nodes = codegraph::nodes(&pool, repo).await.unwrap();
+        let edges = codegraph::edges(&pool, repo).await.unwrap();
+        assert!(linked(
+            &nodes,
+            &edges,
+            ("pkg/main.py", "main"),
+            CodeRelation::Calls,
+            ("pkg/service.py", "run"),
+        ));
+    }
+}
+
+#[tokio::test]
 async fn python_imports_connect_models_inheritance_annotations_methods_and_callers() {
     let main = "from .models import Model as DataModel\nfrom .service import run as go\nimport pkg.service as service\nclass Derived(DataModel):\n    pass\ndef main(model: DataModel) -> DataModel:\n    go()\n    service.run()\n    DataModel.validate(model)\n    return model\n";
     let (_dir, pool, repo, nodes, edges) = fixture(&[

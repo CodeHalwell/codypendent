@@ -1,8 +1,7 @@
 //! Runner identity, capability discovery, and cryptographic keys.
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::{rngs::SysRng, TryRng};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -38,7 +37,9 @@ impl RunnerIdentity {
         // with the trust store. Seeding from the OS CSPRNG directly is the same entropy
         // source that `generate` would use.
         let mut seed = [0u8; 32];
-        OsRng.fill_bytes(&mut seed);
+        SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("OS randomness unavailable");
         let signing_key = SigningKey::from_bytes(&seed);
         let attestation_pubkey = signing_key.verifying_key();
         let os = std::env::consts::OS.to_string();

@@ -26,6 +26,7 @@ import {
   type DesktopTransport,
   type SessionRow,
 } from "./transport.js";
+import { Submissions } from "./submissions.js";
 import { initialState, reduce, type DaemonState } from "./daemonState.js";
 import type { QuestionOutcomeView } from "./types.js";
 import type { ApprovalGrant } from "./approval.js";
@@ -67,11 +68,10 @@ export interface DaemonController {
   /**
    * Drop the connection and open a fresh one.
    *
-   * The repository is fixed at connect, so rebinding to a different checkout
-   * needs a new connection — which is what `RepoPicker`'s long-declared but
-   * never-wired `onReconnect` was for.
+   * A project switch must bind a new connection to the canonical checkout.
+   * A mismatch leaves sending disabled until the expected project is confirmed.
    */
-  reconnect: () => Promise<void>;
+  reconnect: (expectedRepository?: string | null) => Promise<void>;
   /**
    * Start `codypendentd` through the shell and reconnect the moment it
    * answers. Resolves with what happened, in words the banner can show;
@@ -86,7 +86,7 @@ export interface DaemonController {
    * `false` when it (or the shell) refused; the refusal is also reported in
    * the error banner. The composer keeps the draft on `false`.
    */
-  submit: (objective: string) => Promise<boolean>;
+  submit: (objective: string, expectedSession?: string, retryRun?: string, useSelection?: boolean) => Promise<boolean>;
   /** Prepare a separate chat; keeps the previous durable session and draft. */
   newSession: () => boolean;
   cancel: () => Promise<void>;
@@ -152,6 +152,7 @@ export function useDaemon(
    * injects its own sink to observe exactly what a user would be shown.
    */
   notify?: NotificationSink,
+  composer?: { draft: string; accepted: (draft: string) => void },
 ): DaemonController {
   // The first render precedes the transport effect. A null bridge here means
   // "not checked yet", not "browser preview"; only shell-missing can establish
@@ -165,6 +166,11 @@ export function useDaemon(
   const transport = useRef<DesktopTransport | null>(null);
   const connectionGeneration = useRef(0);
   const connectionReady = useRef(false);
+  const [submissions] = useState(() => new Submissions());
+  const currentComposer = useRef(composer);
+  currentComposer.current = composer;
+  const boundRepository = useRef<string | null | undefined>(undefined);
+  const changingRepository = useRef<string | null | undefined>(undefined);
   const inboxReadGeneration = useRef(0);
   /**
    * The transport as render-visible state, mirrored from the ref: callbacks
@@ -221,7 +227,7 @@ export function useDaemon(
    * `state.isRunning` only turns true on `RunStateChanged`, so it cannot serve
    * as this guard.
    */
-  const launchInFlight = useRef(false);
+  const launchInFlight = useRef<symbol | null>(null);
   // A first objective creates a session before its reply names it. Retain
   // early frames until the accepted handle binds them; follow-ups keep the
   // current confirmed session and its history.
@@ -404,7 +410,7 @@ export function useDaemon(
 
   const loadSessions = useCallback(async (client: DesktopTransport, reportFailure: boolean) => {
     const connection = connectionGeneration.current;
-    const changes = new Map<string, SessionRow | null>();
+    const changes = new Map(pendingListChanges.current ?? []);
     pendingListChanges.current = changes;
     const current = () => connectionGeneration.current === connection && pendingListChanges.current === changes;
     try {
@@ -423,6 +429,20 @@ export function useDaemon(
     }
   }, []);
 
+  const forgetSession = useCallback((id: string) => {
+    pendingListChanges.current?.set(id, null);
+    sessionTitles.current.delete(id);
+    if (pendingAttachment.current?.sessionId === id) {
+      pendingAttachment.current = null;
+      if (activeSession.current === null) freshSession.current = true;
+    }
+    if (activeSession.current !== id) return;
+    attachmentGeneration.current += 1;
+    freshSession.current = true;
+    confirmedAttachment.current = null;
+    activeSession.current = null;
+  }, []);
+
   const mutateSession = useCallback<DaemonController["mutateSession"]>(async (sessionId, action) => {
     const client = transport.current;
     if (!client?.mutateSession || !connectionReady.current) throw new Error("Reconnect to update the session.");
@@ -434,34 +454,23 @@ export function useDaemon(
     busy.add(sessionId);
     try {
       const outcome = await client.mutateSession(sessionId, action);
-      if (connection !== connectionGeneration.current || outcome.outcome === "exported") return outcome;
+      if (connection !== connectionGeneration.current) return outcome;
+      // Every lifecycle action updates recency and may change membership of the capped list.
+      void loadSessions(client, false);
+      if (outcome.outcome === "exported") return outcome;
       if (outcome.outcome === "applied") {
         const row = outcome.session;
         pendingListChanges.current?.set(row.session_id, row);
         sessionTitles.current.set(row.session_id, row.title);
       } else {
-        const id = outcome.session_id;
-        pendingListChanges.current?.set(id, null);
-        sessionTitles.current.delete(id);
-        if (pendingAttachment.current?.sessionId === id) {
-          pendingAttachment.current = null;
-          if (activeSession.current === null) freshSession.current = true;
-        }
-        if (activeSession.current === id) {
-          // Retire old frames and launches just as for New chat, without
-          // interrupting an attachment to another session or clearing drafts.
-          attachmentGeneration.current += 1;
-          freshSession.current = true;
-          confirmedAttachment.current = null;
-          activeSession.current = null;
-        }
+        forgetSession(outcome.session_id);
       }
       dispatch({ type: "session-changed", change: outcome });
       return outcome;
     } finally {
       busy.delete(sessionId);
     }
-  }, []);
+  }, [forgetSession, loadSessions]);
 
   const loadInbox = useCallback(async (query?: InboxListQuery) => {
     const client = transport.current;
@@ -495,6 +504,7 @@ export function useDaemon(
     // wait for a dead command's timeout.
     pendingAttachment.current = null;
     attachmentQueue.current = null;
+    launchInFlight.current = null;
     launchFrames.current = null;
 
     if (!client) {
@@ -532,6 +542,18 @@ export function useDaemon(
         if (!live) {
           return;
         }
+        const expected = changingRepository.current;
+        if (expected !== undefined && info.repository !== undefined && expected !== info.repository) {
+          throw new Error("Project did not reconnect to the selected folder. Sending is paused.");
+        }
+        if (boundRepository.current !== undefined && info.repository !== undefined &&
+            boundRepository.current !== info.repository && activeSession.current) {
+          activeSession.current = null;
+          freshSession.current = true;
+          dispatch({ type: "new-session" });
+        }
+        boundRepository.current = info.repository;
+        changingRepository.current = undefined;
         connectionReady.current = true;
         reconnectAttempts.current = 0;
         dispatch({ type: "connected", info });
@@ -540,8 +562,21 @@ export function useDaemon(
         // was on, or its transcript stays blank until they pick it again.
         // `null` on the first connect — there is nothing to resume.
         const resume = activeSession.current;
-        if (resume) {
-          await enqueueAttachment(resume, client, true);
+        const before = attachmentGeneration.current;
+        const recovered = info.repository && expected === undefined
+          ? await submissions.reconcile(client, info.repository, resume, !freshSession.current).catch(() => null)
+          : null;
+        if (!live || generation !== connectionGeneration.current) return;
+        if (before === attachmentGeneration.current && resume === activeSession.current && !launchInFlight.current) {
+          const session = recovered?.handle.session_id ?? resume;
+          if (session && await enqueueAttachment(session, client, true) && recovered && live) {
+            const draft = currentComposer.current?.draft;
+            if (draft && await submissions.matches(recovered.record, draft, client).catch(() => false)
+                && live && activeSession.current === session && generation === connectionGeneration.current) {
+              currentComposer.current?.accepted(draft);
+            }
+            submissions.finish(recovered.record);
+          }
         }
         if (live && generation === connectionGeneration.current) await loadSessions(client, true);
         if (live) await loadInbox();
@@ -581,7 +616,7 @@ export function useDaemon(
         .catch(() => undefined)
         .then(() => client.disconnect(generation).catch(() => undefined));
     };
-  }, [deliverFrame, enqueueAttachment, loadInbox, loadSessions, reconnectTick, settleReconnect]);
+  }, [deliverFrame, enqueueAttachment, loadInbox, loadSessions, reconnectTick, settleReconnect, submissions]);
 
   /**
    * Reconnect on demand, for a surface that needs the daemon to pick up a
@@ -592,7 +627,11 @@ export function useDaemon(
    * `RepoPicker` has always had an `onReconnect` prop and a button behind it —
    * the button simply could never render, because nothing passed the prop.
    */
-  const reconnect = useCallback(async () => {
+  const reconnect = useCallback(async (expectedRepository?: string | null) => {
+    if (expectedRepository !== undefined) {
+      changingRepository.current = expectedRepository;
+      connectionReady.current = false;
+    }
     // A deliberate retry starts the backoff over: the next automatic attempt
     // after a manual one should come quickly, not after the 15 s tail.
     reconnectAttempts.current = 0;
@@ -711,7 +750,12 @@ export function useDaemon(
     return () => window.clearTimeout(timer);
   }, [status, reconnectTick]);
 
-  const submit = useCallback(async (objective: string): Promise<boolean> => {
+  const submit = useCallback(async (objective: string, expectedSession?: string, retryRun?: string, useSelection = false): Promise<boolean> => {
+    if (changingRepository.current !== undefined || boundRepository.current === null) {
+      dispatch({ type: "command-failed", message: "Connect to a project before sending." });
+      return false;
+    }
+    if (expectedSession !== undefined && confirmedAttachment.current !== expectedSession) return false;
     const client = transport.current;
     if (!client) {
       dispatch({ type: "command-failed", message: NO_SHELL_DETAIL });
@@ -734,13 +778,25 @@ export function useDaemon(
     if (launchInFlight.current) {
       return false;
     }
-    launchInFlight.current = true;
+    const launch = Symbol();
+    launchInFlight.current = launch;
     const frames: DaemonFrame[] = [];
     launchFrames.current = frames;
     const connection = connectionGeneration.current;
     const attachment = attachmentGeneration.current;
+    let receipt;
     try {
-      const handle = await client.startObjective(objective, confirmedAttachment.current);
+      if (boundRepository.current) {
+        const selected = retryRun && !useSelection ? undefined : await client.submissionDefaults?.();
+        if (connection !== connectionGeneration.current || attachment !== attachmentGeneration.current) return false;
+        receipt = await submissions.begin(boundRepository.current, confirmedAttachment.current, objective, false, retryRun, selected);
+        if (!connectionReady.current || connection !== connectionGeneration.current || attachment !== attachmentGeneration.current) {
+          return false;
+        }
+      }
+      const handle = receipt
+        ? await client.startObjective(objective, confirmedAttachment.current, receipt)
+        : await client.startObjective(objective, confirmedAttachment.current);
       if (connection !== connectionGeneration.current || attachment !== attachmentGeneration.current) {
         return false;
       }
@@ -752,17 +808,20 @@ export function useDaemon(
       for (const frame of frames) {
         if (sessionFrameId(frame) === handle.session_id) deliverFrame(frame);
       }
+      if (receipt) submissions.finish(receipt);
       dispatch({ type: "run-submitted", handle, objective });
       await loadSessions(client, false);
       return true;
     } catch (error) {
+      if (receipt && /(?:CreateSession|StartRun) rejected:/.test(describe(error))) submissions.finish(receipt);
+      if (connection !== connectionGeneration.current || attachment !== attachmentGeneration.current) return false;
       dispatch({ type: "command-failed", message: describe(error) });
       return false;
     } finally {
       if (launchFrames.current === frames) launchFrames.current = null;
-      launchInFlight.current = false;
+      if (launchInFlight.current === launch) launchInFlight.current = null;
     }
-  }, [deliverFrame, loadSessions]);
+  }, [deliverFrame, loadSessions, submissions]);
 
   const newSession = useCallback(() => {
     if (launchInFlight.current || state.isRunning || pendingAttachment.current) {
@@ -953,10 +1012,29 @@ export function useDaemon(
       const client = transport.current;
       return runQueueMutation(
         "queue_prompt",
-        client?.queuePrompt ? (c) => c.queuePrompt!(text.trim(), delivery) : null,
+        client?.queuePrompt ? async (c) => {
+          const root = boundRepository.current;
+          const session = confirmedAttachment.current;
+          if (root === undefined) return c.queuePrompt!(text.trim(), delivery);
+          if (!root || !session || changingRepository.current !== undefined) throw new Error("Reconnect to queue this prompt.");
+          const connection = connectionGeneration.current;
+          const attachment = attachmentGeneration.current;
+          const selected = await c.submissionDefaults?.();
+          const receipt = await submissions.begin(root, session, text.trim(), true, undefined, selected, delivery.type);
+          if (!connectionReady.current || connection !== connectionGeneration.current || attachment !== attachmentGeneration.current) {
+            throw new Error("The conversation changed before the prompt could be queued.");
+          }
+          try {
+            await c.queuePrompt!(text.trim(), delivery, undefined, receipt, session);
+            submissions.finish(receipt);
+          } catch (error) {
+            if (describe(error).includes("QueuePrompt rejected:")) submissions.finish(receipt);
+            throw error;
+          }
+        } : null,
       );
     },
-    [runQueueMutation],
+    [runQueueMutation, submissions],
   );
 
   const updateQueuedPrompt = useCallback(

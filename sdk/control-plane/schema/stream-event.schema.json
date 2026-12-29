@@ -1,296 +1,328 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "ApprovalRequestEvent": {
+      "description": "Remote approval request delivery event.",
+      "properties": {
+        "action_digest": {
+          "$ref": "#/definitions/Sha256Digest"
+        },
+        "approval_id": {
+          "type": "string"
+        },
+        "repository_id": {
+          "$ref": "#/definitions/RepositoryId"
+        },
+        "requested_action": {
+          "type": "string"
+        },
+        "risk_level": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "approval_id",
+        "repository_id",
+        "requested_action",
+        "action_digest",
+        "risk_level"
+      ],
+      "type": "object"
+    },
     "DataClassification": {
       "description": "Data sensitivity classification hierarchy.",
       "oneOf": [
         {
+          "const": "public",
           "description": "Publicly shareable data.",
-          "enum": [
-            "public"
-          ],
           "type": "string"
         },
         {
+          "const": "internal",
           "description": "Internal organization data.",
-          "enum": [
-            "internal"
-          ],
           "type": "string"
         },
         {
+          "const": "confidential",
           "description": "Confidential data requiring elevated access.",
-          "enum": [
-            "confidential"
-          ],
           "type": "string"
         },
         {
+          "const": "secret",
           "description": "Highly sensitive secrets and credentials.",
-          "enum": [
-            "secret"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized classification. Treated as at least as restrictive as Secret.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "NotificationEvent": {
+      "description": "Notification event.",
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "read": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "body",
+        "category",
+        "read"
+      ],
+      "type": "object"
+    },
+    "OrganizationId": {
+      "description": "Stable identity of an organization.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "PolicyUpdateEvent": {
+      "description": "Organization policy update event.",
+      "properties": {
+        "max_classification": {
+          "$ref": "#/definitions/DataClassification"
+        },
+        "max_publication_class": {
+          "$ref": "#/definitions/PublicationClass"
+        },
+        "policy_version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "policy_version",
+        "max_publication_class",
+        "max_classification"
+      ],
+      "type": "object"
     },
     "PublicationClass": {
       "description": "Publication class hierarchy. Defines how far data may be synchronized or shared.",
       "oneOf": [
         {
+          "const": "private-local",
           "description": "Stays on the local machine only; never sent off-device.",
-          "enum": [
-            "private-local"
-          ],
           "type": "string"
         },
         {
+          "const": "metadata-shared",
           "description": "Bounded operational metadata only (e.g. session counts, run states). No titles/content.",
-          "enum": [
-            "metadata-shared"
-          ],
           "type": "string"
         },
         {
+          "const": "content-shared",
           "description": "Shared session and artifact titles and content summaries within the organization.",
-          "enum": [
-            "content-shared"
-          ],
           "type": "string"
         },
         {
+          "const": "organization-knowledge",
           "description": "Indexed in the shared organization knowledge graph.",
-          "enum": [
-            "organization-knowledge"
-          ],
           "type": "string"
         },
         {
+          "const": "public-marketplace",
           "description": "Signed and publishable to the public marketplace.",
-          "enum": [
-            "public-marketplace"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unknown or newer publication class. Treated as strictly local (strictest rank).",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "RepositoryId": {
+      "description": "Stable identity of a registered repository in the control plane.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "RunnerJobId": {
+      "description": "Stable identity of a remote runner job.",
+      "format": "uuid",
+      "type": "string"
+    },
+    "RunnerStatusEvent": {
+      "description": "Runner execution status event.",
+      "properties": {
+        "attempt": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "details": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "job_id": {
+          "$ref": "#/definitions/RunnerJobId"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id",
+        "status",
+        "attempt"
+      ],
+      "type": "object"
+    },
+    "ScheduleTriggerEvent": {
+      "description": "Schedule trigger event.",
+      "properties": {
+        "schedule_id": {
+          "type": "string"
+        },
+        "scheduled_time": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schedule_id",
+        "scheduled_time",
+        "target"
+      ],
+      "type": "object"
+    },
+    "Sha256Digest": {
+      "description": "A 64-character lowercase hexadecimal SHA-256 digest.",
+      "type": "string"
     },
     "StreamEventPayload": {
       "description": "Structured payload for stream events.",
       "oneOf": [
         {
-          "description": "Notification event.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/NotificationEvent"
+            }
+          ],
           "properties": {
-            "body": {
-              "type": "string"
-            },
-            "category": {
-              "type": "string"
-            },
-            "id": {
-              "type": "string"
-            },
-            "read": {
-              "type": "boolean"
-            },
-            "title": {
-              "type": "string"
-            },
             "type": {
-              "enum": [
-                "notification"
-              ],
+              "const": "notification",
               "type": "string"
             }
           },
           "required": [
-            "body",
-            "category",
-            "id",
-            "read",
-            "title",
             "type"
           ],
           "type": "object"
         },
         {
-          "description": "Remote approval request delivery event.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ApprovalRequestEvent"
+            }
+          ],
           "properties": {
-            "action_digest": {
-              "type": "string"
-            },
-            "approval_id": {
-              "type": "string"
-            },
-            "repository_id": {
-              "format": "uuid",
-              "type": "string"
-            },
-            "requested_action": {
-              "type": "string"
-            },
-            "risk_level": {
-              "type": "string"
-            },
             "type": {
-              "enum": [
-                "approval-request"
-              ],
+              "const": "approval-request",
               "type": "string"
             }
           },
           "required": [
-            "action_digest",
-            "approval_id",
-            "repository_id",
-            "requested_action",
-            "risk_level",
             "type"
           ],
           "type": "object"
         },
         {
-          "description": "Schedule trigger event.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ScheduleTriggerEvent"
+            }
+          ],
           "properties": {
-            "schedule_id": {
-              "type": "string"
-            },
-            "scheduled_time": {
-              "format": "date-time",
-              "type": "string"
-            },
-            "target": {
-              "type": "string"
-            },
             "type": {
-              "enum": [
-                "schedule-trigger"
-              ],
+              "const": "schedule-trigger",
               "type": "string"
             }
           },
           "required": [
-            "schedule_id",
-            "scheduled_time",
-            "target",
             "type"
           ],
           "type": "object"
         },
         {
-          "description": "Runner execution status event.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RunnerStatusEvent"
+            }
+          ],
           "properties": {
-            "attempt": {
-              "format": "uint32",
-              "minimum": 0.0,
-              "type": "integer"
-            },
-            "details": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "job_id": {
-              "format": "uuid",
-              "type": "string"
-            },
-            "status": {
-              "type": "string"
-            },
             "type": {
-              "enum": [
-                "runner-status"
-              ],
+              "const": "runner-status",
               "type": "string"
             }
           },
           "required": [
-            "attempt",
-            "job_id",
-            "status",
             "type"
           ],
           "type": "object"
         },
         {
-          "description": "Organization policy update event.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/PolicyUpdateEvent"
+            }
+          ],
           "properties": {
-            "max_classification": {
-              "$ref": "#/definitions/DataClassification"
-            },
-            "max_publication_class": {
-              "$ref": "#/definitions/PublicationClass"
-            },
-            "policy_version": {
-              "format": "uint64",
-              "minimum": 0.0,
-              "type": "integer"
-            },
             "type": {
-              "enum": [
-                "policy-update"
-              ],
+              "const": "policy-update",
               "type": "string"
             }
           },
           "required": [
-            "max_classification",
-            "max_publication_class",
-            "policy_version",
             "type"
           ],
           "type": "object"
         },
         {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SyncDeltaEvent"
+            }
+          ],
           "description": "A repository-scoped synchronization delta accepted by the control plane.",
           "properties": {
-            "class": {
-              "$ref": "#/definitions/PublicationClass"
-            },
-            "delta_kind": {
-              "$ref": "#/definitions/SyncDeltaKind"
-            },
-            "payload": true,
-            "subject_id": {
-              "type": "string"
-            },
             "type": {
-              "enum": [
-                "sync-delta"
-              ],
+              "const": "sync-delta",
               "type": "string"
             }
           },
           "required": [
-            "class",
-            "delta_kind",
-            "payload",
-            "subject_id",
             "type"
           ],
           "type": "object"
         },
         {
-          "description": "Payload type emitted by a newer control plane. Consumers must ignore it rather than fail the whole stream, and must never infer an effect from it.",
+          "description": "Payload type emitted by a newer control plane. Consumers must ignore it rather\nthan fail the whole stream, and must never infer an effect from it.",
           "properties": {
             "type": {
-              "enum": [
-                "unknown"
-              ],
+              "const": "unknown",
               "type": "string"
             }
           },
@@ -315,27 +347,43 @@
           "type": "string"
         },
         {
+          "const": "sessions",
           "description": "Projected shared-session activity.",
-          "enum": [
-            "sessions"
-          ],
           "type": "string"
         },
         {
+          "const": "sync",
           "description": "Outbound synchronization echo stream.",
-          "enum": [
-            "sync"
-          ],
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer stream name. A subscriber must not open it.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "SyncDeltaEvent": {
+      "description": "Redacted synchronization payload replayed to an authorized daemon.",
+      "properties": {
+        "class": {
+          "$ref": "#/definitions/PublicationClass"
+        },
+        "delta_kind": {
+          "$ref": "#/definitions/SyncDeltaKind"
+        },
+        "payload": true,
+        "subject_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "delta_kind",
+        "subject_id",
+        "class",
+        "payload"
+      ],
+      "type": "object"
     },
     "SyncDeltaKind": {
       "description": "Kind of delta payload contained in an outbound synchronization batch.",
@@ -354,10 +402,8 @@
           "type": "string"
         },
         {
-          "description": "Unrecognized or newer delta kind. Receivers must reject the delta rather than guess at a projection (fail closed).",
-          "enum": [
-            "unknown"
-          ],
+          "const": "unknown",
+          "description": "Unrecognized or newer delta kind. Receivers must reject the delta rather than\nguess at a projection (fail closed).",
           "type": "string"
         }
       ]
@@ -372,21 +418,23 @@
     "id": {
       "description": "Monotonic log sequence ID serving as resume cursor.",
       "format": "uint64",
-      "minimum": 0.0,
+      "minimum": 0,
       "type": "integer"
     },
     "organization_id": {
-      "format": "uuid",
-      "type": "string"
+      "$ref": "#/definitions/OrganizationId"
     },
     "payload": {
       "$ref": "#/definitions/StreamEventPayload"
     },
     "repository_id": {
-      "format": "uuid",
-      "type": [
-        "string",
-        "null"
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RepositoryId"
+        },
+        {
+          "type": "null"
+        }
       ]
     },
     "stream": {
@@ -394,11 +442,11 @@
     }
   },
   "required": [
-    "created_at",
     "id",
     "organization_id",
+    "stream",
     "payload",
-    "stream"
+    "created_at"
   ],
   "title": "StreamEvent",
   "type": "object"

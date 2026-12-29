@@ -36,9 +36,8 @@ use std::fmt;
 use std::sync::RwLock;
 
 use async_trait::async_trait;
-use chacha20poly1305::aead::rand_core::RngCore;
-use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::ChaCha20Poly1305;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::{SecretBackend, SecretBackendKind};
@@ -205,18 +204,25 @@ fn aad(locator: &str) -> Vec<u8> {
     out
 }
 
+fn random_bytes<const N: usize>() -> Result<[u8; N], SecretError> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|_| {
+        SecretError::backend(BackendErrorCode::Internal, "OS randomness unavailable")
+    })?;
+    Ok(bytes)
+}
+
 /// Envelope-seal `plaintext` under `kek`, binding `locator` as associated data.
 fn seal(kek: &Kek, locator: &str, plaintext: &[u8]) -> Result<Vec<u8>, SecretError> {
     let associated = aad(locator);
 
     // Fresh DEK per record: two seals of the same plaintext never collide.
-    let mut dek = Zeroizing::new([0u8; DEK_LEN]);
-    OsRng.fill_bytes(&mut dek[..]);
-    let data_cipher = ChaCha20Poly1305::new(Key::from_slice(&dek[..]));
-    let data_nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let dek = Zeroizing::new(random_bytes::<DEK_LEN>()?);
+    let data_cipher = ChaCha20Poly1305::new((&*dek).into());
+    let data_nonce = random_bytes::<NONCE_LEN>()?;
     let ciphertext = data_cipher
         .encrypt(
-            &data_nonce,
+            (&data_nonce).into(),
             Payload {
                 msg: plaintext,
                 aad: &associated,
@@ -224,11 +230,11 @@ fn seal(kek: &Kek, locator: &str, plaintext: &[u8]) -> Result<Vec<u8>, SecretErr
         )
         .map_err(|_| SecretError::backend(BackendErrorCode::Internal, "managed seal failed"))?;
 
-    let kek_cipher = ChaCha20Poly1305::new(Key::from_slice(&kek.0));
-    let wrap_nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let kek_cipher = ChaCha20Poly1305::new((&kek.0).into());
+    let wrap_nonce = random_bytes::<NONCE_LEN>()?;
     let wrapped_dek = kek_cipher
         .encrypt(
-            &wrap_nonce,
+            (&wrap_nonce).into(),
             Payload {
                 msg: &dek[..],
                 aad: &associated,
@@ -271,11 +277,11 @@ fn open(kek: &Kek, locator: &str, record: &[u8]) -> Result<Vec<u8>, SecretError>
     cursor += NONCE_LEN;
     let ciphertext = &record[cursor..];
 
-    let kek_cipher = ChaCha20Poly1305::new(Key::from_slice(&kek.0));
+    let kek_cipher = ChaCha20Poly1305::new((&kek.0).into());
     let dek_bytes = Zeroizing::new(
         kek_cipher
             .decrypt(
-                Nonce::from_slice(wrap_nonce),
+                wrap_nonce.try_into().map_err(|_| corrupt())?,
                 Payload {
                     msg: wrapped_dek,
                     aad: &associated,
@@ -287,10 +293,11 @@ fn open(kek: &Kek, locator: &str, record: &[u8]) -> Result<Vec<u8>, SecretError>
         return Err(corrupt());
     }
 
-    let data_cipher = ChaCha20Poly1305::new(Key::from_slice(dek_bytes.as_slice()));
+    let data_cipher =
+        ChaCha20Poly1305::new(dek_bytes.as_slice().try_into().map_err(|_| corrupt())?);
     data_cipher
         .decrypt(
-            Nonce::from_slice(data_nonce),
+            data_nonce.try_into().map_err(|_| corrupt())?,
             Payload {
                 msg: ciphertext,
                 aad: &associated,

@@ -1,12 +1,19 @@
 {
   "id": "007-doc-update-api-reference",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Update API reference documentation in docs/api.md",
+  "repository_revision": "ba2d1f02800bc08b2618664fdada4795fe517386d992b13a7834ac096bdcf3e3",
+  "prompt": "Update API reference documentation in docs/api.md. Document GET /v2/items, the optional cursor query, response keys items and next_cursor, and 401 for missing authentication. Remove the old endpoint.",
   "policy": "coding-balanced",
   "expected": [
     {
       "assert": "file-changed",
-      "path": "src/lib.rs"
+      "path": "docs/api.md"
+    },
+    {
+      "assert": "tests-pass"
+    },
+    {
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

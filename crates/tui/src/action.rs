@@ -315,6 +315,11 @@ pub enum Action {
         run: usize,
         entry: usize,
     },
+    /// Toggle the activity summary that precedes this tool or thought.
+    ActivateActivity {
+        run: usize,
+        entry: usize,
+    },
     /// Select run N in the runs pane (mouse click). Client-only.
     SelectRun(usize),
     /// Focus document N in the Docs tree (mouse click). Client-only.
@@ -366,8 +371,13 @@ pub enum Action {
     /// harness owns the clipboard; failures use the same redacted text shown
     /// on screen, never the raw provider payload.
     CopyFocusedCard,
+    QuoteFocusedCard,
+    SwapSavedPrompt,
+    ExpandReferences,
     /// Retry the failed selected run with its original objective/model/mode.
     RetryFailedRun,
+    /// Retry using the model currently selected by the operator.
+    RetryFailedWithSelection,
     /// Open the masked auth editor for the failed model when applicable.
     ReauthenticateFailedModel,
     /// Open the model picker from a failed card so routing can be switched.
@@ -721,6 +731,10 @@ pub enum Action {
     },
     /// Toggle the command palette (`/`): a searchable list of every command.
     OpenPalette,
+    OpenModelPicker,
+    OpenModePicker,
+    OpenRunLayoutPicker,
+    OpenSessionPicker,
     /// Begin the add-model flow for the focused provider in the `/provider`
     /// picker (`Tab`; `Enter` does the same). Branches on the provider's gates:
     /// a can-list provider queries its `/models` list; a cannot-list one opens
@@ -873,6 +887,13 @@ pub enum Intent {
     RevokeUiPlugin {
         plugin_id: String,
     },
+    /// Resolve this failed run's launch strategy from its original command.
+    RetryRun {
+        run_id: codypendent_protocol::RunId,
+        objective: String,
+        /// None keeps the strategy. Some(None) explicitly selects automatic routing.
+        selection: Option<Option<codypendent_protocol::ModelId>>,
+    },
     /// Start a new run in the attached session.
     StartRun {
         objective: String,
@@ -938,6 +959,7 @@ pub enum Intent {
     /// Queue a prompt on the session's server-side pending queue (Adoption 06).
     QueuePrompt {
         text: String,
+        model: Option<codypendent_protocol::ModelId>,
         mode: codypendent_protocol::AgentMode,
         delivery: codypendent_protocol::PromptDelivery,
     },
@@ -1117,6 +1139,8 @@ pub enum Intent {
     SetTheme {
         id: String,
     },
+    /// Persist the local conversation layout without sending a daemon request.
+    SetRunLayout(crate::RunLayout),
     /// Persist successful first-run setup. Emitted only after a correlated,
     /// authoritative runnable-model refresh confirms the submitted profile.
     /// Probe the local model servers again (P12). Client-only, like the

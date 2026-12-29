@@ -1,12 +1,19 @@
 {
   "id": "020-update-license-header",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Update copyright year in all source headers",
+  "repository_revision": "dcc48acb3e7577c24e770a5d4e8885ea6ff7f4602c1bf45141174a290b28c82f",
+  "prompt": "Update copyright year in all source headers. Update Studio copyright to 2026 and keep the code unchanged.",
   "policy": "coding-balanced",
   "expected": [
     {
       "assert": "file-changed",
-      "path": "src/lib.rs"
+      "path": "subject.py"
+    },
+    {
+      "assert": "tests-pass"
+    },
+    {
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

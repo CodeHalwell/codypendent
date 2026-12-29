@@ -65,7 +65,7 @@ use crossterm::event::Event as CrosstermEvent;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::{io::AsyncBufReadExt, task::JoinHandle};
 
 mod approval_mode;
@@ -272,6 +272,17 @@ pub async fn run(
     theme_override: Option<String>,
     accessible: bool,
 ) -> anyhow::Result<()> {
+    run_linked(paths, repo, theme_override, accessible, None, None).await
+}
+
+pub async fn run_linked(
+    paths: &RuntimePaths,
+    repo: PathBuf,
+    theme_override: Option<String>,
+    accessible: bool,
+    desktop_pty: Option<SessionId>,
+    desktop_session: Option<SessionId>,
+) -> anyhow::Result<()> {
     // Crash logger, installed FIRST — before repo validation, the terminal
     // guard, and the daemon connection — so a panic anywhere in this
     // function's lifetime is diagnosable, and so it fires before the guard's
@@ -296,6 +307,8 @@ pub async fn run(
     // operator last kept in `/theme` participates in that resolution (below an
     // explicit `--theme`/`CODYPENDENT_THEME`, above detection).
     let mut store = SessionStore::load(paths);
+    store.desktop_pty = desktop_pty;
+    store.desktop_session = desktop_session;
     let theme = crate::theme_select::resolve_theme(
         paths,
         theme_override.as_deref(),
@@ -325,6 +338,7 @@ pub async fn run(
     let boot_warnings: BootWarnings = BootWarnings::default();
 
     let mut state = AppState::new();
+    state.run_layout = load_run_layout(paths);
     // The `/theme` picker's rows: the built-in variants `AppState::new` seeds,
     // plus every installed data-only pack (the TUI crate does no I/O, so packs
     // are parsed out here). The row matching the theme actually in force is
@@ -359,11 +373,10 @@ pub async fn run(
         })
         .or_else(|| state.themes.iter().position(|choice| choice.theme == theme));
 
-    // Drive boot and the splash concurrently: poll the pinned boot future to
-    // completion while redrawing the splash on each tick. Once boot is ready,
-    // a separate welcome state remains visible until the user deliberately
-    // presses Enter. The block scopes the pinned future (it borrows
-    // `state`/`store`) so its drop runs before the event loop takes them back.
+    // Keep type-ahead as a draft while the splash reports real boot progress.
+    let (input_tx, mut input_rx) = mpsc::channel::<ClientInput>(256);
+    let input_running = Arc::new(AtomicBool::new(true));
+    let (ready, mut boot_input) = spawn_input_thread(input_tx, Arc::clone(&input_running));
     let booted = {
         let boot = boot_phase(
             paths,
@@ -380,6 +393,10 @@ pub async fn run(
         loop {
             tokio::select! {
                 outcome = &mut boot => break outcome?,
+                cancelled = &mut boot_input => {
+                    let _ = cancelled??;
+                    return Ok(());
+                }
                 _ = splash_ticker.tick() => {
                     splash_ticks += 1;
                     let stage = stage_rx.borrow().text();
@@ -397,34 +414,6 @@ pub async fn run(
         }
     };
 
-    let (input_tx, mut input_rx) = mpsc::channel::<ClientInput>(256);
-    let input_running = Arc::new(AtomicBool::new(true));
-    spawn_input_thread(input_tx, Arc::clone(&input_running));
-
-    let workspace_name = repo
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("workspace");
-    let ready_stage = splash_ready_stage(workspace_name, state.runnable_models.len());
-    let warnings = boot_warnings
-        .lock()
-        .expect("boot warnings mutex poisoned")
-        .clone();
-    let needs_setup = state.runnable_models.is_empty();
-    if !wait_for_splash_entry(
-        &mut guard,
-        &theme,
-        &ready_stage,
-        &warnings,
-        needs_setup,
-        &mut input_rx,
-    )
-    .await?
-    {
-        input_running.store(false, Ordering::Relaxed);
-        return Ok(());
-    }
     apply_post_boot_onboard_gate(&mut state, &store);
 
     // Boot diagnostics become the TUI's own notices — ALWAYS when any were
@@ -451,6 +440,12 @@ pub async fn run(
             guard: &mut guard,
             theme: &theme,
         };
+        presentation.draw(&state, false)?;
+        let _ = ready.send(());
+        let Some(draft) = boot_input.await?? else {
+            return Ok(());
+        };
+        restore_boot_draft(&mut state, draft);
         event_loop(
             &mut presentation,
             &mut state,
@@ -496,6 +491,7 @@ async fn run_accessible(
     stdout.flush()?;
 
     let mut state = AppState::new();
+    state.run_layout = load_run_layout(paths);
     let mut store = SessionStore::load(paths);
     let resolved_theme = crate::theme_select::resolve_theme(
         paths,
@@ -1140,7 +1136,7 @@ async fn boot_phase(
 
     // Assembly/integration failures are actionable product state, not log-only
     // diagnostics. The daemon returns sanitized, de-duplicated summaries; feed
-    // them into the existing persistent Issues rail before the welcome gate.
+    // them into the existing persistent Issues rail before the first workspace frame.
     match crate::client::daemon_status(&paths.socket_path).await {
         Ok(status) => {
             for issue in status.integration_issues {
@@ -1156,6 +1152,7 @@ async fn boot_phase(
     let _ = stage_tx.send(SplashStage::RestoringSession);
     let (session_id, workspace_id, catchup) =
         resolve_or_create_session(&mut conn, store, paths, repo).await?;
+    store.publish_handoff(paths, session_id);
 
     // Seed the state from catch-up, then from any live event that outraced the
     // attach reply and was buffered during setup — both before the loop reads a
@@ -1196,6 +1193,9 @@ async fn boot_phase(
     // MP1: seed the model-picker projection (models.toml + any measured
     // profile from `model_profiles`), exactly like the projections above.
     (state.models, state.hosted_critique) = load_model_cards(paths, &mut loader_warnings).await;
+    if state.pending_model.is_none() && codypendent_codypendentd::subscription_auto_default(paths) {
+        state.pending_model = Some(ModelId(codypendent_protocol::HOSTED_AUTO_MODEL_ID.into()));
+    }
     refresh_runnable_models(state, paths, None);
     // Installed-agent version checks run after the composer opens.
     reduce(state, Action::ProviderCatalogLoading);
@@ -2130,7 +2130,7 @@ async fn event_loop<P: Presentation>(
                             last_seen: tracker.last_seen(),
                         };
                         let generation =
-                            session_transitions.begin(SessionTransitionKind::Reconnect);
+                            session_transitions.begin_for(SessionTransitionKind::Reconnect, Some(session_id));
                         let task = spawn_session_transition(
                             generation,
                             request,
@@ -2324,6 +2324,7 @@ async fn event_loop<P: Presentation>(
             reduce(state, action);
         }
 
+        let mut released = Vec::new();
         if let Some(completion) = completed_session_transition.take() {
             let SessionTransitionCompletion {
                 generation,
@@ -2350,13 +2351,14 @@ async fn event_loop<P: Presentation>(
                             Action::Issue(format!("could not {operation}: {error}")),
                         );
 
+                        session_transitions.release(generation, None, state);
                         if session_transitions.transport_lost {
                             let request = SessionTransitionRequest::Reconnect {
                                 session_id,
                                 last_seen: tracker.last_seen(),
                             };
-                            let reconnect_generation =
-                                session_transitions.begin(SessionTransitionKind::Reconnect);
+                            let reconnect_generation = session_transitions
+                                .begin_for(SessionTransitionKind::Reconnect, Some(session_id));
                             let task = spawn_session_transition(
                                 reconnect_generation,
                                 request,
@@ -2377,10 +2379,6 @@ async fn event_loop<P: Presentation>(
                                         .to_owned(),
                                 ),
                             );
-                        } else {
-                            let mut deferred = session_transitions.take_deferred();
-                            deferred.extend(state.drain_outbox());
-                            state.outbox = deferred;
                         }
                     }
                     Ok(prepared) => {
@@ -2549,6 +2547,7 @@ async fn event_loop<P: Presentation>(
                             );
                         }
                         store.save(paths);
+                        store.publish_handoff(paths, session_id);
                         session_transitions.mark_transport_ready();
 
                         let notice = match request {
@@ -2568,9 +2567,7 @@ async fn event_loop<P: Presentation>(
                         reduce(state, Action::LinkRestored);
                         reduce(state, Action::Notice(notice));
 
-                        let mut deferred = session_transitions.take_deferred();
-                        deferred.extend(state.drain_outbox());
-                        state.outbox = deferred;
+                        released = session_transitions.release(generation, Some(session_id), state);
                     }
                 }
             }
@@ -2730,7 +2727,12 @@ async fn event_loop<P: Presentation>(
             state.outbox.push(Intent::WatchWorkflow { workflow_run_id });
         }
 
-        for intent in state.drain_outbox() {
+        for (intent, request_id) in released.into_iter().chain(
+            state
+                .drain_outbox()
+                .into_iter()
+                .map(|intent| (intent, None)),
+        ) {
             let workspace_id = store
                 .sessions
                 .get(repository)
@@ -2755,7 +2757,11 @@ async fn event_loop<P: Presentation>(
             };
             if let Some(request) = transition_request {
                 let kind = request.kind();
-                let generation = session_transitions.begin(kind);
+                let target = match &request {
+                    SessionTransitionRequest::Switch { session_id, .. } => Some(*session_id),
+                    _ => None, // New and Fork receive their ID at attachment.
+                };
+                let generation = session_transitions.begin_for(kind, target);
                 let next_subscriptions = default_subscriptions();
                 let task = spawn_session_transition(
                     generation,
@@ -2780,11 +2786,12 @@ async fn event_loop<P: Presentation>(
                 continue;
             }
             if session_transitions.is_active() {
-                if session_transitions.defer(intent).is_some() {
+                if let Some(dropped) = session_transitions.defer(intent) {
+                    session_transitions.retain_draft(dropped);
                     reduce(
                         state,
                         Action::Issue(
-                            "too many actions were queued while changing sessions; the oldest was discarded"
+                            "too many actions queued while changing sessions · oldest action cancelled"
                                 .to_owned(),
                         ),
                     );
@@ -3005,8 +3012,13 @@ async fn event_loop<P: Presentation>(
                                         .models
                                         .into_iter()
                                         .map(|model| {
+                                            use codypendent_integrations::acp_client::{
+                                                is_copilot_agent, COPILOT_FUSION,
+                                            };
                                             let mut row = AddModelRow::live(model);
-                                            if provider_id == "amp-acp" {
+                                            if row.id == COPILOT_FUSION && is_copilot_agent(&provider_id) {
+                                                row.name = Some("GitHub Copilot · Fusion".into());
+                                            } else if provider_id == "amp-acp" {
                                                 row.name = Some(
                                                     "Amp effort level · underlying model selected by Amp"
                                                         .to_string(),
@@ -3290,6 +3302,15 @@ async fn event_loop<P: Presentation>(
             // `theme_select` reads it back below `--theme`/`CODYPENDENT_THEME`.
             if let Intent::SetApprovalMode { mode } = &intent {
                 approval_mode.request(state, paths, session_id, Some(*mode));
+                continue;
+            }
+            if let Intent::SetRunLayout(layout) = &intent {
+                if save_run_layout(paths, *layout).is_err() {
+                    state.notice = Some((
+                        "Could not save layout. Changed for this session only.".to_owned(),
+                        state.tick + 60,
+                    ));
+                }
                 continue;
             }
             if let Intent::SetTheme { id } = &intent {
@@ -3925,15 +3946,53 @@ async fn event_loop<P: Presentation>(
                 Intent::PublishDocument { document_id, .. } => Some(*document_id),
                 _ => None,
             };
+            let intent = match intent {
+                Intent::RetryRun {
+                    run_id,
+                    objective,
+                    selection,
+                } => {
+                    let defaults = match docs_pool.as_ref() {
+                        Some(pool) => {
+                            codypendent_daemon::commands::run_retry_defaults(
+                                pool, run_id, session_id, repository,
+                            )
+                            .await
+                        }
+                        None => Err(anyhow!("Run history is unavailable.")),
+                    };
+                    match defaults {
+                        Ok((mode, model)) => Intent::StartRun {
+                            objective,
+                            mode,
+                            model: selection.unwrap_or(model),
+                        },
+                        Err(error) => {
+                            reduce(
+                                state,
+                                Action::RunStartRejected {
+                                    reason: error.to_string(),
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                }
+                other => other,
+            };
             let intent_starts_run = matches!(&intent, Intent::StartRun { .. });
             let pending_ui_plugin = PendingUiPluginCommand::from_intent(&intent);
-            let command_repository = if matches!(intent, Intent::CreateDocument { .. }) {
+            let command_repository = if matches!(
+                intent,
+                Intent::CreateDocument { .. } | Intent::PublishDocument { .. }
+            ) {
                 knowledge_repository.context("validated knowledge repository is missing")?
             } else {
                 repository
             };
-            let mut envelope = command_envelope(
+            let mut envelope = identified_command_envelope(
                 live.client_id,
+                request_id.unwrap_or_default(),
                 intent_to_command(intent, session_id, command_repository),
             );
             // Session-bound intercepted commands (notably document publish)
@@ -4075,6 +4134,13 @@ impl SessionTransitionRequest {
     }
 }
 
+struct DeferredIntent {
+    generation: u64,
+    target: Option<SessionId>,
+    command_id: CommandId,
+    intent: Intent,
+}
+
 /// Harness-only coordination for background attachment work. This contains no
 /// I/O and is tested as a small state machine: newer requests supersede older
 /// generations, while session-bound effects wait in FIFO order for the one
@@ -4084,12 +4150,20 @@ struct SessionTransitionCoordinator {
     next_generation: u64,
     active: Option<(u64, SessionTransitionKind)>,
     active_task: Option<tokio::task::JoinHandle<()>>,
-    deferred: std::collections::VecDeque<Intent>,
+    target: Option<SessionId>,
+    deferred: std::collections::VecDeque<DeferredIntent>,
+    unsent: Vec<String>,
     transport_lost: bool,
 }
 
 impl SessionTransitionCoordinator {
+    #[cfg(test)]
     fn begin(&mut self, kind: SessionTransitionKind) -> u64 {
+        self.begin_for(kind, None)
+    }
+
+    fn begin_for(&mut self, kind: SessionTransitionKind, target: Option<SessionId>) -> u64 {
+        self.target = target;
         if let Some(task) = self.active_task.take() {
             task.abort();
         }
@@ -4135,12 +4209,64 @@ impl SessionTransitionCoordinator {
         let dropped = (self.deferred.len() >= MAX_DEFERRED_TRANSITION_INTENTS)
             .then(|| self.deferred.pop_front())
             .flatten();
-        self.deferred.push_back(intent);
-        dropped
+        self.deferred.push_back(DeferredIntent {
+            generation: self.next_generation,
+            target: self.target,
+            command_id: CommandId::new(),
+            intent,
+        });
+        dropped.map(|entry| entry.intent)
     }
 
-    fn take_deferred(&mut self) -> Vec<Intent> {
-        self.deferred.drain(..).collect()
+    fn retain_draft(&mut self, intent: Intent) {
+        match intent {
+            Intent::StartRun {
+                objective: text, ..
+            }
+            | Intent::RetryRun {
+                objective: text, ..
+            }
+            | Intent::QueuePrompt { text, .. }
+            | Intent::QueueSteering { text, .. }
+            | Intent::UpdateQueuedPrompt { text, .. }
+            | Intent::SubmitUserInput { text, .. } => self.unsent.push(text),
+            _ => {}
+        }
+    }
+
+    fn release(
+        &mut self,
+        generation: u64,
+        attached: Option<SessionId>,
+        state: &mut AppState,
+    ) -> Vec<(Intent, Option<CommandId>)> {
+        let mut ready = Vec::new();
+        while let Some(entry) = self.deferred.pop_front() {
+            if entry.generation == generation
+                && attached.is_some()
+                && entry.target.is_none_or(|target| Some(target) == attached)
+            {
+                ready.push((entry.intent, Some(entry.command_id)));
+            } else {
+                self.retain_draft(entry.intent);
+            }
+        }
+        if !self.unsent.is_empty() {
+            if attached.is_none() {
+                state.pending_run_start = None;
+            }
+            if !state.composer.is_empty() {
+                self.unsent.push(std::mem::take(&mut state.composer));
+            }
+            state.composer = self.unsent.join("\n");
+            self.unsent.clear();
+            state.composer_cursor = state.composer.len();
+            reduce(
+                state,
+                Action::Notice("session changed · unsent text restored for review".to_owned()),
+            );
+        }
+        ready
     }
 }
 
@@ -5021,74 +5147,68 @@ async fn write_loop(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SplashGateDecision {
-    Continue,
-    Quit,
-    Redraw,
-    Ignore,
-}
+type BootInput = io::Result<Option<String>>;
 
-/// Interpret only the small, host-owned input vocabulary of the welcome gate.
-/// Enter is the sole transition into the workspace; Escape/Ctrl-C remain a
-/// humane way out, and resize/focus events repaint without leaking a key into
-/// the main composer after startup.
-fn splash_gate_decision(event: &CrosstermEvent) -> SplashGateDecision {
-    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
-
-    match event {
-        CrosstermEvent::Key(key) if key.kind == KeyEventKind::Release => SplashGateDecision::Ignore,
-        CrosstermEvent::Key(key) if key.code == KeyCode::Enter => SplashGateDecision::Continue,
-        CrosstermEvent::Key(key)
-            if key.code == KeyCode::Esc
-                || (key.code == KeyCode::Char('c')
-                    && key.modifiers.contains(KeyModifiers::CONTROL)) =>
-        {
-            SplashGateDecision::Quit
-        }
-        CrosstermEvent::Resize(_, _) | CrosstermEvent::FocusGained => SplashGateDecision::Redraw,
-        _ => SplashGateDecision::Ignore,
-    }
-}
-
-/// Hold the completed startup screen until the user explicitly enters the
-/// workspace. The existing input thread owns crossterm reads, so this gate and
-/// the main event loop share one lossless stream with no terminal teardown.
-async fn wait_for_splash_entry(
-    guard: &mut TerminalGuard,
-    theme: &Theme,
-    ready_stage: &str,
-    warnings: &[String],
-    needs_setup: bool,
-    input_rx: &mut mpsc::Receiver<ClientInput>,
-) -> anyhow::Result<bool> {
-    let draw = |guard: &mut TerminalGuard| -> io::Result<()> {
-        guard.terminal_mut().draw(|frame| {
-            render_splash(frame, 0, ready_stage, warnings, true, needs_setup, theme);
-        })?;
-        Ok(())
-    };
-    draw(guard)?;
-
+fn collect_boot_input(mut ready: oneshot::Receiver<()>) -> BootInput {
+    let mut draft = String::new();
     loop {
-        match input_rx.recv().await {
-            Some(ClientInput::Terminal(event)) => match splash_gate_decision(&event) {
-                SplashGateDecision::Continue => return Ok(true),
-                SplashGateDecision::Quit => return Ok(false),
-                SplashGateDecision::Redraw => draw(guard)?,
-                SplashGateDecision::Ignore => {}
-            },
-            Some(ClientInput::AccessibleLine(_)) => {}
-            None => bail!("terminal input closed before the workspace was opened"),
+        match ready.try_recv() {
+            Ok(()) => break,
+            Err(oneshot::error::TryRecvError::Closed) => return Ok(None),
+            Err(oneshot::error::TryRecvError::Empty) => {}
+        }
+        if crossterm::event::poll(Duration::from_millis(10))?
+            && !capture_boot_input(&mut draft, &crossterm::event::read()?)
+        {
+            return Ok(None);
         }
     }
+    while crossterm::event::poll(Duration::ZERO)? {
+        if !capture_boot_input(&mut draft, &crossterm::event::read()?) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(draft))
+}
+
+fn restore_boot_draft(state: &mut AppState, draft: String) {
+    if !draft.is_empty() {
+        let overlay = std::mem::take(&mut state.overlay);
+        reduce(state, Action::InputPaste(draft));
+        state.overlay = overlay;
+    }
+}
+
+// Only text edits can cross startup. In particular, Enter never submits a hidden draft.
+fn capture_boot_input(draft: &mut String, event: &CrosstermEvent) -> bool {
+    match map_event(event, codypendent_tui::InputMode::Composer, 0, &[]) {
+        Action::InputCancel | Action::Detach => return false,
+        Action::InputChar(c) => draft.push(c),
+        Action::InputPaste(text) => draft.push_str(&text),
+        Action::InputBackspace => {
+            draft.pop();
+        }
+        Action::InsertNewline | Action::InputNewline => draft.push('\n'),
+        _ => {}
+    }
+    true
 }
 
 /// Bridge blocking `crossterm` input into the async loop on a dedicated OS
 /// thread. Polls with a short timeout so it observes `running` going false
 /// promptly; sends each event over `tx` until the loop drops the receiver.
-fn spawn_input_thread(tx: mpsc::Sender<ClientInput>, running: Arc<AtomicBool>) {
+fn spawn_input_thread(
+    tx: mpsc::Sender<ClientInput>,
+    running: Arc<AtomicBool>,
+) -> (oneshot::Sender<()>, oneshot::Receiver<BootInput>) {
+    let (ready, visible) = oneshot::channel();
+    let (send_draft, draft) = oneshot::channel();
     std::thread::spawn(move || {
+        let input = collect_boot_input(visible);
+        let cancelled = !matches!(input, Ok(Some(_)));
+        if send_draft.send(input).is_err() || cancelled {
+            return;
+        }
         while running.load(Ordering::Relaxed) {
             match crossterm::event::poll(Duration::from_millis(100)) {
                 Ok(true) => match crossterm::event::read() {
@@ -5104,6 +5224,7 @@ fn spawn_input_thread(tx: mpsc::Sender<ClientInput>, running: Arc<AtomicBool>) {
             }
         }
     });
+    (ready, draft)
 }
 
 /// The repository task board's durable key for the directory the TUI was opened
@@ -5159,6 +5280,7 @@ fn intent_to_command(intent: Intent, session_id: SessionId, repository: &str) ->
             }
         }
         Intent::RevokeUiPlugin { plugin_id } => CommandBody::RevokeUiPlugin { plugin_id },
+        Intent::RetryRun { .. } => unreachable!("retry must be resolved from the original command"),
         Intent::StartRun {
             objective,
             mode,
@@ -5217,10 +5339,12 @@ fn intent_to_command(intent: Intent, session_id: SessionId, repository: &str) ->
         Intent::QueuePrompt {
             text,
             mode,
+            model,
             delivery,
         } => CommandBody::QueuePrompt {
             session_id,
             text,
+            model: model.map(codypendent_protocol::QueuedModel::Pinned),
             mode,
             delivery,
         },
@@ -5263,6 +5387,7 @@ fn intent_to_command(intent: Intent, session_id: SessionId, repository: &str) ->
             document_id,
             target,
         } => CommandBody::PublishDocument {
+            repository: Some(repository.to_owned()),
             document_id,
             target,
         },
@@ -5400,8 +5525,8 @@ fn intent_to_command(intent: Intent, session_id: SessionId, repository: &str) ->
         Intent::VerifyApiKey { .. } => unreachable!(
             "VerifyApiKey is dispatched as an auxiliary daemon probe by the harness"
         ),
-        Intent::SetTheme { .. } => unreachable!(
-            "SetTheme is a local display preference persisted by the harness, never sent to the daemon"
+        Intent::SetTheme { .. } | Intent::SetRunLayout(_) => unreachable!(
+            "Local display preferences are persisted by the harness, never sent to the daemon"
         ),
         Intent::SetApprovalMode { .. } => unreachable!("approval settings are persisted locally"),
         Intent::SetModelContext { .. } => unreachable!("model context settings are persisted locally"),
@@ -5711,12 +5836,15 @@ async fn verify_model_key(
 /// already refreshed it when it built its cards, and the intent-drain loop must
 /// never block on the network.
 fn is_acp_provider(paths: &RuntimePaths, provider_id: &str) -> bool {
-    codypendent_integrations::acp_registry::AcpRegistryStore::new(&paths.data_dir)
+    use codypendent_integrations::acp_registry::{self, AcpRegistryStore};
+    let store = AcpRegistryStore::new(&paths.data_dir);
+    store
         .load_cached()
         .ok()
         .is_some_and(|registry| registry.get(provider_id).is_some())
-        || codypendent_integrations::acp_registry::local_acp_agent_spec(provider_id).is_some()
-        || codypendent_integrations::acp_registry::community_acp_agent(provider_id).is_some()
+        || acp_registry::community_acp_agent(provider_id).is_some()
+        || store.can_prepare_launch(provider_id)
+        || store.launch_spec(provider_id).is_ok()
 }
 
 /// The `models.toml` profile id for a connected ACP agent — `acp/<agent>`, or
@@ -6595,6 +6723,12 @@ fn validate_knowledge_intent<'a>(
                 .any(|card| card.document_id == document_id),
             "document is not visible in the selected session; refresh Docs"
         );
+        if matches!(intent, Intent::PublishDocument { .. }) {
+            return Ok(Some(
+                page.and_then(|page| page.repository.as_deref())
+                    .context("select a repository before publishing this document")?,
+            ));
+        }
     }
     Ok(None)
 }
@@ -6672,7 +6806,14 @@ async fn merge_document_sync(
 /// own string is the idempotency key, so a client-side retry reuses it — same
 /// contract as [`Connection::send_command`](crate::connection::Connection)).
 fn command_envelope(client_id: ClientId, body: CommandBody) -> Envelope {
-    let command_id = CommandId::new();
+    identified_command_envelope(client_id, CommandId::new(), body)
+}
+
+fn identified_command_envelope(
+    client_id: ClientId,
+    command_id: CommandId,
+    body: CommandBody,
+) -> Envelope {
     Envelope::request(
         client_id,
         Payload::Command(Command {
@@ -7377,6 +7518,38 @@ async fn reconnect_live_session(
     })
 }
 
+async fn desktop_session(
+    conn: &mut Connection,
+    id: SessionId,
+    repo: &Path,
+) -> anyhow::Result<StoredSession> {
+    let reply = conn
+        .send_command(CommandBody::ReadKnowledge {
+            session_id: id,
+            section: codypendent_protocol::knowledge::KnowledgeSection::Documents,
+            offset: 0,
+            limit: 1,
+        })
+        .await?;
+    let Payload::KnowledgePage { page, .. } = reply.payload else {
+        bail!("The desktop session is unavailable");
+    };
+    let path = page
+        .repository
+        .as_deref()
+        .context("The desktop session has no repository")?;
+    ensure!(
+        Path::new(path).canonicalize()? == repo,
+        "The desktop session belongs to another repository"
+    );
+    Ok(StoredSession {
+        session_id: id,
+        workspace_id: page
+            .workspace_id
+            .context("The desktop session has no workspace")?,
+    })
+}
+
 /// Resolve the session for `repo`, reusing the one this repo last used when it
 /// still exists, otherwise creating a fresh one. Returns the session id and its
 /// attach-time catch-up. This is what makes "close the TUI, reopen, the run
@@ -7390,7 +7563,11 @@ async fn resolve_or_create_session(
     let key = repo.to_string_lossy().into_owned();
 
     // Try to resume the repo's remembered session.
-    if let Some(stored) = store.sessions.get(&key).copied() {
+    let prior = match store.desktop_session {
+        Some(id) => Some(desktop_session(conn, id, repo).await?),
+        None => store.sessions.get(&key).copied(),
+    };
+    if let Some(stored) = prior {
         let reply = conn
             .send_command(CommandBody::AttachSession {
                 session_id: stored.session_id,
@@ -7417,9 +7594,17 @@ async fn resolve_or_create_session(
             // closed session and instantly exit: a permanent lockout. Treat
             // closed like missing and fall through to create a fresh session.
             if catchup_proves_session_exists(&catchup) && !catchup_shows_closed(&catchup) {
+                if store.desktop_session.is_some() {
+                    store.sessions.insert(key, stored);
+                    store.save(paths);
+                }
                 return Ok((stored.session_id, stored.workspace_id, catchup));
             }
         }
+        ensure!(
+            store.desktop_session.is_none(),
+            "Could not resume the selected desktop session"
+        );
         // Rejected, or a zero-event catch-up to a session the daemon no longer has
         // (fresh data dir, GC'd, or closed): fall through and create a new one.
     }
@@ -8079,6 +8264,67 @@ fn spawn_agent_catalog_refresh(
     });
 }
 
+/// Keep the official companion, the legacy CLI and the community bridge
+/// distinct. An installed companion can outlive the registry cache.
+fn merge_agent_cards(
+    cards: &mut Vec<ProviderCard>,
+    installed: Vec<codypendent_integrations::acp_registry::AcpLaunchSpec>,
+    can_prepare_antigravity: bool,
+) {
+    for spec in installed {
+        cards.retain(|card| card.protocol != "acp" || card.id != spec.registry_id);
+        cards.push(ProviderCard {
+            id: spec.registry_id,
+            name: spec.name,
+            protocol: "acp".into(),
+            auth: format!("acp: local · {}", spec.version),
+            local: true,
+            requires_key: false,
+            can_list_models: true,
+            available: true,
+            catalog_models: 0,
+            has_key: false,
+        });
+    }
+    if can_prepare_antigravity
+        && !cards
+            .iter()
+            .any(|card| card.id == "antigravity-acp" && card.protocol == "acp")
+    {
+        cards.push(ProviderCard {
+            id: "antigravity-acp".into(),
+            name: "Google Antigravity (Gemini)".into(),
+            protocol: "acp".into(),
+            auth: "acp: Google sign-in · install on first use".into(),
+            local: false,
+            requires_key: false,
+            can_list_models: false,
+            available: true,
+            catalog_models: 0,
+            has_key: false,
+        });
+    }
+    for card in cards.iter_mut().filter(|card| card.protocol == "acp") {
+        match card.id.as_str() {
+            "antigravity-acp" => {
+                card.name = "Google Antigravity (Gemini)".into();
+                card.local = false;
+                card.available |= can_prepare_antigravity;
+                if card.can_list_models {
+                    card.auth = "acp: Google sign-in".into();
+                } else if card.available {
+                    card.auth = "acp: Google sign-in · install on first use".into();
+                }
+            }
+            "gemini" | "gemini-cli" => {
+                card.name = "Google Gemini CLI (legacy)".into();
+                card.local = false;
+            }
+            _ => {}
+        }
+    }
+}
+
 fn load_provider_cards(paths: &RuntimePaths, warnings: &mut Vec<String>) -> Vec<ProviderCard> {
     use codypendent_integrations::acp_registry::{AcpRegistryError, AcpRegistryStore};
     use codypendent_providers::{AuthMethod, Catalog};
@@ -8207,33 +8453,11 @@ fn load_provider_cards(paths: &RuntimePaths, warnings: &mut Vec<String>) -> Vec<
             }
         }));
     }
-    for spec in codypendent_integrations::acp_registry::local_acp_agent_specs() {
-        if let Some(card) = cards.iter_mut().find(|card| card.id == spec.registry_id) {
-            // The registry describes how an adapter can be installed, while
-            // this projection describes what is actually usable now. Prefer
-            // the installed executable so Junie/Cursor/etc. do not remain
-            // labelled as hosted previews after local discovery succeeds.
-            card.name = spec.name;
-            card.auth = format!("acp: local · {}", spec.version);
-            card.local = true;
-            card.can_list_models = true;
-            card.available = true;
-            continue;
-        }
-        cards.push(ProviderCard {
-            id: spec.registry_id,
-            name: spec.name,
-            protocol: "acp".to_string(),
-            auth: format!("acp: local · {}", spec.version),
-            local: true,
-            requires_key: false,
-            // Locally installed, so it can be handshaken for its models.
-            can_list_models: true,
-            available: true,
-            catalog_models: 0,
-            has_key: false,
-        });
-    }
+    merge_agent_cards(
+        &mut cards,
+        acp_store.installed_agent_specs(),
+        acp_store.can_prepare_launch("antigravity-acp"),
+    );
     // Keep the legacy community bridge separate from the official Google server.
     let community =
         codypendent_integrations::acp_registry::community_acp_agent("antigravity-community");
@@ -8247,14 +8471,14 @@ fn load_provider_cards(paths: &RuntimePaths, warnings: &mut Vec<String>) -> Vec<
     let ready = acp_store.launch_spec("antigravity-community").is_ok();
     let antigravity = ProviderCard {
         id: "antigravity-community".to_string(),
-        name: "Google Antigravity (community bridge)".to_string(),
+        name: "Google Antigravity (third-party community bridge)".to_string(),
         protocol: "acp".to_string(),
         auth: if ready {
             "acp: local · pinned community bridge".to_string()
         } else {
             "acp: verified install · third-party ToS risk".to_string()
         },
-        local: true,
+        local: false,
         requires_key: false,
         // Selecting the card leads to an explicit confirmation and then the
         // normal ACP handshake-backed model list.
@@ -8428,21 +8652,23 @@ async fn load_edge_page(
                          OR e.evidence_kind LIKE ? ESCAPE '\\')";
 
     let total_result = if query.is_empty() {
-        sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*){base}"))
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!("SELECT COUNT(*){base}")))
             .bind(&repository)
             .bind(&repository)
             .fetch_one(pool)
             .await
     } else {
-        sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*){base}{filter}"))
-            .bind(&repository)
-            .bind(&repository)
-            .bind(&pattern)
-            .bind(&pattern)
-            .bind(&pattern)
-            .bind(&pattern)
-            .fetch_one(pool)
-            .await
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*){base}{filter}"
+        )))
+        .bind(&repository)
+        .bind(&repository)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .fetch_one(pool)
+        .await
     };
     let total = match total_result {
         Ok(total) => usize::try_from(total.max(0)).unwrap_or(usize::MAX),
@@ -8461,7 +8687,9 @@ async fn load_edge_page(
                   e.relation, e.id LIMIT ? OFFSET ?",
         if query.is_empty() { "" } else { filter }
     );
-    let mut rows_query = sqlx::query(&select).bind(&repository).bind(&repository);
+    let mut rows_query = sqlx::query(sqlx::AssertSqlSafe(select))
+        .bind(&repository)
+        .bind(&repository);
     if !query.is_empty() {
         rows_query = rows_query
             .bind(&pattern)
@@ -9118,6 +9346,10 @@ fn truncate_chars(text: &str, max: usize) -> String {
 /// source of truth — the daemon's ledger is).
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SessionStore {
+    #[serde(skip)]
+    desktop_pty: Option<SessionId>,
+    #[serde(skip)]
+    desktop_session: Option<SessionId>,
     /// Canonical repository path → the session last opened there.
     sessions: HashMap<String, StoredSession>,
     /// The opaque daemon-issued resume token from the last handshake, presented
@@ -9149,7 +9381,34 @@ struct StoredSession {
     workspace_id: WorkspaceId,
 }
 
+// A concurrent desktop or standalone TUI can save its session history at any
+// time. Keep the last explicit layout choice independent of those writes.
+fn load_run_layout(paths: &RuntimePaths) -> codypendent_tui::RunLayout {
+    std::fs::read_to_string(paths.data_dir.join("tui-layout"))
+        .ok()
+        .and_then(|name| codypendent_tui::RunLayout::parse(&name))
+        .unwrap_or_default()
+}
+
+fn save_run_layout(paths: &RuntimePaths, layout: codypendent_tui::RunLayout) -> anyhow::Result<()> {
+    paths.ensure_directories()?;
+    let mut file = tempfile::NamedTempFile::new_in(&paths.data_dir)?;
+    writeln!(file, "{}", layout.name())?;
+    file.persist(paths.data_dir.join("tui-layout"))?;
+    Ok(())
+}
+
 impl SessionStore {
+    fn publish_handoff(&self, paths: &RuntimePaths, id: SessionId) {
+        let Some(pty) = self.desktop_pty else { return };
+        let path = paths.data_dir.join(format!("desktop-tui-{pty}"));
+        if let Ok(file) = tempfile::NamedTempFile::new_in(&paths.data_dir) {
+            if serde_json::to_writer(file.as_file(), &id).is_ok() {
+                let _ = file.persist(path);
+            }
+        }
+    }
+
     fn file(paths: &RuntimePaths) -> PathBuf {
         paths.data_dir.join("tui-sessions.json")
     }
@@ -9209,7 +9468,7 @@ mod tests {
     #[test]
     fn stale_document_cards_cannot_seed_or_mutate_another_sessions_document() {
         let document = DocumentId::new();
-        let page: codypendent_protocol::knowledge::KnowledgePage = serde_json::from_value(
+        let mut page: codypendent_protocol::knowledge::KnowledgePage = serde_json::from_value(
             serde_json::json!({ "section": { "type": "Documents" }, "documents": [{
                 "document_id": document, "title": "Selected note", "scope": "repository", "status": "draft", "mode": "edit", "revision": "r1", "blocks": [], "suggestions": []
             }] }),
@@ -9228,6 +9487,18 @@ mod tests {
             Some(&page)
         )
         .is_err());
+        let publish = Intent::PublishDocument {
+            document_id: document,
+            target: codypendent_protocol::PublishTarget::RepositoryFile {
+                path: "notes.md".to_owned(),
+            },
+        };
+        assert!(validate_knowledge_intent(&publish, Some(&page)).is_err());
+        page.repository = Some("/selected/session".into());
+        assert_eq!(
+            validate_knowledge_intent(&publish, Some(&page)).unwrap(),
+            Some("/selected/session")
+        );
     }
 
     #[test]
@@ -9357,7 +9628,44 @@ mod tests {
         assert!(!transitions.finish(generation, SessionTransitionKind::New));
         assert_eq!(transitions.deferred.len(), 2);
         assert!(transitions.finish(generation, SessionTransitionKind::Fork));
-        assert_eq!(transitions.take_deferred(), vec![first, second]);
+        let id = transitions.deferred[0].command_id;
+        let mut state = AppState::new();
+        let ready = transitions.release(generation, Some(SessionId::new()), &mut state);
+        assert_eq!(ready[0].1, Some(id));
+        assert_eq!(
+            ready.into_iter().map(|x| x.0).collect::<Vec<_>>(),
+            vec![first, second]
+        );
+    }
+
+    #[test]
+    fn transition_never_retargets_prompts_on_failure_or_supersession() {
+        let b = SessionId::new();
+        let c = SessionId::new();
+        for (supersede, attached) in [
+            (false, None),
+            (false, Some(c)),
+            (true, Some(c)),
+            (true, Some(b)),
+        ] {
+            let mut transitions = SessionTransitionCoordinator::default();
+            let mut state = AppState::new();
+            let mut generation = transitions.begin_for(SessionTransitionKind::Switch, Some(b));
+            transitions.defer(Intent::SubmitUserInput {
+                text: "for B only".into(),
+                mode: codypendent_protocol::AgentMode::Build,
+                model: None,
+            });
+            if supersede {
+                generation = transitions.begin_for(SessionTransitionKind::Switch, attached);
+            }
+            assert!(transitions.finish(generation, SessionTransitionKind::Switch));
+            assert!(transitions
+                .release(generation, attached, &mut state)
+                .is_empty());
+            assert_eq!(state.composer, "for B only");
+            assert!(state.drain_outbox().is_empty());
+        }
     }
 
     #[test]
@@ -9506,35 +9814,58 @@ mod tests {
     }
 
     #[test]
-    fn splash_gate_requires_a_fresh_enter_and_keeps_quit_and_resize_responsive() {
-        let enter = CrosstermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(splash_gate_decision(&enter), SplashGateDecision::Continue);
+    fn boot_typeahead_keeps_the_draft_without_submitting_or_executing_commands() {
+        let key = |code| CrosstermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let mut draft = String::new();
+        for event in [
+            key(KeyCode::Char('/')),
+            key(KeyCode::Char('x')),
+            key(KeyCode::Backspace),
+            CrosstermEvent::Paste("help\r\n👋".to_owned()),
+            key(KeyCode::Enter),
+            CrosstermEvent::Resize(120, 40),
+            key(KeyCode::Enter),
+        ] {
+            assert!(capture_boot_input(&mut draft, &event));
+        }
+        let mut state = AppState::new();
+        state.runnable_models.push(ModelId("ready/model".into()));
+        assert!(!apply_post_boot_onboard_gate(
+            &mut state,
+            &SessionStore::default()
+        ));
+        restore_boot_draft(&mut state, draft);
+        assert_eq!(state.composer, "/help\n👋");
+        assert_eq!(state.overlay, codypendent_tui::Overlay::None);
+        assert!(state.outbox.is_empty());
+    }
 
-        let mut released_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        released_enter.kind = KeyEventKind::Release;
-        assert_eq!(
-            splash_gate_decision(&CrosstermEvent::Key(released_enter)),
-            SplashGateDecision::Ignore,
-            "a release event must not enter the workspace"
-        );
-        assert_eq!(
-            splash_gate_decision(&CrosstermEvent::Key(KeyEvent::new(
-                KeyCode::Char('x'),
-                KeyModifiers::NONE,
-            ))),
-            SplashGateDecision::Ignore
-        );
-        assert_eq!(
-            splash_gate_decision(&CrosstermEvent::Key(KeyEvent::new(
-                KeyCode::Esc,
-                KeyModifiers::NONE,
-            ))),
-            SplashGateDecision::Quit
-        );
-        assert_eq!(
-            splash_gate_decision(&CrosstermEvent::Resize(120, 40)),
-            SplashGateDecision::Redraw
-        );
+    #[test]
+    fn boot_draft_does_not_answer_model_setup() {
+        let mut state = AppState::new();
+        assert!(apply_post_boot_onboard_gate(
+            &mut state,
+            &SessionStore::default()
+        ));
+        let setup = state.overlay.clone();
+        let intents = state.outbox.len();
+        restore_boot_draft(&mut state, "keep this draft".into());
+        assert_eq!(state.composer, "keep this draft");
+        assert_eq!(state.overlay, setup);
+        assert_eq!(state.outbox.len(), intents);
+    }
+
+    #[test]
+    fn boot_quit_keys_cancel_on_press_only() {
+        let mut draft = String::new();
+        for mut key in [
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            assert!(!capture_boot_input(&mut draft, &CrosstermEvent::Key(key)));
+            key.kind = KeyEventKind::Release;
+            assert!(capture_boot_input(&mut draft, &CrosstermEvent::Key(key)));
+        }
     }
 
     #[test]
@@ -9835,6 +10166,21 @@ mod tests {
                 model: Some(ModelId("hosted-gpt".into())),
             }
         );
+
+        let pin = ModelId("local".into());
+        let queued = intent_to_command(
+            Intent::QueuePrompt {
+                text: "follow up".into(),
+                mode: AgentMode::Ask,
+                model: Some(pin.clone()),
+                delivery: codypendent_protocol::PromptDelivery::Queue,
+            },
+            session_id,
+            repository,
+        );
+        assert!(matches!(queued, CommandBody::QueuePrompt {
+            model: Some(codypendent_protocol::QueuedModel::Pinned(model)), ..
+        } if model == pin));
 
         let approval_id = ApprovalId::new();
         assert_eq!(
@@ -10198,6 +10544,22 @@ mod tests {
             }
             other => panic!("expected a Command payload, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn run_layout_persists_across_session_saves_and_handles_unknown_choices() {
+        use codypendent_tui::RunLayout;
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::from_data_dir(tmp.path().to_path_buf());
+        assert_eq!(load_run_layout(&paths), RunLayout::Workbench);
+        let stale_session = SessionStore::load(&paths);
+        for layout in RunLayout::ALL {
+            save_run_layout(&paths, layout).unwrap();
+            stale_session.save(&paths);
+            assert_eq!(load_run_layout(&paths), layout);
+        }
+        std::fs::write(paths.data_dir.join("tui-layout"), "unknown").unwrap();
+        assert_eq!(load_run_layout(&paths), RunLayout::Workbench);
     }
 
     #[test]
@@ -11578,7 +11940,7 @@ limit = 12
             .expect("add model");
 
         let raw = std::fs::read_to_string(paths.data_dir.join("models.toml")).expect("read models");
-        let parsed: toml::Value = raw.parse().expect("valid toml");
+        let parsed: toml::Value = toml::from_str(&raw).expect("valid toml");
         assert_eq!(parsed["voice"]["push_to_talk"].as_str(), Some("F4"));
         assert_eq!(parsed["transcription"]["provider"].as_str(), Some("local"));
         assert_eq!(parsed["embedding"]["model"].as_str(), Some("embed-v1"));
@@ -12661,6 +13023,42 @@ api_key_env = "CODYPENDENT_TEST_NOT_CONFIGURED"
     }
 
     // -- ACP model discovery (the picker's agent-model plumbing) --------------
+
+    #[test]
+    fn antigravity_cards_support_first_use_and_keep_legacy_pins_distinct() {
+        use codypendent_integrations::acp_registry::AcpLaunchSpec;
+        let agent = |id: &str| AcpLaunchSpec {
+            registry_id: id.into(),
+            name: id.into(),
+            version: "1.0".into(),
+            command: PathBuf::from(id),
+            args: vec![],
+            env: Default::default(),
+        };
+        let mut cards = Vec::new();
+        merge_agent_cards(&mut cards, vec![agent("gemini")], true);
+        let first = cards
+            .iter()
+            .find(|card| card.id == "antigravity-acp")
+            .unwrap();
+        assert!(first.available && !first.can_list_models && !first.requires_key);
+        assert!(first.auth.contains("first use"));
+        merge_agent_cards(&mut cards, vec![agent("antigravity-acp")], true);
+        assert_eq!(cards.len(), 2);
+        let official = cards
+            .iter()
+            .find(|card| card.id == "antigravity-acp")
+            .unwrap();
+        assert!(official.available && official.can_list_models && !official.local);
+        assert!(official.name.contains("Antigravity") && official.name.contains("Gemini"));
+        let legacy = cards.iter().find(|card| card.id == "gemini").unwrap();
+        assert!(legacy.name.contains("legacy"));
+        assert_eq!(acp_profile_id(&legacy.id, Some("pro")), "acp/gemini#pro");
+        assert_eq!(
+            acp_profile_id(&official.id, Some("pro")),
+            "acp/antigravity-acp#pro"
+        );
+    }
 
     #[test]
     fn acp_profile_ids_mirror_the_coordinate_they_store() {

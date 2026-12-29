@@ -52,9 +52,13 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
-# Per-crate license clarifications go here when a crate's license is expressed in a
-# way the SPDX scanner cannot read on its own.
-exceptions = []
+# Reviewed 2026-12-12 against the license texts in these releases.
+exceptions = [
+    # Rust translation of libbzip2 used by the integrations archive reader.
+    { name = "libbz2-rs-sys", version = "=0.2.7", allow = ["bzip2-1.0.6"] },
+    # zstd 1.6.0 includes legacy decoders under BSD-2-Clause alongside BSD-3-Clause.
+    { name = "zstd-sys", version = "=2.2.0", allow = ["BSD-2-Clause"] },
+]
 
 [bans]
 # A duplicate major version of a crate bloats the tree; warn rather than fail so a

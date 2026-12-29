@@ -1,0 +1,28 @@
+.marketplace {
+  flex: 1; min-height: 0; min-width: 0; overflow: auto; padding: 14px;
+  background: var(--ide-editor, var(--cody-panel)); color: var(--cody-text); font: 13px/1.5 var(--cody-font);
+}
+.marketplace header, .market-actions, .marketplace label, .marketplace button, .market-palette {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.marketplace p { color: var(--cody-text-muted); font-size: 12px; margin: 6px 0 10px; }
+.marketplace [role=alert] { color: var(--cody-danger-soft); }
+.marketplace label, .marketplace button {
+  background: var(--cody-panel); border: 1px solid var(--cody-border); border-radius: 6px;
+  color: inherit; font: inherit; padding: 5px 8px;
+}
+.marketplace input { flex: 1; min-width: 0; font: inherit; background: transparent; border: none; color: inherit; }
+.market-actions { margin-top: 10px; }
+.marketplace button, .marketplace summary { cursor: pointer; font-size: 12px; }
+.marketplace button:hover, .marketplace button[aria-pressed=true] { background: var(--cody-panel-hover); }
+.marketplace button[aria-pressed=true] { border-color: var(--cody-accent); }
+.marketplace button.market-install { background: var(--cody-text); color: var(--cody-panel); }
+.market-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 245px), 1fr)); gap: 10px; margin-top: 14px; }
+.market-grid article { display: flex; flex-direction: column; padding: 12px; border-radius: 9px; border: 1px solid var(--cody-border); }
+.market-grid header svg, .marketplace summary { color: var(--cody-link); }
+.market-grid details { font-size: 12px; overflow-wrap: anywhere; padding-bottom: 10px; }
+.market-grid details ul { padding-left: 17px; }
+.market-grid details code { display: block; margin-top: 8px; font-family: var(--cody-mono); }
+.market-grid .market-actions { margin-top: auto; }
+.market-palette { gap: 3px; margin-left: auto; }
+.market-palette i { display: inline-block; width: 13px; height: 13px; border-radius: 50%; border: 1px solid var(--cody-border); }

@@ -1377,6 +1377,100 @@ async fn a_continuation_inherits_the_session_repository_and_pinned_model() {
 }
 
 #[tokio::test]
+async fn editor_actions_reach_executor_with_frozen_context_and_reject_changed_tree() {
+    let capture = Arc::new(CapturingExecutor::default());
+    let launches = capture.launches.clone();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().canonicalize().unwrap().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let file = repo.join("src/app.ts");
+    std::fs::write(&file, "console.log('hello');\n").unwrap();
+    let fixture = include_str!("../../../extensions/vscode/test/editor-launch.json");
+    let wire: serde_json::Value =
+        serde_json::from_str(&fixture.replace("/path/to/repo", repo.to_str().unwrap())).unwrap();
+    let (paths, task) = start_server_with_executor(&tmp, capture).await;
+    let pool = client_pool(&paths).await;
+    let mut stream = connect(&paths).await;
+    let client = ClientId::new();
+    handshake(&mut stream, client).await;
+    let mut last = None;
+    for (index, action) in wire["actions"].as_array().unwrap().iter().enumerate() {
+        let created = send_recv(
+            &mut stream,
+            &Envelope::request(
+                client,
+                Payload::Command(command(
+                    CommandBody::CreateSession {
+                        workspace: WorkspaceId::new(),
+                        title: "editor".to_owned(),
+                        repository: Some(repo.display().to_string()),
+                        internal: false,
+                        parent_session_id: None,
+                        parent_run_id: None,
+                    },
+                    &format!("editor-create-{index}"),
+                )),
+            ),
+        )
+        .await;
+        let session_id = created.session_id.unwrap();
+        attach(
+            &mut stream,
+            client,
+            session_id,
+            Some(0),
+            ClientRole::Controller,
+            vec![Subscription::SessionSummary],
+            &format!("editor-attach-{index}"),
+        )
+        .await;
+        let body = serde_json::from_value(serde_json::json!({
+            "type": "RunEditorAction", "action": action, "session_id": session_id,
+            "context": wire["context"],
+        }))
+        .unwrap();
+        let run = command_created_run(&mut stream, client, body, &format!("editor-action-{index}"))
+            .await
+            .unwrap();
+        codypendent_daemon::editor_launch::validate_tree(&pool, run, &repo)
+            .await
+            .unwrap();
+        last = Some(run);
+        let captured = launches.lock().unwrap();
+        let launch = captured.iter().find(|launch| launch.run_id == run).unwrap();
+        assert_eq!(launch.repository, repo);
+        assert_eq!(
+            launch.mode,
+            match index {
+                0 => AgentMode::Ask,
+                4 => AgentMode::Review,
+                _ => AgentMode::Build,
+            }
+        );
+        let target: serde_json::Value =
+            serde_json::from_str(launch.objective.lines().last().unwrap()).unwrap();
+        assert_eq!(target["file"], "src/app.ts");
+        assert_eq!(target["version"], 9);
+        if index == 2 {
+            assert_eq!(
+                target["diagnostic"]["message"],
+                "Cannot find name 'console'"
+            );
+        } else if index != 4 {
+            assert_eq!(target["selection"]["end"]["character"], 11);
+        }
+    }
+    std::fs::write(&file, "changed after selection").unwrap();
+    assert!(
+        codypendent_daemon::editor_launch::validate_tree(&pool, last.unwrap(), &repo)
+            .await
+            .is_err()
+    );
+    pool.close().await;
+    shutdown(stream, task).await;
+}
+
+#[tokio::test]
 async fn continuation_and_editor_action_with_invalid_provenance_fail_without_dispatch() {
     // The command transaction has already created a Queued run by the time the
     // server resolves its session repository. If that lookup fails, the run
@@ -1475,45 +1569,28 @@ async fn continuation_and_editor_action_with_invalid_provenance_fail_without_dis
             && reason == codypendent_daemon::commands::RUN_PROVENANCE_FAILURE_REASON
     )));
 
-    let editor_run = command_created_run(
-        &mut stream,
+    // Editor context validation happens before allocating a run.
+    let request = Envelope::request(
         client,
-        CommandBody::RunEditorAction {
-            session_id,
-            action: codypendent_protocol::EditorNativeAction::ReviewCurrentFile,
-            context: codypendent_protocol::EditorActionContext {
-                ide: codypendent_protocol::IdeContextUpdate::default(),
-                diagnostics: None,
-                repository_id: None,
+        Payload::Command(command(
+            CommandBody::RunEditorAction {
+                session_id,
+                action: codypendent_protocol::EditorNativeAction::ReviewCurrentFile,
+                context: Default::default(),
+                model: Some(ModelId("editor-override".to_string())),
             },
-            model: Some(ModelId("editor-override".to_string())),
-        },
-        "invalid-prov-editor",
-    )
-    .await
-    .expect("accepted editor action has a run");
-    assert!(
-        launches.lock().expect("launches lock").is_empty(),
-        "the editor-action path must also refuse unsafe dispatch"
+            "invalid-prov-editor",
+        )),
     );
-    let editor_state: String = sqlx::query_scalar("SELECT state FROM runs WHERE id = ?")
-        .bind(editor_run.to_string())
-        .fetch_one(&pool)
-        .await
-        .expect("load editor run state");
-    assert_eq!(editor_state, "Failed");
-    let events = ledger::load_events(&pool, session_id)
-        .await
-        .expect("load editor terminal events");
-    assert!(events.iter().any(|event| matches!(
-        &event.body,
-        EventBody::RunCompleted {
-            run_id: completed,
-            disposition: codypendent_protocol::RunDisposition::Failed { reason, .. },
-            ..
-        } if *completed == editor_run
-            && reason == codypendent_daemon::commands::RUN_PROVENANCE_FAILURE_REASON
-    )));
+    write_envelope(&mut stream, &request).await.unwrap();
+    loop {
+        let reply = read_frame(&mut stream).await;
+        if reply.correlation_id == Some(request.message_id) {
+            assert!(matches!(reply.payload, Payload::CommandRejected(_)));
+            break;
+        }
+    }
+    assert!(launches.lock().unwrap().is_empty());
 
     shutdown(stream, task).await;
 }
@@ -2146,6 +2223,7 @@ async fn publish_document_requires_controller_then_transport_unavailable() {
             contributor,
             Payload::Command(command(
                 CommandBody::PublishDocument {
+                    repository: None,
                     document_id,
                     target: target.clone(),
                 },
@@ -2176,6 +2254,7 @@ async fn publish_document_requires_controller_then_transport_unavailable() {
             controller,
             Payload::Command(command(
                 CommandBody::PublishDocument {
+                    repository: None,
                     document_id,
                     target,
                 },

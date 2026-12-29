@@ -423,23 +423,15 @@ async fn assemble_with(
     let skill_cards = result.skills.iter().map(ContextCard::from_card).collect();
     let command_cards = result.commands.iter().map(ContextCard::from_card).collect();
 
-    // 3. Cited memories in the requested scopes (currently-live view), capped.
-    // The 2.3 funnel budgets tool/skill disclosure; without a ceiling here the
-    // memory section regrew the exact failure mode that budget exists to
-    // prevent — every live memory of a long-lived repository, unbounded. The
-    // store returns oldest-first, so keeping the tail keeps the newest.
-    let records = MemoryStore::new().query(pool, scopes, None).await?;
-    let dropped = records.len().saturating_sub(MAX_CONTEXT_MEMORIES);
-    if dropped > 0 {
-        tracing::debug!(
-            dropped,
-            kept = MAX_CONTEXT_MEMORIES,
-            "context memory ceiling applied (newest kept)"
-        );
-    }
+    // Rank within the scoped, live records. Newest wins a tie, and pinned
+    // learnings remain ahead of the unpinned set, even after a task pivot.
+    let query = relevance_terms(objective);
+    let mut records = MemoryStore::new().query(pool, scopes, None).await?;
+    records.reverse();
+    records.sort_by_cached_key(|record| relevance_rank(&query, &record.statement));
     let memories = records
         .iter()
-        .skip(dropped)
+        .take(MAX_CONTEXT_MEMORIES)
         .map(ContextMemory::from_record)
         .collect();
 
@@ -449,9 +441,8 @@ async fn assemble_with(
     // `(scope_kind, scope_key, state, updated_at)` columns; `is_retrievable`
     // is then re-checked in Rust as the authoritative gate — the exact method
     // whose entire purpose is deciding what may reach a run, and which had no
-    // production caller at all before this. `LearningStore::query` already
-    // orders `pinned DESC, updated_at DESC`, so taking the HEAD keeps the
-    // most emphasized/newest records, unlike the memory tail-keep above.
+    // production caller at all before this. Preserve the store's recency
+    // order for ties within the same pinned and relevance group.
     let learning_records = LearningStore::new()
         .query(
             pool,
@@ -464,12 +455,14 @@ async fn assemble_with(
         )
         .await?;
     let now = Utc::now();
-    let learnings = learning_records
+    let mut learnings: Vec<_> = learning_records
         .iter()
         .filter(|record| record.is_retrievable(now))
-        .take(MAX_CONTEXT_LEARNINGS)
         .map(ContextLearning::from_record)
         .collect();
+    learnings
+        .sort_by_cached_key(|record| (!record.pinned, relevance_rank(&query, &record.summary)));
+    learnings.truncate(MAX_CONTEXT_LEARNINGS);
 
     Ok(ContextManifest {
         repository_map,
@@ -481,14 +474,39 @@ async fn assemble_with(
     })
 }
 
-/// Ceiling on memories injected into one run context (newest survive). Chosen
-/// to keep the memory section within the same order of magnitude as the
-/// disclosed tool/skill cards; retrieval-ranked memory selection is Phase 7+
-/// territory — until then recency is the only defensible ordering.
+fn relevance_terms(text: &str) -> std::collections::HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.len() >= 3)
+        .map(str::to_lowercase)
+        .filter(|word| {
+            !matches!(
+                word.as_str(),
+                "the" | "and" | "for" | "with" | "this" | "that"
+            )
+        })
+        .collect()
+}
+
+fn relevance_rank(
+    query: &std::collections::HashSet<String>,
+    text: &str,
+) -> std::cmp::Reverse<usize> {
+    std::cmp::Reverse(relevance_terms(text).intersection(query).count())
+}
+
+#[test]
+fn database_pivot_promotes_relevant_evidence_ahead_of_new_ui_history() {
+    let query = relevance_terms("now fix the database migration");
+    let mut rows = vec!["adjust header typography"; 40];
+    rows.push("database migration schema");
+    rows.sort_by_cached_key(|row| relevance_rank(&query, row));
+    assert_eq!(rows[0], "database migration schema");
+}
+
+/// Rank live memories by task relevance, breaking ties by recency.
 const MAX_CONTEXT_MEMORIES: usize = 32;
 
-/// Ceiling on learnings injected into one run context (pinned, then newest,
-/// survive — see [`LearningStore::query`]'s ordering). Mirrors
+/// Rank live learnings by pin, then task relevance, then recency. Mirrors
 /// [`MAX_CONTEXT_MEMORIES`]'s reasoning: the learning ledger is bounded to 256
 /// live records per scope, which is far too many to inject unbounded.
 const MAX_CONTEXT_LEARNINGS: usize = 32;

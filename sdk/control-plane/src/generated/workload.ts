@@ -4,6 +4,14 @@
  */
 
 /**
+ * Stable identity of a paired daemon instance.
+ */
+type DaemonId = string;
+/**
+ * Stable identity of a workload credential.
+ */
+type WorkloadCredentialId = string;
+/**
  * Explicit purpose to which a workload credential is cryptographically bound.
  */
 export type CredentialPurpose = ("sync" | "pairing" | "runner-job") | "unknown";
@@ -18,9 +26,9 @@ export interface WorkloadCatalog {
  */
 export interface WorkloadCredential {
   audience: string;
-  daemon_id?: string | null;
+  daemon_id?: DaemonId | null;
   expires_at: string;
-  id: string;
+  id: WorkloadCredentialId;
   issued_at: string;
   purpose: CredentialPurpose;
   revoked_at?: string | null;

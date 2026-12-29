@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Codypendent · Companion</title>
+    <link href="/app.css" rel="stylesheet" />
+  </head>
+  <body>
+    <header>
+      <b>✦ codypendent</b> <button id="alerts">Notify</button> <button id="disconnect">Disconnect</button>
+    </header>
+    <main>
+      <details id="machines">
+        <summary>Machines · <span id="machine"></span></summary>
+        <label
+          >Private link for another forwarded desktop<input
+            id="link"
+            type="password"
+            autocomplete="off"
+            placeholder="http://127.0.0.1:…"
+        /></label>
+        <button id="add">Open in another tab</button><span id="link-error"></span>
+      </details>
+      <h1 id="title">Connecting…</h1>
+      <p id="status" role="status"></p>
+      <p id="notice"></p>
+      <section id="decisions"></section>
+      <div id="controls"></div>
+      <section id="changes"></section>
+      <article id="messages"></article>
+    </main>
+    <footer>
+      <textarea
+        id="draft"
+        rows="3"
+        placeholder="Task or steering message"
+        aria-label="Task or steering message"
+      ></textarea
+      ><button disabled id="send">Send</button>
+    </footer>
+    <script src="/app.js"></script>
+  </body>
+</html>

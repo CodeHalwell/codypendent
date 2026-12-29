@@ -263,7 +263,13 @@ async function render(outputRoot) {
     let rendered = selectExports(source, target.exports, target.output);
     if (target.output === "ids.ts") {
       const properties = Object.keys(schema.properties ?? {}).sort();
+      // Schemars also names documented identifier newtypes. Export those
+      // aliases directly and only synthesize names absent from the schema.
+      const declared = new Set([...rendered.matchAll(/^type (\w+) = /gm)].map(m => m[1]));
+      const ids = new Set(properties.map(typeName));
+      rendered = rendered.replace(/^type (\w+) = /gm, (line, name) => ids.has(name) ? "export " + line : line);
       rendered += `\n${properties
+        .filter(property => !declared.has(typeName(property)))
         .map((property) => `export type ${typeName(property)} = IdCatalog[${JSON.stringify(property)}];`)
         .join("\n")}\n\nexport ${jsonValueType}\n`;
     } else {

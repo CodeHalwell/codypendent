@@ -404,7 +404,9 @@ impl BenchTarget for DriverBenchTarget<'_> {
                 .step("Reply with a JSON object: {\"ok\": true}. JSON only.")
                 .await?;
             if let ModelStep::Say(text) = step {
-                if serde_json::from_str::<serde_json::Value>(text.trim()).is_ok() {
+                if serde_json::from_str::<serde_json::Value>(text.trim()).ok()
+                    == Some(serde_json::json!({"ok":true}))
+                {
                     passes += 1;
                 }
             }
@@ -418,7 +420,8 @@ impl BenchTarget for DriverBenchTarget<'_> {
             let step = self
                 .step("Read the file README.md using the workspace.read_file tool.")
                 .await?;
-            if matches!(step, ModelStep::CallTool { .. }) {
+            if matches!(step, ModelStep::CallTool {tool, args} if tool == "workspace.read_file" && args.get("path").and_then(|v|v.as_str())==Some("README.md"))
+            {
                 passes += 1;
             }
         }
@@ -427,16 +430,33 @@ impl BenchTarget for DriverBenchTarget<'_> {
 
     async fn coding_eval(&self, n: u32) -> Result<u32, String> {
         let mut passes = 0;
-        for _ in 0..n {
+        let tasks = [
+            ("Rust: immutable binding keyword?", "let"),
+            ("Python: len(set([2,2,5]))?", "2"),
+            ("Rust: 17_u32 / 5?", "3"),
+            ("JavaScript: typeof undefined?", "undefined"),
+            ("Python: [3,4,5][-1]?", "5"),
+            ("Rust: (1..4).sum::<i32>()?", "6"),
+            ("JavaScript: Boolean(0)?", "false"),
+            ("Python: 'coding'[1:4]?", "odi"),
+            ("Rust: 13_u32 % 5?", "3"),
+            (
+                "SQL: aggregate counting all rows including NULLs?",
+                "COUNT(*)",
+            ),
+        ];
+        for (question, expected) in tasks.iter().cycle().take(n as usize) {
             let step = self
-                .step("In Rust, what keyword declares an immutable binding? Answer with the keyword only.")
+                .step(&format!(
+                    "{question} Reply only with the exact answer, without quotes."
+                ))
                 .await?;
             let text = match step {
                 ModelStep::Say(t) => t,
                 ModelStep::Finish { summary } => summary,
                 ModelStep::CallTool { .. } => String::new(),
             };
-            if text.to_ascii_lowercase().contains("let") {
+            if text.trim() == *expected {
                 passes += 1;
             }
         }

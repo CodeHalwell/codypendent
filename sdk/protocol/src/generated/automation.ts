@@ -3,6 +3,10 @@
  * Do not edit by hand; run `npm run generate`.
  */
 
+/**
+ * Stable identity of one trigger or schedule automation binding.
+ */
+type AutomationBindingId = string;
 export type AutomationApprovalMode =
   | ("inherit" | "always_require" | "policy_driven" | "unknown")
   | {
@@ -72,6 +76,10 @@ export type TriggerSource =
     };
 export type WebhookSignatureScheme = "hmac_sha256" | "ed25519" | "unknown";
 /**
+ * An opaque continuation token issued by the daemon.
+ */
+type PageCursor = string;
+/**
  * Normalized CRUD requests. The containing command provides idempotency.
  */
 export type AutomationBindingRequest =
@@ -80,7 +88,7 @@ export type AutomationBindingRequest =
       type: "create";
     }
   | {
-      id: string;
+      id: AutomationBindingId;
       type: "get";
     }
   | {
@@ -88,12 +96,12 @@ export type AutomationBindingRequest =
       type: "list";
     }
   | {
-      id: string;
+      id: AutomationBindingId;
       patch: AutomationBindingPatch;
       type: "update";
     }
   | {
-      id: string;
+      id: AutomationBindingId;
       type: "delete";
     }
   | {
@@ -111,7 +119,7 @@ export interface AutomationBinding {
   created_at: string;
   enabled?: boolean;
   filters?: TriggerFilters;
-  id: string;
+  id: AutomationBindingId;
   invocation?: InvocationPolicy;
   name: string;
   repository_id: string;
@@ -164,10 +172,10 @@ export interface TriggerRetryPolicy {
 }
 export interface AutomationBindingPage {
   items: AutomationBinding[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
 }
 export interface AutomationBindingQuery {
-  cursor?: string | null;
+  cursor?: PageCursor | null;
   enabled?: boolean | null;
   limit?: number | null;
   repository_id?: string | null;

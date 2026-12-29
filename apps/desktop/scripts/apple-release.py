@@ -14,9 +14,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import urllib.request
 from pathlib import Path
 
+NATIVE_LOCK = Path(__file__).resolve().parents[1] / "language-servers/native-macos-arm64.json"
+NATIVE_SERVERS = {item["command"]: item for item in json.loads(NATIVE_LOCK.read_text())}
 SEAL = ".codypendent-runtime-seal.json"
 EMBEDDING_MANIFEST = "embedding-runtime.json"
 EMBEDDING_RELEASE = json.loads(Path(__file__).with_name(EMBEDDING_MANIFEST).read_text())
@@ -110,22 +114,117 @@ def distribution_signature(detail: str) -> bool:
     )
 
 
-def stage(app: Path, source: Path) -> None:
+def fetch_pinned(url: str, dest: Path, digest: str) -> None:
+    headers = {"User-Agent": "Codypendent-build"}
+    if url.startswith("https://ghcr.io/"):
+        headers["Authorization"] = "Bearer QQ=="  # Anonymous Homebrew bottle pull.
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=90) as src:
+        with dest.open("xb") as out:
+            shutil.copyfileobj(src, out)
+    if file_checksum(dest) != digest:
+        raise ValueError(f"Incorrect download checksum for {dest.name}")
+
+
+def prepare_native(dest: Path) -> None:
+    (dest / "bin").mkdir(parents=True)
+    for name, entry in NATIVE_SERVERS.items():
+        binary = dest / "bin" / name
+        licences = dest / "licenses" / name
+        licences.mkdir(parents=True)
+        if "licenseUrl" in entry:
+            fetch_pinned(entry["url"], binary, entry["sha256"])
+            fetch_pinned(entry["licenseUrl"], licences / "LICENSE", entry["notices"]["LICENSE"])
+        else:
+            bottle = dest / f"{name}.tar.gz"
+            fetch_pinned(entry["url"], bottle, entry["sha256"])
+            with tarfile.open(bottle) as archive:
+                for output in [binary, *(licences / leaf for leaf in entry["notices"])]:
+                    relative = "bin/" + name if output == binary else output.name
+                    member = archive.getmember(f"{name}/{entry['version']}/{relative}")
+                    if not member.isfile():
+                        raise ValueError(f"Invalid server bottle entry: {relative}")
+                    with archive.extractfile(member) as src, output.open("xb") as out:
+                        shutil.copyfileobj(src, out)
+        binary.chmod(0o755)
+
+
+def verify_notices(root: Path, name: str) -> None:
+    for leaf, digest in NATIVE_SERVERS[name]["notices"].items():
+        path = root / "licenses" / name / leaf
+        if path.is_symlink() or not path.is_file() or file_checksum(path) != digest:
+            raise ValueError(f"Missing or invalid licence for {name}")
+
+
+def native_inputs(source: Path) -> list[Path]:
+    files = []
+    for name, entry in NATIVE_SERVERS.items():
+        binary = source / "bin" / name
+        if binary.is_symlink() or file_checksum(binary) != entry["executableSha256"]:
+            raise ValueError(f"Incorrect native server checksum: {name}")
+        verify_notices(source, name)
+        files.append(binary)
+    return files
+
+
+def stage_native(app: Path, source: Path, binaries: Path) -> None:
+    resources = app / "Contents/Resources"
+    for name, entry in NATIVE_SERVERS.items():
+        shutil.copyfile(source / "bin" / name, binaries / name)
+        (binaries / name).chmod(0o755)
+        dest = resources / "licenses" / name
+        dest.mkdir(parents=True)
+        for leaf in entry["notices"]:
+            shutil.copyfile(source / "licenses" / name / leaf, dest / leaf)
+    shutil.copyfile(NATIVE_LOCK, resources / NATIVE_LOCK.name)
+
+
+def native_executables(app: Path, binaries: Path, required: bool) -> list[Path]:
+    resources = app / "Contents/Resources"
+    lock = resources / NATIVE_LOCK.name
+    files = [binaries / name for name in NATIVE_SERVERS]
+    if not required and not lock.exists() and not any(path.exists() for path in files):
+        return []
+    if not lock.is_file() or lock.read_bytes() != NATIVE_LOCK.read_bytes():
+        raise ValueError("Native server manifest does not match the pinned release")
+    for path in files:
+        if path.is_symlink():
+            raise ValueError(f"Invalid bundled language server: {path.name}")
+        verify_notices(resources, path.name)
+    return files
+
+
+def stage_release(app: Path, source: Path, kit: Path | None) -> None:
+    info, binaries = metadata(app)
+    if kit or run("lipo", "-archs", binaries / info["CFBundleExecutable"]).strip() != "arm64":
+        stage(app, source, kit)
+        return
+    with tempfile.TemporaryDirectory(prefix="codypendent-servers-") as tmp:
+        prepare_native(Path(tmp))
+        stage(app, source, Path(tmp))
+
+
+def check_runtime_executables(desktop: Path, required: list[Path]) -> None:
+    for path in required:
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise ValueError(f"Required executable is absent: {path}")
+    architecture = set(run("lipo", "-archs", desktop).split())
+    for path in required:
+        if not architecture.issubset(set(run("lipo", "-archs", path).split())):
+            raise ValueError(f"Executable does not support app architecture: {path}")
+
+
+def stage(app: Path, source: Path, native: Path | None = None) -> None:
     info, binaries = metadata(app)
     names = ("codypendent", "codypendent-ui-worker-launcher", "monty")
     embedding_runtime = source / "embedding-runtime"
     required = [source / name for name in names] + [source / "node-runtime/bin/node", *verify_embeddings(embedding_runtime)]
-    for path in required:
-        if not path.is_file() or not os.access(path, os.X_OK):
-            raise ValueError(f"Required executable is absent: {path}")
+    if native is not None:
+        required.extend(native_inputs(native))
+    check_runtime_executables(binaries / info["CFBundleExecutable"], required)
     expected = info["CFBundleShortVersionString"]
     version = run(source / "codypendent", "--version").strip().split()
     if len(version) < 2 or version[1] != expected:
         raise ValueError(f"CLI and desktop versions differ: {version!r}, app {expected}")
-    architecture = set(run("lipo", "-archs", binaries / info["CFBundleExecutable"]).split())
-    for path in required:
-        if not architecture.issubset(set(run("lipo", "-archs", path).split())):
-            raise ValueError(f"Executable does not support app architecture: {path}")
     source_runtime = source / "node-runtime"
     if json.loads((source_runtime / SEAL).read_text()) != runtime_entries(source_runtime):
         raise ValueError("Source Node runtime does not match its release seal")
@@ -138,6 +237,8 @@ def stage(app: Path, source: Path) -> None:
     runtime_destination = app / "Contents/Resources/node-runtime"
     if runtime_link.exists() or runtime_link.is_symlink() or runtime_destination.exists():
         raise ValueError("App already contains a Node runtime; rebuild the unsigned bundle before staging")
+    if native is not None:
+        stage_native(app, native, binaries)
     for name in names:
         shutil.copy2(source / name, binaries / name)
     # Node's full distribution includes headers, npm scripts and licences.
@@ -155,10 +256,13 @@ def stage(app: Path, source: Path) -> None:
 
 def verify(app: Path, distribution: bool) -> None:
     info, binaries = metadata(app)
+    run(sys.executable, Path(__file__).with_name("prepare-language-servers.py"), "--verify",
+        app / "Contents/Resources/language-servers")
     runtime = binaries / "node-runtime"
+    arm = run("lipo", "-archs", binaries / info["CFBundleExecutable"]).strip() == "arm64"
     executables = [binaries / info["CFBundleExecutable"], binaries / "codypendent",
                    binaries / "codypendent-ui-worker-launcher", binaries / "monty", runtime / "bin/node",
-                   *verify_embeddings(app / "Contents/Resources/embedding-runtime")]
+                   *native_executables(app, binaries, arm), *verify_embeddings(app / "Contents/Resources/embedding-runtime")]
     for path in executables:
         if not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError(f"Bundle is not self-contained; missing executable: {path}")
@@ -237,6 +341,7 @@ def main() -> int:
     prepare = commands.add_parser("stage")
     prepare.add_argument("app", type=Path)
     prepare.add_argument("runtime_directory", type=Path, help="Extracted matching codypendent Apple release archive")
+    prepare.add_argument("--native-servers", type=Path, help="Pinned Apple silicon server kit with bin/ and licenses/")
     check = commands.add_parser("verify")
     check.add_argument("app", type=Path)
     check.add_argument("--distribution", action="store_true", help="Require Developer ID, hardened runtime, notarization and Gatekeeper")
@@ -253,7 +358,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.command == "stage":
-            stage(args.app.resolve(), args.runtime_directory.resolve())
+            stage_release(args.app.resolve(), args.runtime_directory.resolve(), args.native_servers)
         elif args.command == "verify-dmg":
             verify_dmg(args.dmg.resolve(), args.distribution)
         elif args.command == "seal-runtime":

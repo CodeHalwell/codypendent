@@ -197,7 +197,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       style={{
         position: "fixed",
         inset: 0,
-        background: "rgba(1, 4, 9, 0.6)",
+        background: "var(--cody-scrim)",
         display: "flex",
         alignItems: "flex-start",
         justifyContent: "center",
@@ -211,17 +211,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label="Command palette"
+        className="command-palette"
         onClick={(event) => event.stopPropagation()}
         style={{
           width: "min(680px, 90vw)",
           maxHeight: "70vh",
           display: "flex",
           flexDirection: "column",
-          background: "var(--cody-panel-raised)",
-          border: "1px solid var(--cody-border-strong)",
-          borderRadius: 10,
           overflow: "hidden",
-          boxShadow: "0 16px 48px rgba(1, 4, 9, 0.7)",
         }}
       >
         <input

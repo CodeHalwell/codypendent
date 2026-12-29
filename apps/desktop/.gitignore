@@ -7,3 +7,6 @@ coverage/
 # capability files on every build.
 src-tauri/target/
 src-tauri/gen/
+
+src-tauri/resources/language-servers/
+src-tauri/resources/.language-servers-*/

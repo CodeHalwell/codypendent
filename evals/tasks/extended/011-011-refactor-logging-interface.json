@@ -1,11 +1,19 @@
 {
   "id": "011-refactor-logging-interface",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Refactor logging calls to use structured tracing spans",
+  "repository_revision": "f35b6e8f4966a49123c277de637bb50ef0362e5dc6661982ceb04465428e97b2",
+  "prompt": "Refactor logging calls to use structured tracing spans. Wrap emit in trace.span('send', size=len(x)). Preserve its return value.",
   "policy": "coding-balanced",
   "expected": [
     {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
+    {
       "assert": "tests-pass"
+    },
+    {
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

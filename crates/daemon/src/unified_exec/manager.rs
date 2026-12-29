@@ -124,10 +124,10 @@ impl UnifiedExecManager {
             store.reserved_ids.insert(next);
             next
         } else {
-            use rand::Rng;
-            let mut rng = rand::thread_rng();
+            use rand::RngExt;
+            let mut rng = rand::rng();
             loop {
-                let id = rng.gen_range(1_000..100_000);
+                let id = rng.random_range(1_000..100_000);
                 if !store.processes.contains_key(&id) && !store.reserved_ids.contains(&id) {
                     store.reserved_ids.insert(id);
                     return id;

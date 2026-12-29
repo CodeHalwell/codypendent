@@ -496,9 +496,9 @@ impl LearningStore {
         pool: &SqlitePool,
         id: LearningId,
     ) -> Result<Option<LearningRecord>, LearningError> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {LEARNING_COLUMNS} FROM learning_records WHERE id = ?"
-        ))
+        )))
         .bind(id.to_string())
         .fetch_optional(pool)
         .await?;
@@ -538,7 +538,7 @@ impl LearningStore {
         }
         sql.push_str(" ORDER BY pinned DESC, updated_at DESC, id DESC");
 
-        let mut statement = sqlx::query(&sql);
+        let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql));
         for scope in &query.scopes {
             statement = statement.bind(scope.kind()).bind(scope.key());
         }
@@ -1080,7 +1080,7 @@ async fn find_conflicts(
          AND kind = ? AND conflict_key = ? AND {state_clause} \
          AND (? IS NULL OR id != ?) ORDER BY created_at ASC"
     );
-    let ids: Vec<String> = sqlx::query_scalar(&sql)
+    let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(scope.kind())
         .bind(scope.key())
         .bind(enum_to_db(&kind)?)

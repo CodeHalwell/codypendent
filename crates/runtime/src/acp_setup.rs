@@ -33,6 +33,8 @@ pub async fn probe_agent(
     repository: &Path,
     accept_community_risk: bool,
 ) -> anyhow::Result<AcpProbe> {
+    let store = AcpRegistryStore::new(data_dir);
+    let provider_id = store.preferred_agent(provider_id);
     let id = acp_registry::agent_id_from_coordinate(provider_id);
     if id == "antigravity-community" && !accept_community_risk {
         bail!("The community Antigravity bridge requires explicit acceptance of its third-party account and terms-of-service risk");
@@ -43,17 +45,18 @@ pub async fn probe_agent(
     if !repository.is_dir() {
         bail!("ACP repository must be a directory");
     }
-    let store = AcpRegistryStore::new(data_dir);
-    if acp_registry::local_acp_agent_spec(&id).is_none()
-        && acp_registry::community_acp_agent(&id).is_none()
-    {
-        store.load_or_refresh().await?;
-    }
     let spec = match store.launch_spec(provider_id) {
         Ok(spec) => spec,
-        Err(_) => store.install(provider_id, false).await?,
+        Err(_) => {
+            if acp_registry::local_acp_agent_spec(&id).is_none()
+                && acp_registry::community_acp_agent(&id).is_none()
+            {
+                store.load_or_refresh().await?;
+            }
+            store.install(provider_id, false).await?
+        }
     };
-    let client = AcpClient::spawn_with(
+    let mut client = AcpClient::spawn_with(
         &spec.command.to_string_lossy(),
         &spec.args,
         &spec.env,
@@ -71,7 +74,10 @@ pub async fn probe_agent(
         .into_iter()
         .map(|model| model.id)
         .collect();
-    drop(client);
+    client
+        .shutdown()
+        .await
+        .context("could not stop ACP discovery")?;
     Ok(AcpProbe {
         registry_id: spec.registry_id,
         version: spec.version,

@@ -74,8 +74,8 @@ fn vt100_renders_full_chat_frame() {
     let parser_arc = terminal.backend().parser();
     let parser = parser_arc.lock().unwrap();
     let (rows, cols) = parser.screen().size();
-    assert_eq!(rows, 24);
-    assert_eq!(cols, 80);
+    assert_eq!(rows.get(), 24);
+    assert_eq!(cols.get(), 80);
 }
 
 /// The help overlay renders every binding into a deterministic two-column

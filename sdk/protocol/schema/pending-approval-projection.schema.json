@@ -2,15 +2,13 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
     "AgentMode": {
-      "description": "A mode preset: a bundle of policy and interaction defaults, not merely a prompt (Chapter 20). Modes are enforced by the policy engine — an `Explore` run proposing a write is denied regardless of what the model says.",
+      "description": "A mode preset: a bundle of policy and interaction defaults, not merely a\nprompt (Chapter 20). Modes are enforced by the policy engine — an `Explore`\nrun proposing a write is denied regardless of what the model says.",
       "oneOf": [
         {
           "description": "Explain, answer, retrieve. Writes and commands denied.",
           "properties": {
             "type": {
-              "enum": [
-                "Ask"
-              ],
+              "const": "Ask",
               "type": "string"
             }
           },
@@ -23,9 +21,7 @@
           "description": "Investigate the repository. Read-only tools; writes denied.",
           "properties": {
             "type": {
-              "enum": [
-                "Explore"
-              ],
+              "const": "Explore",
               "type": "string"
             }
           },
@@ -38,9 +34,7 @@
           "description": "Produce an execution plan. May write plan artifacts only.",
           "properties": {
             "type": {
-              "enum": [
-                "Plan"
-              ],
+              "const": "Plan",
               "type": "string"
             }
           },
@@ -53,9 +47,7 @@
           "description": "Implement approved work in the worktree write scope.",
           "properties": {
             "type": {
-              "enum": [
-                "Build"
-              ],
+              "const": "Build",
               "type": "string"
             }
           },
@@ -68,9 +60,7 @@
           "description": "Inspect code or a change set. Read plus comment.",
           "properties": {
             "type": {
-              "enum": [
-                "Review"
-              ],
+              "const": "Review",
               "type": "string"
             }
           },
@@ -82,9 +72,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -96,7 +84,7 @@
       ]
     },
     "ProposedAction": {
-      "description": "A side-effecting action an agent proposes, pending policy evaluation and possibly approval.\n\nThis started as the Phase 1 minimal subset of the Chapter 14 shape; Phase 3 adds `GitHubMutation` for remote GitHub writes. Further variants (`InstallPlugin`, structured `CommandRequest` / `NetworkDestination`) arrive in later phases. Paths and destinations are carried as strings on the wire.",
+      "description": "A side-effecting action an agent proposes, pending policy evaluation and\npossibly approval.\n\nThis started as the Phase 1 minimal subset of the Chapter 14 shape; Phase 3\nadds `GitHubMutation` for remote GitHub writes. Further variants\n(`InstallPlugin`, structured `CommandRequest` / `NetworkDestination`) arrive\nin later phases. Paths and destinations are carried as strings on the wire.",
       "oneOf": [
         {
           "properties": {
@@ -107,15 +95,13 @@
               "type": "array"
             },
             "type": {
-              "enum": [
-                "ReadFiles"
-              ],
+              "const": "ReadFiles",
               "type": "string"
             }
           },
           "required": [
-            "paths",
-            "type"
+            "type",
+            "paths"
           ],
           "type": "object"
         },
@@ -126,15 +112,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "WritePatch"
-              ],
+              "const": "WritePatch",
               "type": "string"
             }
           },
           "required": [
-            "patch",
-            "type"
+            "type",
+            "patch"
           ],
           "type": "object"
         },
@@ -156,7 +140,7 @@
             },
             "environment": {
               "default": [],
-              "description": "The child's *complete* environment as name/value pairs (empty means it inherits nothing). Carried on the action so the approver and the audit ledger see exactly what the command runs with: an unshown, model-controlled environment could otherwise smuggle execution-hijacking variables (`LD_PRELOAD`, `RUSTC_WRAPPER`, a shadowed `PATH`, …) past a benign-looking `run cargo test` approval. Defaulted so an older client that sends none still parses.",
+              "description": "The child's *complete* environment as name/value pairs (empty means it\ninherits nothing). Carried on the action so the approver and the audit\nledger see exactly what the command runs with: an unshown,\nmodel-controlled environment could otherwise smuggle\nexecution-hijacking variables (`LD_PRELOAD`, `RUSTC_WRAPPER`, a shadowed\n`PATH`, …) past a benign-looking `run cargo test` approval. Defaulted so\nan older client that sends none still parses.",
               "items": {
                 "items": [
                   {
@@ -176,16 +160,14 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "ExecuteCommand"
-              ],
+              "const": "ExecuteCommand",
               "type": "string"
             }
           },
           "required": [
-            "args",
+            "type",
             "program",
-            "type"
+            "args"
           ],
           "type": "object"
         },
@@ -195,15 +177,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "NetworkRequest"
-              ],
+              "const": "NetworkRequest",
               "type": "string"
             }
           },
           "required": [
-            "destination",
-            "type"
+            "type",
+            "destination"
           ],
           "type": "object"
         },
@@ -213,15 +193,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "GitCommit"
-              ],
+              "const": "GitCommit",
               "type": "string"
             }
           },
           "required": [
-            "repository",
-            "type"
+            "type",
+            "repository"
           ],
           "type": "object"
         },
@@ -234,46 +212,42 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "GitPush"
-              ],
+              "const": "GitPush",
               "type": "string"
             }
           },
           "required": [
-            "branch",
+            "type",
             "remote",
-            "type"
+            "branch"
           ],
           "type": "object"
         },
         {
-          "description": "A write to a remote GitHub resource (draft PR, review comment, PR update, check-run summary) via the GitHub API (Phase 3 STEP 3.1). Every such write is approval-gated and network-scoped to the GitHub API endpoint by the policy engine.",
+          "description": "A write to a remote GitHub resource (draft PR, review comment, PR\nupdate, check-run summary) via the GitHub API (Phase 3 STEP 3.1). Every\nsuch write is approval-gated and network-scoped to the GitHub API\nendpoint by the policy engine.",
           "properties": {
             "repository": {
               "description": "The `owner/repo` slug the mutation targets.",
               "type": "string"
             },
             "summary": {
-              "description": "A short human-readable description of the write, rendered on the approval card (e.g. `create draft PR on owner/repo`).",
+              "description": "A short human-readable description of the write, rendered on the\napproval card (e.g. `create draft PR on owner/repo`).",
               "type": "string"
             },
             "type": {
-              "enum": [
-                "GitHubMutation"
-              ],
+              "const": "GitHubMutation",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "repository",
-            "summary",
-            "type"
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Publish a document's deterministic Markdown render to a Git target (Phase 4 STEP 4.4). Every publish is approval-gated; the approval card renders `target`, `changed_files`, and `git_action` **verbatim** from the computed plan (STEP 4.4.2: \"every publish displays target, changed files, and resulting Git action before approval\").",
+          "description": "Publish a document's deterministic Markdown render to a Git target\n(Phase 4 STEP 4.4). Every publish is approval-gated; the approval card\nrenders `target`, `changed_files`, and `git_action` **verbatim** from\nthe computed plan (STEP 4.4.2: \"every publish displays target, changed\nfiles, and resulting Git action before approval\").",
           "properties": {
             "changed_files": {
               "description": "The repo-relative files the publish changes.",
@@ -287,61 +261,55 @@
               "type": "string"
             },
             "git_action": {
-              "description": "The resulting Git action (e.g. `commit docs/x.md on branch docs/publish`).",
+              "description": "The resulting Git action (e.g. `commit docs/x.md on branch\ndocs/publish`).",
               "type": "string"
             },
             "target": {
-              "description": "A short human description of the target (e.g. `repository file docs/architecture.md`).",
+              "description": "A short human description of the target (e.g. `repository file\ndocs/architecture.md`).",
               "type": "string"
             },
             "type": {
-              "enum": [
-                "PublishDocument"
-              ],
+              "const": "PublishDocument",
               "type": "string"
             }
           },
           "required": [
-            "changed_files",
+            "type",
             "document_id",
-            "git_action",
             "target",
-            "type"
+            "changed_files",
+            "git_action"
           ],
           "type": "object"
         },
         {
-          "description": "Post a typed artifact to a workflow run's blackboard (Phase 5 STEP 5.3) — the run-scoped coordination channel a workflow's agents share. Always permitted by policy within a workflow run (the `blackboard.post` tool is only offered when the run is a workflow node), but recorded as a proposed action so every board write is traced like any other tool call. Not a filesystem, repository, or remote write — it targets only the run's own board, so it never reaches the approval gate.",
+          "description": "Post a typed artifact to a workflow run's blackboard (Phase 5 STEP 5.3) —\nthe run-scoped coordination channel a workflow's agents share. Always\npermitted by policy within a workflow run (the `blackboard.post` tool is\nonly offered when the run is a workflow node), but recorded as a proposed\naction so every board write is traced like any other tool call. Not a\nfilesystem, repository, or remote write — it targets only the run's own\nboard, so it never reaches the approval gate.",
           "properties": {
             "kind": {
               "description": "The artifact kind being posted (`finding`, `decision`, …).",
               "type": "string"
             },
             "type": {
-              "enum": [
-                "BlackboardPost"
-              ],
+              "const": "BlackboardPost",
               "type": "string"
             },
             "workflow_run_id": {
-              "description": "The workflow run whose board is written (server-derived from the run context, never model-supplied).",
+              "description": "The workflow run whose board is written (server-derived from the run\ncontext, never model-supplied).",
               "type": "string"
             }
           },
           "required": [
-            "kind",
             "type",
-            "workflow_run_id"
+            "workflow_run_id",
+            "kind"
           ],
           "type": "object"
         },
         {
-          "description": "Query a workflow run's blackboard (Phase 5 STEP 5.3). A read of the run's own coordination channel; always permitted by policy within a workflow run and recorded so every board access is traced.",
+          "description": "Query a workflow run's blackboard (Phase 5 STEP 5.3). A read of the run's\nown coordination channel; always permitted by policy within a workflow run\nand recorded so every board access is traced.",
           "properties": {
             "type": {
-              "enum": [
-                "BlackboardQuery"
-              ],
+              "const": "BlackboardQuery",
               "type": "string"
             },
             "workflow_run_id": {
@@ -356,18 +324,18 @@
           "type": "object"
         },
         {
-          "description": "Call a tool on an external MCP server (PR B — MCP client). The server is operator-declared in the trusted `<config_dir>/codypendent/mcp.toml` (the model can never name one into existence) and the call is dispositioned by the policy engine's `[mcp]` section: allow-listed servers may skip the gate, everything else is approval-gated or denied. The approval card renders `summary` plus `args` **verbatim**; `args` is canonical JSON (recursively key-sorted) so the Run-scoped auto-approval digest matches exactly-identical repeats.",
+          "description": "Call a tool on an external MCP server (PR B — MCP client). The server is\noperator-declared in the trusted `<config_dir>/codypendent/mcp.toml` (the\nmodel can never name one into existence) and the call is dispositioned by\nthe policy engine's `[mcp]` section: allow-listed servers may skip the\ngate, everything else is approval-gated or denied. The approval card\nrenders `summary` plus `args` **verbatim**; `args` is canonical JSON\n(recursively key-sorted) so the Run-scoped auto-approval digest matches\nexactly-identical repeats.",
           "properties": {
             "args": {
-              "description": "The model-supplied arguments as canonical JSON text (a `String`, not a `Value`, so the enum stays `Eq` and the digest is stable).",
+              "description": "The model-supplied arguments as canonical JSON text (a `String`, not\na `Value`, so the enum stays `Eq` and the digest is stable).",
               "type": "string"
             },
             "server": {
-              "description": "The server name from `mcp.toml` (server-derived from the tool name's `mcp.<server>.<tool>` prefix, never free-form model text).",
+              "description": "The server name from `mcp.toml` (server-derived from the tool name's\n`mcp.<server>.<tool>` prefix, never free-form model text).",
               "type": "string"
             },
             "summary": {
-              "description": "A short human-readable description of the call, rendered on the approval card (e.g. `github.create_issue(\"…\")`).",
+              "description": "A short human-readable description of the call, rendered on the\napproval card (e.g. `github.create_issue(\"…\")`).",
               "type": "string"
             },
             "tool": {
@@ -375,23 +343,21 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "McpToolCall"
-              ],
+              "const": "McpToolCall",
               "type": "string"
             }
           },
           "required": [
-            "args",
+            "type",
             "server",
-            "summary",
             "tool",
-            "type"
+            "summary",
+            "args"
           ],
           "type": "object"
         },
         {
-          "description": "A permission request made by an external ACP agent. The agent owns its tool implementation, so Codypendent cannot truthfully coerce the call into one of its native command/filesystem variants. `details` is bounded, canonical JSON suitable for the approval card and stable action digest.",
+          "description": "A permission request made by an external ACP agent. The agent owns its\ntool implementation, so Codypendent cannot truthfully coerce the call\ninto one of its native command/filesystem variants. `details` is bounded,\ncanonical JSON suitable for the approval card and stable action digest.",
           "properties": {
             "agent": {
               "description": "Official registry id of the connected agent.",
@@ -406,27 +372,23 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "AcpToolCall"
-              ],
+              "const": "AcpToolCall",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "agent",
-            "details",
             "title",
-            "type"
+            "details"
           ],
           "type": "object"
         },
         {
-          "description": "Record a memory proposal note (the `memory.remember` core tool, smarter-memory M2). Appends a `NoteAppended` to the run's own ledger — no filesystem, command, network, or remote effect. Always policy-`Allow`ed (see the daemon policy engine's explicit arm); never serialized into a `ToolProposed` (never gated by approval), so it needs no golden wire vector.",
+          "description": "Record a memory proposal note (the `memory.remember` core tool, smarter-memory\nM2). Appends a `NoteAppended` to the run's own ledger — no filesystem, command,\nnetwork, or remote effect. Always policy-`Allow`ed (see the daemon policy\nengine's explicit arm); never serialized into a `ToolProposed` (never gated by\napproval), so it needs no golden wire vector.",
           "properties": {
             "type": {
-              "enum": [
-                "RecordMemory"
-              ],
+              "const": "RecordMemory",
               "type": "string"
             }
           },
@@ -436,12 +398,10 @@
           "type": "object"
         },
         {
-          "description": "Search the knowledge registry for the tools/skills that fit a task (the `skills.search` core tool, rubric 9). A READ of the daemon's own registry — no filesystem, command, network, or remote effect, and no model-supplied path (a skill's package directory comes from its registry row). Always policy-`Allow`ed, exactly like [`Self::RecordMemory`], and likewise never serialized into a `ToolProposed`, so it needs no golden wire vector.",
+          "description": "Search the knowledge registry for the tools/skills that fit a task (the\n`skills.search` core tool, rubric 9). A READ of the daemon's own registry\n— no filesystem, command, network, or remote effect, and no\nmodel-supplied path (a skill's package directory comes from its registry\nrow). Always policy-`Allow`ed, exactly like [`Self::RecordMemory`], and\nlikewise never serialized into a `ToolProposed`, so it needs no golden\nwire vector.",
           "properties": {
             "type": {
-              "enum": [
-                "SearchRegistry"
-              ],
+              "const": "SearchRegistry",
               "type": "string"
             }
           },
@@ -451,41 +411,37 @@
           "type": "object"
         },
         {
-          "description": "An agent `docs.*` tool call touching a collaborative document (rubric #4 doc-writer). Targets only the knowledge fabric's document store — not the filesystem, a command, the network, or any remote — and every content edit is still gated by the document's collaboration mode (organization docs default to Suggest, so an agent edit lands as a reviewable suggestion), while publishing to Git stays behind the separate approval-gated `PublishDocument` pipeline. Always policy-`Allow`ed like [`RecordMemory`](Self::RecordMemory) and recorded purely so the access is traced; never serialized into a `ToolProposed`, so it needs no golden wire vector.",
+          "description": "An agent `docs.*` tool call touching a collaborative document (rubric #4\ndoc-writer). Targets only the knowledge fabric's document store — not the\nfilesystem, a command, the network, or any remote — and every content\nedit is still gated by the document's collaboration mode (organization\ndocs default to Suggest, so an agent edit lands as a reviewable\nsuggestion), while publishing to Git stays behind the separate\napproval-gated `PublishDocument` pipeline. Always policy-`Allow`ed like\n[`RecordMemory`](Self::RecordMemory) and recorded purely so the access\nis traced; never serialized into a `ToolProposed`, so it needs no golden\nwire vector.",
           "properties": {
             "document_id": {
-              "description": "The document the tool call targets; empty for `docs.create` (the document does not exist yet) and `docs.read` listings.",
+              "description": "The document the tool call targets; empty for `docs.create` (the\ndocument does not exist yet) and `docs.read` listings.",
               "type": "string"
             },
             "summary": {
-              "description": "A short human description of the access (e.g. `docs.edit block p`), for the trace.",
+              "description": "A short human description of the access (e.g. `docs.edit block p`),\nfor the trace.",
               "type": "string"
             },
             "type": {
-              "enum": [
-                "DocumentEdit"
-              ],
+              "const": "DocumentEdit",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "document_id",
-            "summary",
-            "type"
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Query a durable workflow run's graph state (the `workflow.query` runtime tool, rubric 5): nodes, states, dependency edges, and measured costs. A pure read of Codypendent's own durable store — no filesystem, command, network, or remote effect — so it is always policy-`Allow`ed (see the daemon policy engine's explicit arm) and recorded only so the access is traced like any other tool call.",
+          "description": "Query a durable workflow run's graph state (the `workflow.query` runtime\ntool, rubric 5): nodes, states, dependency edges, and measured costs. A\npure read of Codypendent's own durable store — no filesystem, command,\nnetwork, or remote effect — so it is always policy-`Allow`ed (see the\ndaemon policy engine's explicit arm) and recorded only so the access is\ntraced like any other tool call.",
           "properties": {
             "type": {
-              "enum": [
-                "WorkflowQuery"
-              ],
+              "const": "WorkflowQuery",
               "type": "string"
             },
             "workflow_run_id": {
-              "description": "The workflow run being read, or empty when listing the repository's runs (server-derived from the run context / validated args).",
+              "description": "The workflow run being read, or empty when listing the repository's\nruns (server-derived from the run context / validated args).",
               "type": "string"
             }
           },
@@ -496,15 +452,13 @@
           "type": "object"
         },
         {
-          "description": "Persist a validated, reviewable workflow manifest in the user's workflow directory. The full structured draft stays tool-local; this bounded preview is what policy, approval UIs, and the audit ledger record.",
+          "description": "Persist a validated, reviewable workflow manifest in the user's workflow\ndirectory. The full structured draft stays tool-local; this bounded\npreview is what policy, approval UIs, and the audit ledger record.",
           "properties": {
             "summary": {
               "type": "string"
             },
             "type": {
-              "enum": [
-                "WorkflowCreate"
-              ],
+              "const": "WorkflowCreate",
               "type": "string"
             },
             "workflow_id": {
@@ -512,26 +466,24 @@
             }
           },
           "required": [
-            "summary",
             "type",
-            "workflow_id"
+            "workflow_id",
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Start a named persisted workflow or a validated inline workflow in the current run's repository. Both forms can spend model/tool budget and are therefore explicitly approval-gated.",
+          "description": "Start a named persisted workflow or a validated inline workflow in the\ncurrent run's repository. Both forms can spend model/tool budget and are\ntherefore explicitly approval-gated.",
           "properties": {
             "kind": {
-              "description": "`named` or `inline`, so approval surfaces distinguish persistence from an ephemeral manifest without decoding tool arguments.",
+              "description": "`named` or `inline`, so approval surfaces distinguish persistence\nfrom an ephemeral manifest without decoding tool arguments.",
               "type": "string"
             },
             "summary": {
               "type": "string"
             },
             "type": {
-              "enum": [
-                "WorkflowRun"
-              ],
+              "const": "WorkflowRun",
               "type": "string"
             },
             "workflow_id": {
@@ -539,18 +491,18 @@
             }
           },
           "required": [
-            "kind",
-            "summary",
             "type",
-            "workflow_id"
+            "workflow_id",
+            "kind",
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Write a card on the repository task board (the `task.create` / `task.update` / `task.move` runtime tools, rubric 10). Internal coordination state in Codypendent's own store — like a blackboard post it touches no file, command, network, or remote — so policy allows it without an approval gate; the action is recorded so every board write is traced and attributable.",
+          "description": "Write a card on the repository task board (the `task.create` /\n`task.update` / `task.move` runtime tools, rubric 10). Internal\ncoordination state in Codypendent's own store — like a blackboard post it\ntouches no file, command, network, or remote — so policy allows it\nwithout an approval gate; the action is recorded so every board write is\ntraced and attributable.",
           "properties": {
             "repository": {
-              "description": "The canonical repository whose board is written (server-derived from the run context, never model-supplied).",
+              "description": "The canonical repository whose board is written (server-derived from\nthe run context, never model-supplied).",
               "type": "string"
             },
             "summary": {
@@ -558,41 +510,37 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "TaskWrite"
-              ],
+              "const": "TaskWrite",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "repository",
-            "summary",
-            "type"
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Read the repository task board (the `task.list` runtime tool). A read of internal state; always policy-`Allow`ed and recorded for the trace.",
+          "description": "Read the repository task board (the `task.list` runtime tool). A read of\ninternal state; always policy-`Allow`ed and recorded for the trace.",
           "properties": {
             "repository": {
               "description": "The canonical repository whose board is read (server-derived).",
               "type": "string"
             },
             "type": {
-              "enum": [
-                "TaskRead"
-              ],
+              "const": "TaskRead",
               "type": "string"
             }
           },
           "required": [
-            "repository",
-            "type"
+            "type",
+            "repository"
           ],
           "type": "object"
         },
         {
-          "description": "Persist a validated multi-model council definition. The summary is a bounded policy preview; the full typed definition remains tool-local.",
+          "description": "Persist a validated multi-model council definition. The summary is a\nbounded policy preview; the full typed definition remains tool-local.",
           "properties": {
             "name": {
               "type": "string"
@@ -601,21 +549,19 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "CouncilCreate"
-              ],
+              "const": "CouncilCreate",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "name",
-            "summary",
-            "type"
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Convene a persisted council. This may fan out paid model requests, so it always reaches an explicit approval before execution.",
+          "description": "Convene a persisted council. This may fan out paid model requests, so it\nalways reaches an explicit approval before execution.",
           "properties": {
             "name": {
               "type": "string"
@@ -624,16 +570,14 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "CouncilRun"
-              ],
+              "const": "CouncilRun",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "name",
-            "summary",
-            "type"
+            "summary"
           ],
           "type": "object"
         },
@@ -644,70 +588,64 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "CouncilResultRead"
-              ],
+              "const": "CouncilResultRead",
               "type": "string"
             }
           },
           "required": [
-            "selector",
-            "type"
+            "type",
+            "selector"
           ],
           "type": "object"
         },
         {
-          "description": "Read the repository's derived code graph (the `graph.callers_of` / `graph.blast_radius` / `graph.tests_covering` runtime tools, outcome 5). A pure read of Codypendent's OWN derived projection — no filesystem, command, network, or remote effect, and the model-supplied symbol or path is matched against stored `code_nodes` rows, never opened. Always policy-`Allow`ed like [`Self::SearchRegistry`], and likewise never serialized into a `ToolProposed`, so it needs no golden wire vector.",
+          "description": "Read the repository's derived code graph (the `graph.callers_of` /\n`graph.blast_radius` / `graph.tests_covering` runtime tools, outcome 5).\nA pure read of Codypendent's OWN derived projection — no filesystem,\ncommand, network, or remote effect, and the model-supplied symbol or path\nis matched against stored `code_nodes` rows, never opened. Always\npolicy-`Allow`ed like [`Self::SearchRegistry`], and likewise never\nserialized into a `ToolProposed`, so it needs no golden wire vector.",
           "properties": {
             "repository": {
-              "description": "The canonical repository whose graph is read (server-derived from the run context, never model-supplied).",
+              "description": "The canonical repository whose graph is read (server-derived from the\nrun context, never model-supplied).",
               "type": "string"
             },
             "summary": {
-              "description": "A short human rendering of the question (e.g. `callers of Router::decide`), for the trace.",
+              "description": "A short human rendering of the question (e.g. `callers of\nRouter::decide`), for the trace.",
               "type": "string"
             },
             "type": {
-              "enum": [
-                "CodeGraphQuery"
-              ],
+              "const": "CodeGraphQuery",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "repository",
-            "summary",
-            "type"
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Assert an edge onto the repository's derived code graph (the `graph.assert_edge` runtime tool) — a relation the parser cannot see, such as a route handler to the service it dispatches to.\n\nA WRITE, and deliberately its own variant rather than a [`Self::CodeGraphQuery`]: recording it as a query would make the audit ledger say the agent read the graph when it changed it. What it writes is Codypendent's OWN derived projection — no filesystem, command, network or remote effect — and it cannot invent a node: both endpoints must already match stored `code_nodes` rows, which are never opened as paths. So it is allowed without an approval gate on the same reasoning as [`Self::TaskWrite`], and recorded so every assertion is traced and attributable. Never serialized into a `ToolProposed`, so it needs no golden wire vector.",
+          "description": "Assert an edge onto the repository's derived code graph (the\n`graph.assert_edge` runtime tool) — a relation the parser cannot see, such\nas a route handler to the service it dispatches to.\n\nA WRITE, and deliberately its own variant rather than a\n[`Self::CodeGraphQuery`]: recording it as a query would make the audit\nledger say the agent read the graph when it changed it. What it writes is\nCodypendent's OWN derived projection — no filesystem, command, network or\nremote effect — and it cannot invent a node: both endpoints must already\nmatch stored `code_nodes` rows, which are never opened as paths. So it is\nallowed without an approval gate on the same reasoning as\n[`Self::TaskWrite`], and recorded so every assertion is traced and\nattributable. Never serialized into a `ToolProposed`, so it needs no\ngolden wire vector.",
           "properties": {
             "repository": {
-              "description": "The canonical repository whose graph is written (server-derived from the run context, never model-supplied).",
+              "description": "The canonical repository whose graph is written (server-derived from\nthe run context, never model-supplied).",
               "type": "string"
             },
             "summary": {
-              "description": "A short human rendering of the assertion (e.g. `assert handle_charge calls ChargeService::run`), for the trace.",
+              "description": "A short human rendering of the assertion (e.g. `assert handle_charge\ncalls ChargeService::run`), for the trace.",
               "type": "string"
             },
             "type": {
-              "enum": [
-                "CodeGraphAssert"
-              ],
+              "const": "CodeGraphAssert",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "repository",
-            "summary",
-            "type"
+            "summary"
           ],
           "type": "object"
         },
         {
-          "description": "Ask the operator one or more structured questions (the `user.ask` core tool, adoption 03). Targets only the session's own human — no filesystem, command, network, or remote effect — so it is always policy-`Allow`ed like [`Self::RecordMemory`] and recorded purely so the ask is traced. Never serialized into a `ToolProposed`, so it needs no golden wire vector.",
+          "description": "Ask the operator one or more structured questions (the `user.ask` core\ntool, adoption 03). Targets only the session's own human — no filesystem,\ncommand, network, or remote effect — so it is always policy-`Allow`ed\nlike [`Self::RecordMemory`] and recorded purely so the ask is traced.\nNever serialized into a `ToolProposed`, so it needs no golden wire vector.",
           "properties": {
             "headers": {
               "description": "The bounded `header` of each question, for the trace.",
@@ -719,25 +657,23 @@
             "question_count": {
               "description": "How many questions the call carries.",
               "format": "uint",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "type": {
-              "enum": [
-                "AskUser"
-              ],
+              "const": "AskUser",
               "type": "string"
             }
           },
           "required": [
-            "headers",
+            "type",
             "question_count",
-            "type"
+            "headers"
           ],
           "type": "object"
         },
         {
-          "description": "Restore a run's worktree to a recorded filesystem checkpoint (Adoption 04). Destructive for work done after the checkpoint, so it is always approval-gated; the card names exactly what is rewound.",
+          "description": "Restore a run's worktree to a recorded filesystem checkpoint\n(Adoption 04). Destructive for work done after the checkpoint, so it is\nalways approval-gated; the card names exactly what is rewound.",
           "properties": {
             "commit": {
               "description": "The checkpoint commit being restored to.",
@@ -746,7 +682,7 @@
             "ordinal": {
               "description": "The checkpoint's turn ordinal within the run.",
               "format": "uint32",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "run_id": {
@@ -754,9 +690,7 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "RestoreCheckpoint"
-              ],
+              "const": "RestoreCheckpoint",
               "type": "string"
             },
             "worktree": {
@@ -765,44 +699,42 @@
             }
           },
           "required": [
-            "commit",
-            "ordinal",
-            "run_id",
             "type",
-            "worktree"
+            "run_id",
+            "ordinal",
+            "worktree",
+            "commit"
           ],
           "type": "object"
         },
         {
-          "description": "Write bytes to the standard input of a process the run already spawned (the `shell.write_stdin` unified-exec tool, adoption 09). Sending stdin to a live PTY child (e.g. an approved interactive `bash`) can drive arbitrary execution inside it, so it carries the SAME authority as spawning a command and is approval-gated exactly like [`Self::ExecuteCommand`] — never silently allowed. The raw bytes are deliberately NOT carried (only their length) so a model-echoed secret never lands in the approval card or the audit ledger; the process id and byte count are enough to render the write honestly and to keep an approval single-use per distinct write.",
+          "description": "Write bytes to the standard input of a process the run already spawned\n(the `shell.write_stdin` unified-exec tool, adoption 09). Sending stdin to\na live PTY child (e.g. an approved interactive `bash`) can drive arbitrary\nexecution inside it, so it carries the SAME authority as spawning a command\nand is approval-gated exactly like [`Self::ExecuteCommand`] — never\nsilently allowed. The raw bytes are deliberately NOT carried (only their\nlength) so a model-echoed secret never lands in the approval card or the\naudit ledger; the process id and byte count are enough to render the write\nhonestly and to keep an approval single-use per distinct write.",
           "properties": {
             "byte_len": {
-              "description": "The number of stdin bytes written (the payload itself is never carried, so no echoed secret reaches the ledger).",
+              "description": "The number of stdin bytes written (the payload itself is never carried,\nso no echoed secret reaches the ledger).",
               "format": "uint",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": "integer"
             },
             "process_id": {
-              "description": "The id of the already-running process whose stdin is written (server-tracked; the model names an existing process, never spawns one here).",
+              "description": "The id of the already-running process whose stdin is written\n(server-tracked; the model names an existing process, never spawns one\nhere).",
               "format": "int32",
               "type": "integer"
             },
             "type": {
-              "enum": [
-                "WriteProcessStdin"
-              ],
+              "const": "WriteProcessStdin",
               "type": "string"
             }
           },
           "required": [
-            "byte_len",
+            "type",
             "process_id",
-            "type"
+            "byte_len"
           ],
           "type": "object"
         },
         {
-          "description": "Offer the operator a mode switch and, on their approval, enqueue the next turn in `target` (adoption 19: `plan_enter` / `plan_exit`). Targets only the session's own human (a yes/no question) and its own prompt queue — no filesystem, command, network, or remote effect — so it is always policy-`Allow`ed like [`Self::AskUser`] and recorded purely so the transition offer is traced. Never serialized into a `ToolProposed`.",
+          "description": "Offer the operator a mode switch and, on their approval, enqueue the\nnext turn in `target` (adoption 19: `plan_enter` / `plan_exit`). Targets\nonly the session's own human (a yes/no question) and its own prompt\nqueue — no filesystem, command, network, or remote effect — so it is\nalways policy-`Allow`ed like [`Self::AskUser`] and recorded purely so the\ntransition offer is traced. Never serialized into a `ToolProposed`.",
           "properties": {
             "target": {
               "allOf": [
@@ -810,46 +742,40 @@
                   "$ref": "#/definitions/AgentMode"
                 }
               ],
-              "description": "The mode the accepted continuation runs in (`Plan` from `plan_enter`, `Build` from `plan_exit`)."
+              "description": "The mode the accepted continuation runs in (`Plan` from\n`plan_enter`, `Build` from `plan_exit`)."
             },
             "type": {
-              "enum": [
-                "PlanTransition"
-              ],
+              "const": "PlanTransition",
               "type": "string"
             }
           },
           "required": [
-            "target",
-            "type"
+            "type",
+            "target"
           ],
           "type": "object"
         },
         {
-          "description": "Read a named brokered secret via the secret broker (Milestone 5). Always policy-`Allow`ed within the declaration ceiling; secret material is resolved per call at the transport boundary without being handed to untrusted guest code.",
+          "description": "Read a named brokered secret via the secret broker (Milestone 5).\nAlways policy-`Allow`ed within the declaration ceiling; secret material\nis resolved per call at the transport boundary without being handed to\nuntrusted guest code.",
           "properties": {
             "name": {
               "type": "string"
             },
             "type": {
-              "enum": [
-                "ReadSecret"
-              ],
+              "const": "ReadSecret",
               "type": "string"
             }
           },
           "required": [
-            "name",
-            "type"
+            "type",
+            "name"
           ],
           "type": "object"
         },
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -861,7 +787,7 @@
       ]
     },
     "Risk": {
-      "description": "A structured risk assessment attached to a proposed action or approval request. Chapter 14 leaves the exact shape open at Phase 1; this is the minimal reasonable form — a severity level plus human-readable reasons.",
+      "description": "A structured risk assessment attached to a proposed action or approval\nrequest. Chapter 14 leaves the exact shape open at Phase 1; this is the\nminimal reasonable form — a severity level plus human-readable reasons.",
       "properties": {
         "level": {
           "$ref": "#/definitions/RiskLevel"
@@ -884,9 +810,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Low"
-              ],
+              "const": "Low",
               "type": "string"
             }
           },
@@ -898,9 +822,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Medium"
-              ],
+              "const": "Medium",
               "type": "string"
             }
           },
@@ -912,9 +834,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "High"
-              ],
+              "const": "High",
               "type": "string"
             }
           },
@@ -926,9 +846,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Critical"
-              ],
+              "const": "Critical",
               "type": "string"
             }
           },
@@ -940,9 +858,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -978,10 +894,10 @@
     }
   },
   "required": [
-    "action",
     "approval_id",
-    "risk",
-    "run_id"
+    "run_id",
+    "action",
+    "risk"
   ],
   "title": "PendingApprovalProjection",
   "type": "object"

@@ -3,52 +3,117 @@
  * Do not edit by hand; run `npm run generate`.
  */
 
+/**
+ * Stable identity of an immutable audit record.
+ */
+export type AuditRecordId = string;
+/**
+ * Stable identity of a pairing challenge.
+ */
+export type ChallengeId = string;
+/**
+ * Distributed correlation identity for tracing actions across daemons and control plane.
+ */
+export type CorrelationId = string;
+/**
+ * Stable identity of a paired daemon instance.
+ */
+export type DaemonId = string;
+/**
+ * A 64-character lowercase hexadecimal SHA-256 digest representing a repository's
+ * cross-machine identity. The control plane never sees local paths.
+ */
+export type FederatedRepositoryId = string;
+/**
+ * Stable identity of an RBAC role grant.
+ */
+export type GrantId = string;
+/**
+ * Stable identity of a linked external identity (e.g. GitHub, OIDC).
+ */
+export type IdentityId = string;
+/**
+ * Stable identity of an organization.
+ */
+export type OrganizationId = string;
+/**
+ * Stable identity of an object in published object storage.
+ */
+export type PublishedObjectId = string;
+/**
+ * Stable identity of a user refresh token credential.
+ */
+export type RefreshTokenId = string;
+/**
+ * Stable identity of a registered repository in the control plane.
+ */
+export type RepositoryId = string;
+/**
+ * Stable identity of a remote runner job.
+ */
+export type RunnerJobId = string;
+/**
+ * Stable identity of a runner execution lease.
+ */
+export type RunnerLeaseId = string;
+/**
+ * A 64-character lowercase hexadecimal SHA-256 digest.
+ */
+export type Sha256Digest = string;
+/**
+ * Stable identity of a projected shared session.
+ */
+export type SharedSessionId = string;
+/**
+ * Stable identity of a synchronization delta receipt.
+ */
+export type SyncReceiptId = string;
+/**
+ * Stable identity of a team (or workspace) within an organization.
+ */
+export type TeamId = string;
+/**
+ * Stable identity of a tombstone record.
+ */
+export type TombstoneId = string;
+/**
+ * Stable identity of a human user in the control plane.
+ */
+export type UserId = string;
+/**
+ * Stable identity of a workload credential.
+ */
+export type WorkloadCredentialId = string;
+/**
+ * Stable identity of a workspace within an organization (alias/equivalent to TeamId).
+ */
+export type WorkspaceId = string;
+
 export interface ControlPlaneIdCatalog {
-  audit_record_id: string;
-  challenge_id: string;
-  correlation_id: string;
-  daemon_id: string;
-  federated_repository_id: string;
-  grant_id: string;
-  identity_id: string;
-  organization_id: string;
-  published_object_id: string;
-  refresh_token_id: string;
-  repository_id: string;
-  runner_job_id: string;
-  runner_lease_id: string;
-  sha256_digest: string;
-  shared_session_id: string;
-  sync_receipt_id: string;
-  team_id: string;
+  audit_record_id: AuditRecordId;
+  challenge_id: ChallengeId;
+  correlation_id: CorrelationId;
+  daemon_id: DaemonId;
+  federated_repository_id: FederatedRepositoryId;
+  grant_id: GrantId;
+  identity_id: IdentityId;
+  organization_id: OrganizationId;
+  published_object_id: PublishedObjectId;
+  refresh_token_id: RefreshTokenId;
+  repository_id: RepositoryId;
+  runner_job_id: RunnerJobId;
+  runner_lease_id: RunnerLeaseId;
+  sha256_digest: Sha256Digest;
+  shared_session_id: SharedSessionId;
+  sync_receipt_id: SyncReceiptId;
+  team_id: TeamId;
   timestamp: string;
-  tombstone_id: string;
-  user_id: string;
-  workload_credential_id: string;
-  workspace_id: string;
+  tombstone_id: TombstoneId;
+  user_id: UserId;
+  workload_credential_id: WorkloadCredentialId;
+  workspace_id: WorkspaceId;
 }
 
-export type AuditRecordId = ControlPlaneIdCatalog["audit_record_id"];
-export type ChallengeId = ControlPlaneIdCatalog["challenge_id"];
-export type CorrelationId = ControlPlaneIdCatalog["correlation_id"];
-export type DaemonId = ControlPlaneIdCatalog["daemon_id"];
-export type FederatedRepositoryId = ControlPlaneIdCatalog["federated_repository_id"];
-export type GrantId = ControlPlaneIdCatalog["grant_id"];
-export type IdentityId = ControlPlaneIdCatalog["identity_id"];
-export type OrganizationId = ControlPlaneIdCatalog["organization_id"];
-export type PublishedObjectId = ControlPlaneIdCatalog["published_object_id"];
-export type RefreshTokenId = ControlPlaneIdCatalog["refresh_token_id"];
-export type RepositoryId = ControlPlaneIdCatalog["repository_id"];
-export type RunnerJobId = ControlPlaneIdCatalog["runner_job_id"];
-export type RunnerLeaseId = ControlPlaneIdCatalog["runner_lease_id"];
-export type Sha256Digest = ControlPlaneIdCatalog["sha256_digest"];
-export type SharedSessionId = ControlPlaneIdCatalog["shared_session_id"];
-export type SyncReceiptId = ControlPlaneIdCatalog["sync_receipt_id"];
-export type TeamId = ControlPlaneIdCatalog["team_id"];
 export type Timestamp = ControlPlaneIdCatalog["timestamp"];
-export type TombstoneId = ControlPlaneIdCatalog["tombstone_id"];
-export type UserId = ControlPlaneIdCatalog["user_id"];
-export type WorkloadCredentialId = ControlPlaneIdCatalog["workload_credential_id"];
-export type WorkspaceId = ControlPlaneIdCatalog["workspace_id"];
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };

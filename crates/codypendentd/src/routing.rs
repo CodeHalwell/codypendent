@@ -149,6 +149,14 @@ struct RoutingConfigFile {
 }
 
 impl RoutingConfig {
+    pub(crate) fn subscription_default(&self) -> bool {
+        !self.enabled
+            && self
+                .hosted_auto
+                .as_ref()
+                .is_some_and(|auto| auto.subscriptions)
+    }
+
     /// Load the routing config from `<data_dir>/routing.toml`. Absent → default
     /// (OFF). A present but unreadable/malformed file is retained as a fail-closed
     /// configuration error and will refuse routing operations.
@@ -324,7 +332,7 @@ impl RoutingSelection {
 ///   hand-configured with a real `> 0` price — operator-configured hosted prices
 ///   are future work, but such a price is already respected here).
 #[must_use]
-fn measured_price(location: ModelLocation, cost_per_1k_tokens_usd: f64) -> Option<f64> {
+pub(crate) fn measured_price(location: ModelLocation, cost_per_1k_tokens_usd: f64) -> Option<f64> {
     if matches!(location, ModelLocation::Hosted) && cost_per_1k_tokens_usd == 0.0 {
         // Hosted + the bench's `0.0` sentinel: the price is UNMEASURED.
         None
@@ -350,6 +358,10 @@ pub struct RoutingCoordinator {
 }
 
 impl RoutingCoordinator {
+    pub(crate) fn subscription_default(&self) -> bool {
+        self.config.subscription_default()
+    }
+
     pub(crate) fn hosted_auto(
         &self,
         objective: &str,
@@ -576,8 +588,30 @@ impl RoutingCoordinator {
         run: RunId,
         decision: &RoutingDecision,
     ) -> Result<(), RoutingSeamError> {
-        self.emit_note(session, run, render_decision(decision))
-            .await
+        let mut note = render_decision(decision);
+        if let Ok((won,n,peer_won,peers)) = sqlx::query_as::<_, (i64,i64,i64,i64)>(
+            "SELECT COALESCE(SUM(success) FILTER(WHERE model_id=?1),0),COUNT(*) FILTER(WHERE model_id=?1),
+                COALESCE(SUM(success) FILTER(WHERE model_id<>?1),0),COUNT(*) FILTER(WHERE model_id<>?1)
+                FROM model_task_outcomes WHERE verified=1 AND task_class=?2")
+            .bind(&decision.model.0).bind(decision.task_class.as_str()).fetch_one(&self.pool).await {
+            let mean=codypendent_daemon::model_profiles::posterior(won,n,peer_won,peers);
+            let sd=(mean*(1.0-mean)/(n as f64+3.0)).sqrt();
+            note.push_str(&format!(" · verified {won}/{n} across endpoints, peer tasks {peer_won}/{peers}, posterior SD {sd:.3}"));
+        }
+        if let Ok((responses, attempts)) = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT COALESCE(SUM(outcome='response'),0),COUNT(*) FROM model_attempts a
+             JOIN runs r ON r.id=a.run_id JOIN sessions s ON r.session_id=s.id
+             WHERE selected_model=? AND outcome IS NOT NULL AND s.evaluation=0",
+        )
+        .bind(&decision.model.0)
+        .fetch_one(&self.pool)
+        .await
+        {
+            note.push_str(&format!(
+                " · successful provider responses {responses}/{attempts}"
+            ));
+        }
+        self.emit_note(session, run, note).await
     }
 
     /// Record an escalation transition into `run`'s trace (old/new model, reason,
@@ -695,6 +729,11 @@ impl RoutingCoordinator {
     async fn eligible_profiles(&self) -> Result<Vec<ModelProfile>, RoutingSeamError> {
         let store = ModelProfileStore::new();
         let stored = store.list(&self.pool).await?;
+        let health=sqlx::query_as::<_,(String,String,i64,i64)>(
+            "SELECT selected_model, a.endpoint, SUM(outcome='response'),COUNT(*) FROM model_attempts a
+             JOIN runs r ON r.id=a.run_id JOIN sessions s ON r.session_id=s.id
+             WHERE outcome IS NOT NULL AND a.endpoint IS NOT NULL AND s.evaluation=0
+             GROUP BY selected_model,a.endpoint").fetch_all(&self.pool).await.unwrap_or_default();
         let mut profiles = Vec::with_capacity(stored.len());
         for entry in stored {
             let mut profile = entry.profile;
@@ -719,6 +758,15 @@ impl RoutingCoordinator {
                 // The probe is authoritative: a denied feature makes the model
                 // ineligible for a node that requires it.
                 profile.capabilities = caps;
+            }
+            if let Some((_, _, ok, count)) = health
+                .iter()
+                .find(|(id, endpoint, ..)| id == &profile.id.0 && endpoint == &entry.endpoint)
+            {
+                // Keep the original bench as a weak prior. A malformed reply
+                // changes reliability but has no bearing on task correctness.
+                profile.performance.reliability =
+                    (profile.performance.reliability * 2.0 + *ok as f64) / (*count as f64 + 2.0);
             }
             profiles.push(profile);
         }
@@ -869,10 +917,7 @@ pub fn derive_run_classification(
 /// The output-size estimate the size hard filter reserves room for, by mode: a
 /// writing mode (`Build`) generates more (patches) than a read-only mode.
 fn estimated_output_tokens(mode: AgentMode) -> u64 {
-    match mode {
-        AgentMode::Build => 4_000,
-        _ => 1_000,
-    }
+    codypendent_runtime::agent::request_plan::output_reserve(mode)
 }
 
 /// What a run in `mode` requires of a model. Every mode drives tools; a writing

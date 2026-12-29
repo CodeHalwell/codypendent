@@ -605,11 +605,11 @@ pub struct UiNode {
 
 #[cfg(feature = "schema-export")]
 impl schemars::JsonSchema for UiNode {
-    fn schema_name() -> String {
-        "UiNode".to_owned()
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "UiNode".into()
     }
 
-    fn json_schema(generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+    fn json_schema(generator: &mut schemars::generate::SchemaGenerator) -> schemars::Schema {
         #[derive(schemars::JsonSchema)]
         #[serde(rename_all = "camelCase")]
         #[allow(dead_code)]
@@ -797,11 +797,11 @@ pub struct UiPatch {
 
 #[cfg(feature = "schema-export")]
 impl schemars::JsonSchema for UiPatch {
-    fn schema_name() -> String {
-        "UiPatch".to_owned()
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "UiPatch".into()
     }
 
-    fn json_schema(generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+    fn json_schema(generator: &mut schemars::generate::SchemaGenerator) -> schemars::Schema {
         #[derive(schemars::JsonSchema)]
         #[serde(rename_all = "camelCase", tag = "op")]
         #[allow(dead_code)]

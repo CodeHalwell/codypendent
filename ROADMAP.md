@@ -121,8 +121,8 @@ rename, pin, archive and restore sessions. The Tauri bridge uses the daemon's
 > execution + eval-export scrubbing (the mechanisms and gates are real; the live
 > measurement paths are the remaining slice).
 >
-> The current checkout declares **4573 test attributes as of 2026-12-11**
-<!-- doc-count:test sources="crates" expect=4573 label="workspace total" -->
+> The current checkout declares **4807 test attributes as of 2026-12-29**
+<!-- doc-count:test sources="crates" expect=4807 label="workspace total" -->
 > across `crates/**/*.rs`. This counts `#[test]` and `#[tokio::test]` in source.
 > Use `cargo test --workspace` for execution results.
 
@@ -469,8 +469,8 @@ uses `wasmi` with fuel, memory, time and I/O limits.
       install-disabled → smoke-test → enable → update → revoke lifecycle as a
       guarded state machine carrying each plugin's trust record; and neutralizes
       untrusted plugin/MCP output (origin label, size cap, control-sequence strip)
-      before it enters context. 167 unit tests (measured 2026-08-29 over `crates/sandbox/src`, `#[test]`/`#[tokio::test]`; plus 20 more in `crates/sandbox/tests/`). **Surfaced to users** via
-<!-- doc-count:test sources="crates/sandbox/src" expect=167 label="sandbox unit tests" -->
+      before it enters context. 168 unit tests (measured 2026-12-28 over `crates/sandbox/src`, `#[test]`/`#[tokio::test]`; plus 20 more in `crates/sandbox/tests/`). **Surfaced to users** via
+<!-- doc-count:test sources="crates/sandbox/src" expect=168 label="sandbox unit tests" -->
       <!-- doc-count:test sources="crates/sandbox/tests" expect=20 label="sandbox integration tests" -->
       `codypendent plugin inspect <file>` (renders identity + the requested
       capability list + resource caps + trust posture — the "evaluate permissions"
@@ -634,8 +634,8 @@ alongside this work.)
       model, so the panes are context, not a separate mode. `F7` opens explicit
       steering, `F8` pauses/resumes, and `F9` confirms interruption of the pinned
       run. Confirmation names its target and safely handles a run that finishes
-      while the prompt is open. Pure-reducer; 781 TUI
-<!-- doc-count:test sources="crates/tui/src" expect=781 label="TUI shell tests" -->
+      while the prompt is open. The TUI includes 822
+<!-- doc-count:test sources="crates/tui/src" expect=822 label="TUI shell tests" -->
       test attributes in the current source (this static count is not a full-suite pass).
 - [x] **Command palette** (`/`) — one searchable surface for every command, the
       command hub now that typing composes a message rather than firing single-key

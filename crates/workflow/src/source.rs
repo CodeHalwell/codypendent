@@ -51,10 +51,7 @@ use crate::model::{parse_definition, WorkflowDefinition, WorkflowInput};
 /// The serialized struct includes inputs, budgets, and every step. Its maps are
 /// ordered, making the digest stable without retaining or exposing manifest text.
 pub fn definition_digest(definition: &WorkflowDefinition) -> Result<String, serde_json::Error> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(definition)?)
-    ))
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(definition)?)))
 }
 
 /// The stable id of the canonical built-in workflow: investigate and repair a

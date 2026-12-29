@@ -1,15 +1,19 @@
 {
   "id": "012-fix-mutex-deadlock",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Resolve lock ordering deadlock in connection pool",
+  "repository_revision": "9c5a9a72441cac88c43838ad720e597422179930b85bf61f6ec9b262662674b1",
+  "prompt": "Resolve lock ordering deadlock in connection pool. Acquire locks by ascending rank, only once for the same lock. Always release both.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
-      "assert": "file-changed",
-      "path": "src/lib.rs"
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

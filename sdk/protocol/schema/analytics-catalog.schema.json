@@ -25,9 +25,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "successful"
-              ],
+              "const": "successful",
               "type": "string"
             }
           },
@@ -39,9 +37,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "failed"
-              ],
+              "const": "failed",
               "type": "string"
             }
           },
@@ -53,9 +49,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "cancelled"
-              ],
+              "const": "cancelled",
               "type": "string"
             }
           },
@@ -67,9 +61,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "incomplete"
-              ],
+              "const": "incomplete",
               "type": "string"
             }
           },
@@ -81,9 +73,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "unknown"
-              ],
+              "const": "unknown",
               "type": "string"
             }
           },
@@ -132,17 +122,17 @@
         }
       },
       "required": [
-        "cached_tokens",
-        "completion_count",
-        "cost",
-        "cost_per_successful_task",
-        "escalation_count",
-        "grader_score",
         "input_tokens",
-        "latency",
         "output_tokens",
+        "cached_tokens",
         "reasoning_tokens",
-        "retry_count"
+        "cost",
+        "latency",
+        "grader_score",
+        "cost_per_successful_task",
+        "retry_count",
+        "escalation_count",
+        "completion_count"
       ],
       "type": "object"
     },
@@ -152,9 +142,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "json"
-              ],
+              "const": "json",
               "type": "string"
             }
           },
@@ -166,9 +154,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "csv"
-              ],
+              "const": "csv",
               "type": "string"
             }
           },
@@ -180,9 +166,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "unknown"
-              ],
+              "const": "unknown",
               "type": "string"
             }
           },
@@ -201,9 +185,9 @@
         },
         "max_rows": {
           "default": 0,
-          "description": "Requested row ceiling. The server may impose a smaller ceiling; zero selects the server default.",
+          "description": "Requested row ceiling. The server may impose a smaller ceiling; zero\nselects the server default.",
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "query": {
@@ -211,8 +195,8 @@
         }
       },
       "required": [
-        "format",
-        "query"
+        "query",
+        "format"
       ],
       "type": "object"
     },
@@ -231,7 +215,7 @@
         },
         "row_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "truncated": {
@@ -240,10 +224,10 @@
         }
       },
       "required": [
-        "artifact",
         "format",
-        "generated_at",
-        "row_count"
+        "artifact",
+        "row_count",
+        "generated_at"
       ],
       "type": "object"
     },
@@ -311,9 +295,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "model"
-              ],
+              "const": "model",
               "type": "string"
             }
           },
@@ -325,9 +307,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "provider"
-              ],
+              "const": "provider",
               "type": "string"
             }
           },
@@ -339,9 +319,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "repository"
-              ],
+              "const": "repository",
               "type": "string"
             }
           },
@@ -353,9 +331,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "workflow"
-              ],
+              "const": "workflow",
               "type": "string"
             }
           },
@@ -367,9 +343,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "task_class"
-              ],
+              "const": "task_class",
               "type": "string"
             }
           },
@@ -381,9 +355,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "time"
-              ],
+              "const": "time",
               "type": "string"
             }
           },
@@ -395,9 +367,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "completion"
-              ],
+              "const": "completion",
               "type": "string"
             }
           },
@@ -409,9 +379,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "route"
-              ],
+              "const": "route",
               "type": "string"
             }
           },
@@ -423,9 +391,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "unknown"
-              ],
+              "const": "unknown",
               "type": "string"
             }
           },
@@ -441,7 +407,7 @@
       "properties": {
         "cached_tokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -449,7 +415,7 @@
         },
         "completion_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -458,7 +424,7 @@
         "cost_micros": {
           "description": "Measured USD cost in millionths of a dollar.",
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -466,7 +432,7 @@
         },
         "cost_per_successful_task_micros": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -527,7 +493,7 @@
         },
         "escalation_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -535,7 +501,7 @@
         },
         "grader_score_micros": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -543,7 +509,7 @@
         },
         "input_tokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -551,7 +517,7 @@
         },
         "latency_ms": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -559,7 +525,7 @@
         },
         "output_tokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -567,7 +533,7 @@
         },
         "reasoning_tokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -575,7 +541,7 @@
         },
         "retry_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -593,9 +559,13 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },
@@ -608,9 +578,13 @@
       "description": "A bounded, cursor-paged aggregate query.",
       "properties": {
         "cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "filters": {
@@ -629,9 +603,9 @@
         },
         "limit": {
           "default": 0,
-          "description": "Requested page size. The server applies its own upper bound; zero means the server default.",
+          "description": "Requested page size. The server applies its own upper bound; zero means\nthe server default.",
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -658,11 +632,11 @@
       "type": "object"
     },
     "ArtifactRef": {
-      "description": "A pointer to a stored artifact plus the metadata needed to handle it safely.\n\n`id` and `sha256` are deliberately independent: identical bytes dedup to one blob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with its own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks always read the ref in hand, never a row looked up by hash.",
+      "description": "A pointer to a stored artifact plus the metadata needed to handle it safely.\n\n`id` and `sha256` are deliberately independent: identical bytes dedup to one\nblob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with\nits own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks\nalways read the ref in hand, never a row looked up by hash.",
       "properties": {
         "byte_length": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "id": {
@@ -682,23 +656,21 @@
         }
       },
       "required": [
-        "byte_length",
         "id",
         "media_type",
-        "sensitivity",
-        "sha256"
+        "byte_length",
+        "sha256",
+        "sensitivity"
       ],
       "type": "object"
     },
     "DataClassification": {
-      "description": "How sensitive an artifact's contents are.\n\nOrdered least to most restrictive; higher classifications gate model routing, export, and display. A wire enum, so it is internally tagged and carries an [`DataClassification::Unknown`] fallback for forward compatibility.",
+      "description": "How sensitive an artifact's contents are.\n\nOrdered least to most restrictive; higher classifications gate model\nrouting, export, and display. A wire enum, so it is internally tagged and\ncarries an [`DataClassification::Unknown`] fallback for forward\ncompatibility.",
       "oneOf": [
         {
           "properties": {
             "type": {
-              "enum": [
-                "Public"
-              ],
+              "const": "Public",
               "type": "string"
             }
           },
@@ -710,9 +682,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Internal"
-              ],
+              "const": "Internal",
               "type": "string"
             }
           },
@@ -724,9 +694,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Confidential"
-              ],
+              "const": "Confidential",
               "type": "string"
             }
           },
@@ -738,9 +706,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Secret"
-              ],
+              "const": "Secret",
               "type": "string"
             }
           },
@@ -750,12 +716,10 @@
           "type": "object"
         },
         {
-          "description": "A classification a newer peer defined that this build does not know. Treated as at least as restrictive as `Secret` by receivers.",
+          "description": "A classification a newer peer defined that this build does not know.\nTreated as at least as restrictive as `Secret` by receivers.",
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -771,12 +735,12 @@
       "properties": {
         "measured": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "total": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -785,6 +749,10 @@
         "total"
       ],
       "type": "object"
+    },
+    "PageCursor": {
+      "description": "An opaque continuation token issued by the daemon.",
+      "type": "string"
     }
   },
   "properties": {
@@ -805,11 +773,11 @@
     }
   },
   "required": [
+    "query",
     "bucket",
     "export_request",
     "export_result",
-    "page",
-    "query"
+    "page"
   ],
   "title": "AnalyticsCatalog",
   "type": "object"

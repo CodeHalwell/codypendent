@@ -9,6 +9,13 @@
 //! inline composer, and one contextual status row. Secondary inspectors and
 //! approvals draw on top only while requested.
 
+mod home;
+mod layout_picker;
+mod panels;
+mod working;
+
+use crate::{state::activity, RunLayout};
+
 use crate::usage::{format_cost_micros, format_usage as usage_label, thousands};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -92,6 +99,10 @@ pub fn render(frame: &mut Frame, state: &AppState, theme: &Theme) {
         .remote_ui
         .mounted_documents_for_points(&["status-item"])
         .is_empty();
+    if !has_composer_accessory && !has_status_items && home::available(state, area) {
+        home::draw(frame, area, state, theme);
+        return;
+    }
     let pending_prompts_height = if state.pending_prompts.is_empty() {
         0
     } else {
@@ -117,7 +128,7 @@ pub fn render(frame: &mut Frame, state: &AppState, theme: &Theme) {
     // header, composer, and contextual footer are identical in both.
     if !render_remote_surfaces(frame, rows[1], state, theme) {
         match state.layout {
-            LayoutMode::Chat => render_conversation(frame, rows[1], state, theme),
+            LayoutMode::Chat => working::draw(frame, rows[1], state, theme),
             LayoutMode::Workspace => render_workspace(frame, rows[1], state, theme),
         }
     }
@@ -284,11 +295,26 @@ fn render_status_slot(frame: &mut Frame, area: Rect, state: &AppState, theme: &T
     render_footer(frame, rows[1], state, theme);
 }
 
-/// The bottom chrome is deliberately two stable rows: transient actions above,
-/// durable run telemetry below. Notices, recording, approvals and extension
-/// status items may change the first row but can never hide which model is
-/// loaded, how much context it has used, or how many Codypendent-managed
-/// subagents are running.
+fn subagent_counts(state: &AppState) -> (usize, usize) {
+    let mut active = state.council_subagents;
+    let mut queued = 0;
+    for node in &state.workflow {
+        if !node.kind.eq_ignore_ascii_case("agent") {
+            continue;
+        }
+        match node.state.to_ascii_lowercase().as_str() {
+            "running" | "preparing" => active = active.saturating_add(1),
+            "queued" | "waiting" => queued += 1,
+            _ => {}
+        }
+    }
+    (active, queued)
+}
+
+fn show_telemetry(state: &AppState) -> bool {
+    !state.runs.is_empty() || state.pending_model.is_some() || subagent_counts(state) != (0, 0)
+}
+
 fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     if area.height < 2 {
         render_status_line(frame, area, state, theme);
@@ -296,7 +322,9 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
     }
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
     render_status_line(frame, rows[0], state, theme);
-    render_run_telemetry(frame, rows[1], state, theme);
+    if show_telemetry(state) {
+        render_run_telemetry(frame, rows[1], state, theme);
+    }
 }
 
 /// cline-style 6-cell block meter. `None` (unknown window) renders "──────"
@@ -337,6 +365,138 @@ fn model_selection_label(model_id: &str) -> &str {
     }
 }
 
+fn agent_label(id: &str) -> String {
+    let display = model_selection_label(id);
+    match display.strip_prefix("acp/").and_then(|s| s.split_once('#')) {
+        Some(("codex-acp", "gpt-6.2-sol")) => "Codex · GPT-6.2 Sol".into(),
+        Some(("codex-acp", "gpt-6.1-sol")) => "Codex · GPT-6.1 Sol".into(),
+        Some((provider, model)) => format!("{} · {model}", provider.trim_end_matches("-acp")),
+        None => display.to_owned(),
+    }
+}
+
+// Studio's header already names the model and mode. Keep the lower row for
+// permissions, measured details and the next useful keyboard gesture.
+fn studio_telemetry(
+    state: &AppState,
+    status: &crate::state::StatusProjection,
+    theme: &Theme,
+    width: usize,
+    permission: &'static str,
+    model_card: Option<&ModelCard>,
+    context_window: Option<u64>,
+) -> Line<'static> {
+    let mut spans = vec![Span::raw("  "), Span::styled(permission, theme.secondary())];
+    let mut room = width.saturating_sub(2 + permission.width());
+    let mut add = |text: String, style: Style| {
+        let needed = text.width() + 3;
+        if needed <= room {
+            spans.push(Span::styled(" · ", theme.muted()));
+            spans.push(Span::styled(text, style));
+            room -= needed;
+        }
+    };
+    if state.approval_mode.is_some() || state.approval_mode_pending {
+        let mode = state.approval_mode_label();
+        let approvals = match width {
+            0..=23 if state.approval_mode_pending => "…".into(),
+            0..=23 => mode.to_owned(),
+            24..=37 if state.approval_mode_pending => mode.to_owned(),
+            24..=37 => format!("new {mode}"),
+            38..=49 => format!("new approvals {mode}"),
+            _ if state.approval_mode_pending => "updating approvals".into(),
+            _ => format!("{mode} approvals for new runs"),
+        };
+        add(approvals, theme.secondary());
+    }
+    let warning = Style::default().fg(theme.status.warning);
+    if matches!(state.link, Link::Reconnecting { .. }) {
+        add("reconnecting".into(), warning);
+    }
+    match state.issues.len() {
+        0 => {}
+        1 => add("1 issue".into(), warning),
+        n => add(format!("{n} issues"), warning),
+    }
+    let (active, queued) = subagent_counts(state);
+    if active + queued > 0 {
+        add(
+            format!("agents {active} active · {queued} queued"),
+            theme.secondary(),
+        );
+    }
+    if width < 64 {
+        if let Some(model) = state.pending_model.as_ref().or(status.model.as_ref()) {
+            add(
+                truncate_display_width(model_selection_label(&model.0), 14),
+                theme.secondary(),
+            );
+        }
+    }
+    if let Some(percent) = status.context_percent {
+        let context = match context_window {
+            Some(size) => format!("{percent}% of {} context", context_label(Some(size))),
+            None => format!("{percent}% context"),
+        };
+        add(
+            context,
+            Style::default().fg(context_severity_color(Some(percent), theme)),
+        );
+    } else if context_window.is_some() {
+        add(
+            format!("{} window", context_label(context_window)),
+            theme.muted(),
+        );
+    }
+    if let Some(usage) = usage_label(
+        status.prompt_tokens,
+        status.completion_tokens,
+        status.cost_micros,
+        status.usage_coverage,
+    )
+    .or_else(|| status.cost_minor.map(|cost| format_cost(Some(cost))))
+    {
+        add(usage, theme.secondary());
+    }
+    if let Some(wt) = status.worktree.as_deref().filter(|s| !s.is_empty()) {
+        add(
+            format!("worktree {}", truncate_display_width(wt, 20)),
+            theme.muted(),
+        );
+    }
+    if let Some(card) = model_card.filter(|c| !c.provider.is_empty()) {
+        add(
+            format!("via {}", truncate_display_width(&card.provider, 18)),
+            theme.muted(),
+        );
+    }
+
+    if room >= 21
+        && matches!(state.overlay, Overlay::None)
+        && (state.transcript_browse
+            || state.selected_run().is_some_and(|run| {
+                run.transcript
+                    .iter()
+                    .rev()
+                    .any(TranscriptEntry::is_foldable)
+            }))
+    {
+        let short = if state.transcript_browse {
+            "Alt-Enter toggle"
+        } else {
+            "Alt-↑/↓ browse"
+        };
+        for hint in ["Alt-↑/↓ browse   →   Alt-Enter toggle details", short] {
+            if hint.width() + 5 <= room {
+                spans.push(Span::raw(" ".repeat(room - hint.width() - 2)));
+                spans.push(Span::styled(hint, theme.secondary()));
+                break;
+            }
+        }
+    }
+    Line::from(spans)
+}
+
 fn render_run_telemetry(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let status = state.status();
     // A newly staged model is the user's current selection for the next run.
@@ -351,6 +511,29 @@ fn render_run_telemetry(frame: &mut Frame, area: Rect, state: &AppState, theme: 
         .and_then(|run| run.context_breakdown)
         .map(|context| context.window_tokens)
         .or_else(|| model_card.and_then(|card| card.context_tokens));
+    let mode = status.mode.unwrap_or(state.default_mode);
+    let permission = match mode {
+        AgentMode::Ask | AgentMode::Explore | AgentMode::Plan => "read-only",
+        AgentMode::Review => "verify",
+        AgentMode::Build => "full access",
+        _ => "policy",
+    };
+    if state.layout == LayoutMode::Chat
+        && state.run_layout == RunLayout::Studio
+        && !state.runs.is_empty()
+    {
+        let line = studio_telemetry(
+            state,
+            &status,
+            theme,
+            area.width.into(),
+            permission,
+            model_card,
+            context_window,
+        );
+        frame.render_widget(line, area);
+        return;
+    }
     let context = match (status.context_percent, context_window) {
         (Some(percent), Some(tokens)) => format!(
             "{percent}% used/{}% left/{}",
@@ -364,36 +547,7 @@ fn render_run_telemetry(frame: &mut Frame, area: Rect, state: &AppState, theme: 
         (None, Some(tokens)) => format!("0% used/100% left/{}", context_label(Some(tokens))),
         (None, None) => "—".to_owned(),
     };
-    let workflow_active = state
-        .workflow
-        .iter()
-        .filter(|node| {
-            node.kind.eq_ignore_ascii_case("agent")
-                && matches!(
-                    node.state.to_ascii_lowercase().as_str(),
-                    "running" | "preparing"
-                )
-        })
-        .count();
-    let workflow_queued = state
-        .workflow
-        .iter()
-        .filter(|node| {
-            node.kind.eq_ignore_ascii_case("agent")
-                && matches!(
-                    node.state.to_ascii_lowercase().as_str(),
-                    "queued" | "waiting"
-                )
-        })
-        .count();
-    let active_subagents = workflow_active.saturating_add(state.council_subagents);
-    let mode = status.mode.unwrap_or(state.default_mode);
-    let permission = match mode {
-        AgentMode::Ask | AgentMode::Explore | AgentMode::Plan => "read-only",
-        AgentMode::Review => "verify",
-        AgentMode::Build => "full access",
-        _ => "policy",
-    };
+    let (active_subagents, workflow_queued) = subagent_counts(state);
     let health = if matches!(state.link, Link::Reconnecting { .. }) {
         "reconnecting".to_owned()
     } else if state.issues.is_empty() {
@@ -431,11 +585,12 @@ fn render_run_telemetry(frame: &mut Frame, area: Rect, state: &AppState, theme: 
                 Style::default().fg(theme.text.muted),
             ));
         }
-        spans.push(Span::styled(" a:", Style::default().fg(theme.text.muted)));
-        spans.push(Span::styled(
-            format!("{active_subagents}+{workflow_queued}"),
-            Style::default().fg(theme.text.secondary),
-        ));
+        if active_subagents + workflow_queued > 0 {
+            spans.push(Span::styled(
+                format!(" a:{active_subagents}+{workflow_queued}"),
+                theme.secondary(),
+            ));
+        }
         frame.render_widget(
             Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.surface.background)),
             area,
@@ -476,15 +631,13 @@ fn render_run_telemetry(frame: &mut Frame, area: Rect, state: &AppState, theme: 
             text: ctx_text,
             color: context_severity_color(status.context_percent, theme),
         },
-        TelemetryItem {
-            text: format!("agents {active_subagents}+{workflow_queued}"),
-            color: if active_subagents + workflow_queued > 0 {
-                theme.status.success
-            } else {
-                theme.text.secondary
-            },
-        },
     ];
+    if active_subagents + workflow_queued > 0 {
+        required.push(TelemetryItem {
+            text: format!("agents {active_subagents}+{workflow_queued}"),
+            color: theme.status.success,
+        });
+    }
     let verbose = area.width >= 160;
     let mut optional: Vec<TelemetryItem> = Vec::new();
     // A session with no known approval mode (never configured, load failed)
@@ -496,10 +649,12 @@ fn render_run_telemetry(frame: &mut Frame, area: Rect, state: &AppState, theme: 
             color: theme.text.secondary,
         });
     }
-    optional.push(TelemetryItem {
-        text: format!("via {}", truncate_display_width(provider_label, 18)),
-        color: theme.text.secondary,
-    });
+    if model_card.is_some() {
+        optional.push(TelemetryItem {
+            text: format!("via {}", truncate_display_width(provider_label, 18)),
+            color: theme.text.secondary,
+        });
+    }
 
     let measured_usage = usage_label(
         status.prompt_tokens,
@@ -547,28 +702,14 @@ fn render_run_telemetry(frame: &mut Frame, area: Rect, state: &AppState, theme: 
         });
     }
 
-    optional.push(TelemetryItem {
-        text: if verbose {
-            format!("health {health}")
-        } else if state.issues.is_empty() {
-            "health:ok".to_owned()
-        } else {
-            format!("health:{}!", state.issues.len())
-        },
-        color: if state.issues.is_empty() {
-            theme.status.success
-        } else {
-            theme.status.warning
-        },
-    });
-
-    // A one-time onboarding hint, not permanent telemetry: after the first
-    // minute of a session it stops competing with health/permissions for the
-    // priority-packed columns (it remains documented in the help overlay).
-    if state.tick < 300 {
+    if !state.issues.is_empty() || matches!(state.link, Link::Reconnecting { .. }) || verbose {
         optional.push(TelemetryItem {
-            text: "Shift-drag copy".to_owned(),
-            color: theme.text.muted,
+            text: format!("health {health}"),
+            color: if state.issues.is_empty() {
+                theme.text.secondary
+            } else {
+                theme.status.warning
+            },
         });
     }
 
@@ -654,7 +795,9 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
     .or_else(|| status.cost_minor.map(|minor| format_cost(Some(minor))));
     let mut show_title = title.is_some();
     let mut show_model = mid && model.is_some();
-    let mut show_mode = mid;
+    let mut show_mode = mid || (area.width >= 38 && !show_telemetry(state));
+    let mut show_approval =
+        !show_telemetry(state) && (state.approval_mode.is_some() || state.approval_mode_pending);
     let mut show_context = status.context_percent.is_some();
     let mut show_cost = cost.is_some();
 
@@ -679,6 +822,12 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
         if show_model {
             groups.push(vec![Span::styled(
                 model.clone().unwrap_or_default(),
+                theme.secondary(),
+            )]);
+        }
+        if show_approval {
+            groups.push(vec![Span::styled(
+                format!("{} approvals", state.approval_mode_label()),
                 theme.secondary(),
             )]);
         }
@@ -729,6 +878,8 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
             show_context = false;
         } else if show_model {
             show_model = false;
+        } else if show_approval {
+            show_approval = false;
         } else if show_title {
             show_title = false;
         } else if show_mode {
@@ -740,8 +891,25 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
 
     let left_width: usize = left.iter().map(|span| span.width()).sum();
     let right_width: usize = right.iter().map(|span| span.width()).sum();
-    let pad = usize::from(area.width).saturating_sub(left_width + right_width + 2);
+    let mut pad = usize::from(area.width).saturating_sub(left_width + right_width + 2);
     let mut spans = left;
+    if state.layout == LayoutMode::Chat && !state.runs.is_empty() {
+        let name = format!("  /  {} ▾", state.run_layout.name());
+        let width = name.width();
+        if pad >= width + 2 {
+            state.register_hit(
+                Rect::new(
+                    area.x.saturating_add(left_width as u16),
+                    area.y,
+                    width as u16,
+                    1,
+                ),
+                Action::OpenRunLayoutPicker,
+            );
+            spans.push(Span::styled(name, theme.secondary()));
+            pad -= width;
+        }
+    }
     spans.push(Span::raw(" ".repeat(pad)));
     spans.extend(right);
     spans.push(Span::raw("  "));
@@ -1028,10 +1196,7 @@ fn render_context_pane(frame: &mut Frame, area: Rect, state: &AppState, theme: &
     );
 }
 
-/// The composer's minimum height: one subtle top rule plus three comfortable
-/// input rows. A single-line prompt no longer reads like a cramped command bar;
-/// the extra whitespace establishes it as the primary chat input surface.
-const COMPOSER_HEIGHT: u16 = 4;
+const COMPOSER_HEIGHT: u16 = 3;
 
 /// The composer's maximum height in rows. A manual line break (`Alt+Enter`)
 /// or a multi-line paste grows the box by one row per extra line, capped
@@ -1047,7 +1212,7 @@ fn composer_box_height(composer: &str, terminal_width: u16) -> u16 {
     let horizontal_margin = if terminal_width >= 72 { 2 } else { 1 };
     let content_width = terminal_width.saturating_sub(horizontal_margin * 2).max(1);
     let rows = composer_rendered_rows(composer, content_width);
-    rows.saturating_add(1)
+    rows.saturating_add(2)
         .clamp(COMPOSER_HEIGHT, COMPOSER_MAX_HEIGHT)
 }
 
@@ -1266,7 +1431,7 @@ pub fn mode_accent(mode: AgentMode, theme: &Theme) -> Color {
 type FoldAddress = (usize, usize);
 
 /// A visible fold head: the built line it starts on, and the fold it opens.
-type FoldHit = (usize, FoldAddress);
+type FoldHit = (usize, FoldAddress, bool);
 
 /// One transcript row before placement (see module-level virtualization note).
 struct Row<'a> {
@@ -1274,11 +1439,10 @@ struct Row<'a> {
     /// The address this row is a click target for (fold heads, in any run of
     /// the stacked conversation). `None` unless tagged (Task 8).
     hit_entry: Option<FoldAddress>,
+    group: bool,
     /// A full-width background for this row (the `You` container). Cosmetic —
     /// `columns()`/`rows()` ignore it; applied only to visible rows at build.
     bg: Option<Color>,
-    /// Continuous assistant rail accent color (Action 1).
-    rail: Option<Color>,
     /// Whether this row belongs to the browsed (`Alt-↑`/`Alt-↓`) transcript
     /// entry. The measure pass sums these rows' offsets so the viewport can
     /// keep the browsed fold in sight.
@@ -1290,7 +1454,6 @@ enum RowKind<'a> {
     Built(Line<'a>),
     /// A streamed model-text source line, borrowed so measuring allocates nothing.
     Model {
-        prefix: &'static str,
         text: &'a str,
         caret: bool,
         style: Style,
@@ -1304,22 +1467,17 @@ impl<'a> Row<'a> {
         Row {
             kind: RowKind::Built(line),
             hit_entry: None,
+            group: false,
             bg: None,
-            rail: None,
             selected: false,
         }
     }
-    fn model(prefix: &'static str, text: &'a str, caret: bool, style: Style) -> Self {
+    fn model(text: &'a str, caret: bool, style: Style) -> Self {
         Row {
-            kind: RowKind::Model {
-                prefix,
-                text,
-                caret,
-                style,
-            },
+            kind: RowKind::Model { text, caret, style },
             hit_entry: None,
+            group: false,
             bg: None,
-            rail: None,
             selected: false,
         }
     }
@@ -1327,14 +1485,10 @@ impl<'a> Row<'a> {
         Row {
             kind: RowKind::Rich(rl),
             hit_entry: None,
+            group: false,
             bg: None,
-            rail: None,
             selected: false,
         }
-    }
-    fn with_rail(mut self, color: Color) -> Self {
-        self.rail = Some(color);
-        self
     }
     /// Wrapped visual-row height, allocation-free: drives the same
     /// [`CellWrap`] rule the draw pass splits with, so measure == draw.
@@ -1343,14 +1497,9 @@ impl<'a> Row<'a> {
             RowKind::Built(line) => {
                 cell_wrap_rows(line.spans.iter().map(|s| s.content.as_ref()), inner_width)
             }
-            RowKind::Model {
-                prefix,
-                text,
-                caret,
-                ..
-            } => {
+            RowKind::Model { text, caret, .. } => {
                 let caret = if *caret { "▋" } else { "" };
-                cell_wrap_rows([*prefix, *text, caret].into_iter(), inner_width)
+                cell_wrap_rows([REPLY_INDENT, *text, caret].into_iter(), inner_width)
             }
             RowKind::Rich(rl) => {
                 cell_wrap_rows(rl.spans.iter().map(|s| s.text.as_str()), inner_width)
@@ -1360,19 +1509,14 @@ impl<'a> Row<'a> {
     fn into_line(self, theme: &Theme) -> Line<'a> {
         match self.kind {
             RowKind::Built(line) => line,
-            RowKind::Model {
-                prefix,
-                text,
-                caret,
-                style,
-            } => {
+            RowKind::Model { text, caret, style } => {
                 if caret {
                     Line::from(vec![
-                        Span::styled(format!("{prefix}{text}"), style),
+                        Span::styled(format!("{REPLY_INDENT}{text}"), style),
                         Span::styled("▋", Style::default().fg(theme.text.muted)),
                     ])
                 } else {
-                    Line::styled(format!("{prefix}{text}"), style)
+                    Line::styled(format!("{REPLY_INDENT}{text}"), style)
                 }
             }
             RowKind::Rich(rl) => Line::from(
@@ -1385,7 +1529,7 @@ impl<'a> Row<'a> {
     }
 }
 
-use crate::markdown::{SpanRole, SyntaxRole};
+use crate::markdown::{SpanRole, SyntaxRole, REPLY_INDENT};
 
 /// Map a semantic `SpanRole` to a concrete `Style` from the live theme. Every
 /// colour is a theme token — correct in all seven depths; a theme change simply
@@ -1425,6 +1569,7 @@ fn style_for(role: SpanRole, theme: &Theme) -> Style {
         // therefore needs text contrast rather than the deliberately subtle
         // border token.
         SpanRole::TableRule => base.fg(theme.text.muted),
+        SpanRole::CodeLabel => base.fg(theme.focus.active).add_modifier(Modifier::BOLD),
         SpanRole::CodePlain => base.fg(theme.text.primary),
         SpanRole::CodeToken(SyntaxRole::Keyword) => base.fg(theme.syntax.keyword),
         SpanRole::CodeToken(SyntaxRole::Literal) => base.fg(theme.syntax.literal),
@@ -1448,6 +1593,7 @@ fn style_for(role: SpanRole, theme: &Theme) -> Style {
 /// stacks every run, so a fold is only identified by naming its run too.
 #[derive(Clone, Copy)]
 struct TranscriptView<'t> {
+    layout: RunLayout,
     theme: &'t Theme,
     browsed: Option<FoldAddress>,
     inner_width: u16,
@@ -1500,7 +1646,7 @@ fn for_each_row_filtered<'a>(
         theme,
         browsed,
         inner_width,
-        tick: _,
+        ..
     } = view;
     let mut awaiting_header = false;
     let mut seen_user_turn = false;
@@ -1532,7 +1678,12 @@ fn for_each_row_filtered<'a>(
         // the previous response's identity), while a run that has never named
         // a model keeps one header per turn.
         let mut last_response_model: Option<Option<&codypendent_protocol::ModelId>> = None;
-        for (idx, entry) in run.transcript.iter().enumerate() {
+        let current = browsed.and_then(|(r, i)| (r == run_idx).then_some(i));
+        let on_header = run.groups.on_header && view.layout != RunLayout::Console;
+        let recap = activity::recap(run, view.layout);
+        for item in activity::items(run, view.layout, current) {
+            let idx = item.index;
+            let entry = &run.transcript[idx];
             let streaming_tail = is_last_run
                 && last_entry_idx == Some(idx)
                 && run.activity == RunActivity::Streaming;
@@ -1583,7 +1734,7 @@ fn for_each_row_filtered<'a>(
                 }
                 let accent = mode_accent(run.mode, theme);
                 let mut spans = vec![Span::styled(
-                    "⏺ codypendent",
+                    format!("{REPLY_INDENT}codypendent"),
                     Style::default().fg(accent).add_modifier(Modifier::BOLD),
                 )];
                 if run.mode != AgentMode::Build {
@@ -1596,12 +1747,19 @@ fn for_each_row_filtered<'a>(
                     spans.push(Span::styled(
                         model.map_or_else(
                             || " · model unreported".to_owned(),
-                            |model| format!(" · {model}"),
+                            |model| match view.layout {
+                                RunLayout::Studio => format!(" · {}", agent_label(&model.0)),
+                                _ => format!(" · {model}"),
+                            },
                         ),
                         Style::default().fg(theme.text.muted),
                     ));
                 }
-                push_turn_time(&mut spans, run.entry_time(idx), inner_width, theme);
+                if view.layout == RunLayout::Timeline {
+                    spans.insert(0, working::clock(run, idx, theme));
+                } else {
+                    push_turn_time(&mut spans, run.entry_time(idx), inner_width, theme);
+                }
                 visit(Row::built(Line::from(spans)));
                 produced = true;
                 awaiting_header = false;
@@ -1609,15 +1767,53 @@ fn for_each_row_filtered<'a>(
                     last_response_model = response_model;
                 }
             }
-            let selected = browsed == Some((run_idx, idx));
+            if item.count > 0 {
+                let selected = current == Some(idx) && on_header;
+                let mut row = Row::built(working::activity_heading(
+                    run,
+                    item,
+                    current,
+                    selected,
+                    view,
+                    recap.as_ref().is_some_and(|r| r.start == idx),
+                ));
+                row.hit_entry = Some((run_idx, idx));
+                row.group = true;
+                row.selected = selected;
+                visit(row);
+                produced = true;
+                prev_was_agent_cell = true;
+                continue;
+            }
+            let selected = current == Some(idx) && !on_header;
             match entry {
                 TranscriptEntry::Model { text, rendered, .. } => {
-                    let accent = mode_accent(run.mode, theme);
+                    let answer = recap.as_ref().is_some_and(|r| r.end == idx);
+                    if answer {
+                        visit(Row::built(Line::default()));
+                        visit(Row::built(Line::styled("  Result", theme.heading())));
+                    }
+                    if view.layout == RunLayout::Timeline && prev_was_agent_cell {
+                        visit(Row::built(Line::from(vec![
+                            working::clock(run, idx, theme),
+                            Span::styled("Update", theme.heading()),
+                        ])));
+                    }
                     match rendered {
                         // RICH: finalized and not the live tail → borrow cached lines.
                         Some(lines) if !streaming_tail => {
                             for rl in lines {
-                                let mut row = Row::rich(rl).with_rail(accent);
+                                let mut row = Row::rich(rl);
+                                if rl.spans.iter().any(|s| {
+                                    matches!(
+                                        s.role,
+                                        SpanRole::CodeLabel
+                                            | SpanRole::CodePlain
+                                            | SpanRole::CodeToken(_)
+                                    )
+                                }) {
+                                    row.bg = Some(theme.surface.panel);
+                                }
                                 row.selected = selected;
                                 visit(row);
                                 produced = true;
@@ -1632,10 +1828,7 @@ fn for_each_row_filtered<'a>(
                             let last = rows.len() - 1;
                             let style = Style::default().fg(theme.agent.model_text);
                             for (i, l) in rows.into_iter().enumerate() {
-                                let prefix = if i == 0 { "▌ " } else { "  " };
-                                let mut row =
-                                    Row::model(prefix, l, streaming_tail && i == last, style)
-                                        .with_rail(accent);
+                                let mut row = Row::model(l, streaming_tail && i == last, style);
                                 row.selected = selected;
                                 visit(row);
                                 produced = true;
@@ -1649,6 +1842,13 @@ fn for_each_row_filtered<'a>(
                     // (`Alt-↑`/`Alt-↓`); a stale `transcript_selected` from an
                     // earlier click must not paint a selection nobody asked for.
                     entry_lines_with_run(other, run, theme, selected, false, &mut scratch);
+                    if matches!(other, TranscriptEntry::Patch(_))
+                        && matches!(view.layout, RunLayout::Workbench | RunLayout::Studio)
+                        && prev_was_agent_cell
+                    {
+                        visit(Row::built(Line::default()));
+                    }
+                    working::style_entry(&mut scratch, run, idx, selected, view);
                     // Every run's fold heads are click targets, not just the
                     // selected run's: each follow-up message opens a new run, so
                     // gating on the selection made every card from an earlier
@@ -1670,7 +1870,7 @@ fn for_each_row_filtered<'a>(
                         // The `You` header carries the turn's clock, mirroring
                         // the agent header above. Added before measurement, so
                         // the padded width is the measured width.
-                        if is_user && j == 0 {
+                        if is_user && j == 0 && view.layout != RunLayout::Timeline {
                             push_turn_time(
                                 &mut line.spans,
                                 run.entry_time(idx),
@@ -1680,9 +1880,6 @@ fn for_each_row_filtered<'a>(
                         }
                         let mut row = Row::built(line);
                         row.selected = selected;
-                        if is_agent_cell {
-                            row = row.with_rail(mode_accent(run.mode, theme));
-                        }
                         if j == 0 {
                             row.hit_entry = hit;
                         }
@@ -1717,7 +1914,32 @@ fn for_each_row_filtered<'a>(
 /// measurement (it turns with `tick`, and its lifecycle form reads the run's
 /// usage counters) and re-measured every frame — it is a single line.
 fn run_status_row(run: &RunView, view: TranscriptView<'_>) -> Option<Row<'static>> {
-    activity_status_line(&run.activity, view.tick, view.theme)
+    let running;
+    let mut activity = &run.activity;
+    if let RunActivity::RunningTool(label) = activity {
+        if let Some(card) = run.transcript.iter().rev().find_map(|entry| match entry {
+            TranscriptEntry::Tool(card)
+                if card.status == ToolStatus::Running
+                    && (card.tool == *label || card.label.as_ref() == Some(label)) =>
+            {
+                Some(card)
+            }
+            _ => None,
+        }) {
+            if card.tool.starts_with("acp:") || card.tool.starts_with("toolu_") {
+                if matches!(run.transcript.last(), Some(TranscriptEntry::Tool(tail))
+                    if !tail.expanded && std::ptr::eq(card.as_ref(),tail.as_ref()))
+                {
+                    // The last row already has the activity spinner and label.
+                    return None;
+                }
+                let width = usize::from(view.inner_width).saturating_sub(12);
+                running = RunActivity::RunningTool(activity::compact_tool(card, width));
+                activity = &running;
+            }
+        }
+    }
+    activity_status_line(activity, view.tick, view.theme)
         .or_else(|| lifecycle_status_line(run, view.theme))
         .map(Row::built)
 }
@@ -1856,6 +2078,7 @@ fn transcript_rows(runs: &[RunView], theme: &Theme, inner_width: u16) -> u32 {
     measure_transcript(
         runs,
         TranscriptView {
+            layout: RunLayout::default(),
             theme,
             browsed: None,
             inner_width,
@@ -1944,7 +2167,7 @@ fn hash_run_rows(run: &RunView, hash: &mut MeasureHash) {
         run_id: _,    // identity; never drawn in the timeline
         objective: _, // the header/overlay copy, not a transcript row
         mode,         // the agent header's mode label
-        state: _,     // status row only
+        state,        // completed work log
         activity,     // decides whether the tail entry is the streaming one
         model,        // agent header, and per-entry model attribution
         worktree: _,  // header only
@@ -1958,12 +2181,14 @@ fn hash_run_rows(run: &RunView, hash: &mut MeasureHash) {
         disposition: _,    // status row only; `Completed` carries its own
         launch_checkpoint: _,
         transcript,
+        groups,
         entry_times,            // the turn clock on user/agent headers
         transcript_selected: _, // reaches the walk as `view.browsed`, in the key
         scroll: _,              // viewport, not content
         follow: _,
     } = run;
     hash.debug(mode);
+    hash.add(u64::from(*state == RunState::Completed));
     match model {
         Some(model) => {
             hash.add(1);
@@ -1972,6 +2197,11 @@ fn hash_run_rows(run: &RunView, hash: &mut MeasureHash) {
         None => hash.add(0),
     }
     hash_activity(activity, hash);
+    hash.len(groups.open.len());
+    for index in &groups.open {
+        hash.len(*index);
+    }
+    hash.add(u64::from(groups.on_header));
     hash.len(entry_times.len());
     for at in entry_times {
         hash.bytes(&at.timestamp_millis().to_ne_bytes());
@@ -2167,6 +2397,7 @@ fn hash_entry(entry: &TranscriptEntry, hash: &mut MeasureHash) {
 /// browsed entry, incoming walk state — are compared as themselves.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RunMeasureKey {
+    layout: RunLayout,
     inner_width: u16,
     /// By value: `Theme` is `Copy` + `Eq`, and a theme decides whether the
     /// `You` container is drawn with a leading accent BAR (a real column) or a
@@ -2292,6 +2523,7 @@ fn measure_transcript(
                 0
             };
             let key = RunMeasureKey {
+                layout: view.layout,
                 inner_width: view.inner_width,
                 theme: *view.theme,
                 browsed: view
@@ -2483,46 +2715,14 @@ fn build_transcript_window_placed<'a>(
                     first_seen = true;
                 }
                 let hit = row.hit_entry;
+                let group = row.group;
                 let bg = row.bg;
-                let rail = row.rail;
                 let index = out.len();
                 let line = row.into_line(theme);
                 // Pre-split at cell granularity via the SAME rule the measure
                 // pass counted with (`CellWrap`), so the Paragraph below renders
                 // unwrapped and the drawn geometry equals the measured geometry.
                 for mut visual in split_line_cells(&line, inner_width) {
-                    if let Some(rail_color) = rail {
-                        if let Some(first_span) = visual.spans.first_mut() {
-                            if first_span.content.starts_with("▌ ") {
-                                // Drop the 3-byte `▌` glyph AND its trailing space
-                                // (`[4..]`), so the replacement `"▎ "` supplies the
-                                // single separating space. Slicing `[3..]` kept the
-                                // old space and produced a DOUBLE space (`▎  x`),
-                                // indenting the streaming first line one column past
-                                // its single-space continuation rows below.
-                                let rest = first_span.content[4..].to_string();
-                                let style = first_span.style;
-                                *first_span = Span::styled("▎ ", Style::default().fg(rail_color));
-                                if !rest.is_empty() {
-                                    visual.spans.insert(1, Span::styled(rest, style));
-                                }
-                            } else if first_span.content.starts_with("  ") {
-                                let rest = first_span.content[2..].to_string();
-                                let style = first_span.style;
-                                *first_span = Span::styled("▎ ", Style::default().fg(rail_color));
-                                if !rest.is_empty() {
-                                    visual.spans.insert(1, Span::styled(rest, style));
-                                }
-                            } else if first_span.content.starts_with('▌') {
-                                let rest = first_span.content[3..].to_string();
-                                let style = first_span.style;
-                                *first_span = Span::styled("▎", Style::default().fg(rail_color));
-                                if !rest.is_empty() {
-                                    visual.spans.insert(1, Span::styled(rest, style));
-                                }
-                            }
-                        }
-                    }
                     if let Some(c) = bg {
                         visual.style = visual.style.bg(c);
                         let pad = (inner_width as usize).saturating_sub(visual.width());
@@ -2535,7 +2735,7 @@ fn build_transcript_window_placed<'a>(
                     out.push(visual);
                 }
                 if let Some(entry) = hit {
-                    hits.push((index, entry));
+                    hits.push((index, entry, group));
                 }
             }
         },
@@ -2551,6 +2751,41 @@ fn browsed_entry_starts_at_top(state: &AppState) -> bool {
         Some(TranscriptEntry::Model { .. }) => true,
         Some(TranscriptEntry::Patch(patch)) => patch.review.is_some(),
         _ => false,
+    }
+}
+
+fn render_welcome(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    if !state.composer.is_empty() || area.is_empty() || !matches!(state.overlay, Overlay::None) {
+        return;
+    }
+    let ready = state.has_runnable_models();
+    let title = match (ready, area.width) {
+        (true, 22..) => "What should we build?",
+        (true, _) => "New task",
+        (false, 24..) => "Connect a runnable model",
+        _ => "Connect a model",
+    };
+    let mut lines = crate::splash::home_brand(area.width, area.height.saturating_sub(6), theme);
+    if area.height < 9 {
+        lines.clear();
+    } else {
+        lines.push(Line::raw(""));
+    }
+    lines.push(Line::styled(title, theme.heading()));
+    if !ready && !state.models.is_empty() && area.width >= 35 && area.height > 3 {
+        lines.push(Line::styled(
+            "Your saved models are not runnable.",
+            theme.secondary(),
+        ));
+    }
+    let y = area.y + area.height.saturating_sub(lines.len() as u16 + 2) / 2;
+    let key_y = y + lines.len() as u16 + u16::from(area.height > 3);
+    frame.render_widget(
+        Paragraph::new(lines).alignment(Alignment::Center),
+        Rect::new(area.x, y, area.width, area.bottom() - y),
+    );
+    if key_y < area.bottom() {
+        home::shortcuts(frame, Rect::new(area.x, key_y, area.width, 1), state, theme);
     }
 }
 
@@ -2575,50 +2810,7 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState, theme: &
 
     if state.runs.is_empty() {
         state.transcript_max_scroll.set(0);
-        let lines = if !state.has_runnable_models() {
-            vec![
-                Line::styled("✦  Connect a runnable model", theme.heading()),
-                Line::raw(""),
-                Line::styled(
-                    if state.models.is_empty() {
-                        "No model is configured yet. Codypendent needs one verified model to start a run."
-                    } else {
-                        "Your saved models are not runnable yet. A key, endpoint, or supported adapter may be missing."
-                    },
-                    theme.secondary(),
-                ),
-                Line::styled(
-                    "Press Enter with an empty message to open guided setup.",
-                    theme.text(),
-                ),
-                Line::styled(
-                    "Setup validates the exact model before calling it ready.  / opens all commands.",
-                    theme.muted(),
-                ),
-            ]
-        } else {
-            vec![
-                Line::styled("✦  What should we build?", theme.heading()),
-                Line::raw(""),
-                Line::styled(
-                    "Describe a change, paste an error, or ask Codypendent to explore the codebase.",
-                    theme.secondary(),
-                ),
-                Line::styled(
-                    "Enter sends  ·  / opens commands  ·  F2 opens the workspace",
-                    theme.muted(),
-                ),
-            ]
-        };
-        let height = lines.len() as u16;
-        let side = if inner.width > 84 { 4 } else { 0 };
-        let hero = Rect {
-            x: inner.x + side,
-            y: inner.y + inner.height.saturating_sub(height) / 3,
-            width: inner.width.saturating_sub(side * 2),
-            height: height.min(inner.height),
-        };
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), hero);
+        render_welcome(frame, inner, state, theme);
         return;
     }
 
@@ -2640,6 +2832,7 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState, theme: &
         })
         .flatten();
     let view = TranscriptView {
+        layout: state.run_layout,
         theme,
         browsed,
         inner_width,
@@ -2647,6 +2840,22 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState, theme: &
     };
     let layout = measure_transcript(&state.runs, view, Some(&state.transcript_measure));
     let (content_rows, browsed_span) = (layout.content_rows, layout.browsed_span);
+    // Reserve space outside the scrollable text so the last line stays clear
+    // of the composer even while streaming. Short panes give up the top
+    // margin first. Short conversations keep their existing two-row inset.
+    let bottom = match inner.height {
+        0..=6 => 0,
+        7..=24 => 1,
+        _ => 2,
+    };
+    let height = inner.height - bottom;
+    let spare = height.saturating_sub(u16::try_from(content_rows).unwrap_or(u16::MAX));
+    let top = spare.clamp(u16::from(inner.height >= 10), 2);
+    let inner = Rect {
+        y: inner.y + top,
+        height: height - top,
+        ..inner
+    };
     let max_scroll = content_rows.saturating_sub(u32::from(inner.height));
     state.transcript_max_scroll.set(max_scroll);
     // Publish the pane the rich cache must be laid out for (markdown tables
@@ -2678,35 +2887,12 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState, theme: &
     // clamped at the point it becomes screen geometry, not here.
     offset = offset.min(max_scroll);
 
-    let (mut lines, r0, hits) =
+    let (lines, r0, hits) =
         build_transcript_window_placed(&state.runs, view, Some(&layout), offset, inner.height);
 
-    // A new conversation starts near the top of its reading canvas. Keeping
-    // hundreds of empty rows above the first exchange made the timeline feel
-    // detached from the project header and hid its message hierarchy.
-    // Overflowing transcripts still follow/scroll exactly as before.
-    let top_pad = if content_rows < u32::from(inner.height) {
-        // Screen geometry, so `u16`: this branch only runs when the whole
-        // transcript is shorter than the pane.
-        u16::try_from(u32::from(inner.height).saturating_sub(content_rows))
-            .unwrap_or(0)
-            .min(2)
-    } else {
-        0
-    };
-    if top_pad > 0 {
-        let mut padded = Vec::with_capacity(top_pad as usize + lines.len());
-        padded.resize(top_pad as usize, Line::raw(""));
-        padded.append(&mut lines);
-        lines = padded;
-    }
-
-    // Register only the VISIBLE fold-head hits `build_transcript_window` found
-    // (bounded by the viewport, never the whole history — virtualization
-    // preserved). One of `top_pad`/`r0` is always 0 (see their derivation
-    // above), so this formula exactly places a single-row fold head.
-    for (line_index, (run, entry)) in &hits {
-        let screen_y = inner.y as i32 + top_pad as i32 + *line_index as i32 - r0 as i32;
+    // The inset viewport is shared by the paragraph and its visible hit targets.
+    for (line_index, (run, entry), group) in &hits {
+        let screen_y = inner.y as i32 + *line_index as i32 - r0 as i32;
         if screen_y >= inner.y as i32 && screen_y < (inner.y + inner.height) as i32 {
             state.register_hit(
                 Rect {
@@ -2715,9 +2901,16 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState, theme: &
                     width: inner.width,
                     height: 1,
                 },
-                Action::ActivateFold {
-                    run: *run,
-                    entry: *entry,
+                if *group {
+                    Action::ActivateActivity {
+                        run: *run,
+                        entry: *entry,
+                    }
+                } else {
+                    Action::ActivateFold {
+                        run: *run,
+                        entry: *entry,
+                    }
                 },
             );
         }
@@ -2728,6 +2921,10 @@ fn render_conversation(frame: &mut Frame, area: Rect, state: &AppState, theme: &
     // selection/copy is never swallowed by an application-wide hit surface.
     let failure_actions = [
         ("Alt-R retry", Action::RetryFailedRun),
+        (
+            "Alt-Shift-R retry with selection",
+            Action::RetryFailedWithSelection,
+        ),
         ("Alt-A re-authenticate", Action::ReauthenticateFailedModel),
         ("Alt-M choose model", Action::ChooseFailureModel),
         ("diagnostics", Action::OpenIssues),
@@ -2867,38 +3064,39 @@ fn render_pending_prompts(frame: &mut Frame, area: Rect, state: &AppState, theme
 /// context-aware placeholder (start a run vs. queue a follow-up); with a draft,
 /// it shows the text and a cursor.
 fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    composer_at(frame, area, state, theme, None);
+}
+
+fn composer_at(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    placeholder: Option<&str>,
+) {
     let steering = state.selected_run_is_active();
+    frame.render_widget(
+        Block::default().style(Style::default().bg(theme.surface.panel)),
+        area,
+    );
     let area = area.inner(Margin {
         horizontal: if area.width >= 72 { 2 } else { 1 },
         vertical: 0,
     });
-    let block = Block::default()
-        .borders(Borders::TOP)
-        .title(Span::styled(
-            if steering {
-                " FOLLOW-UP · Enter queues "
-            } else {
-                " MESSAGE · Enter sends "
-            },
-            Style::default()
-                .fg(theme.focus.active)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .border_style(Style::default().fg(theme.surface.border))
-        .style(Style::default().bg(theme.surface.background));
-
+    let block = Block::default().padding(ratatui::widgets::Padding::vertical(1));
     let prompt_style = Style::default()
         .fg(theme.focus.active)
         .add_modifier(Modifier::BOLD);
     let lines: Vec<Line> = if state.composer.is_empty() {
-        let hint = if steering {
-            "Queue a follow-up while the agent works…"
-        } else {
-            "Ask Codypendent to build, fix, explain, or explore…"
+        let hint = match (steering, state.has_runnable_models(), area.width) {
+            (true, _, _) => "Queue a follow-up…",
+            (false, false, _) => "Start setup…",
+            (_, _, 37..) => "Describe a task or ask a question…",
+            _ => "Ask Codypendent…",
         };
         vec![Line::from(vec![
             Span::styled("❯ ", prompt_style),
-            Span::styled(hint, Style::default().fg(theme.text.muted)),
+            Span::styled(placeholder.unwrap_or(hint), theme.muted()),
         ])]
     } else {
         // A manual line break (`Alt+Enter`) or a multi-line paste puts a `\n`
@@ -2948,7 +3146,7 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
     // `composer_box_height`); this only matters once it's capped there. Rows
     // are counted with the same cell-wrap rule the pre-split below draws with,
     // so the count and the drawing cannot disagree.
-    let visible_rows = area.height.saturating_sub(1).max(1);
+    let visible_rows = block.inner(area).height.max(1);
     let inner_width = area.width.max(1);
     let mut rows: Vec<Line> = Vec::with_capacity(lines.len());
     let mut cursor_row = 0_u16;
@@ -3385,6 +3583,19 @@ fn entry_lines_with_model<'a>(
                 // are the fallback for an older daemon or an unclassified
                 // failure.
                 let action = error.as_ref().and_then(|error| error.user_action);
+                if let Some(message) = crate::state::verification_failure(reason, error.as_ref()) {
+                    let summary = if *expanded {
+                        message.as_str()
+                    } else {
+                        "Build verification failed"
+                    };
+                    out.push(head(format!("{marker} ✗ {summary}"), theme.status.error));
+                    out.push(Line::styled(
+                        "    Alt-R retry · Alt-Y copy",
+                        Style::default().fg(theme.focus.active),
+                    ));
+                    return;
+                }
                 if let Some(failure) = crate::state::acp_failure_summary(model, reason) {
                     out.push(head(
                         format!(
@@ -3404,7 +3615,7 @@ fn entry_lines_with_model<'a>(
                     };
                     out.push(Line::styled(
                         format!(
-                            "    Alt-R retry{auth} · Alt-M choose model · / diagnostics · Alt-D disable · Alt-Y copy"
+                            "    Alt-R retry{auth} · Alt-Shift-R retry with selection · Alt-M choose model · / diagnostics · Alt-D disable · Alt-Y copy"
                         ),
                         Style::default().fg(theme.focus.active),
                     ));
@@ -3425,7 +3636,7 @@ fn entry_lines_with_model<'a>(
                     };
                     out.push(Line::styled(
                         format!(
-                            "    Alt-R retry{auth} · Alt-M choose model · / diagnostics · Alt-D disable · Alt-Y copy"
+                            "    Alt-R retry{auth} · Alt-Shift-R retry with selection · Alt-M choose model · / diagnostics · Alt-D disable · Alt-Y copy"
                         ),
                         Style::default().fg(theme.focus.active),
                     ));
@@ -3623,14 +3834,13 @@ fn model_entry_lines<'a>(
     }
     let last = rows.len() - 1;
     for (i, l) in rows.into_iter().enumerate() {
-        let prefix = if i == 0 { "▌ " } else { "  " };
         if streaming_tail && i == last {
             out.push(Line::from(vec![
-                Span::styled(format!("{prefix}{l}"), text_style),
+                Span::styled(format!("{REPLY_INDENT}{l}"), text_style),
                 Span::styled("▋", Style::default().fg(theme.text.muted)),
             ]));
         } else {
-            out.push(Line::styled(format!("{prefix}{l}"), text_style));
+            out.push(Line::styled(format!("{REPLY_INDENT}{l}"), text_style));
         }
     }
 }
@@ -3714,7 +3924,7 @@ fn tool_card_lines<'a>(card: &'a ToolCard, theme: &Theme, selected: bool, out: &
     // The label (e.g. `services/main.py` for `workspace.read_file`, `cargo
     // test` for `shell.run`) renders as `{tool} · {label}` before the outcome
     // mark, dim/muted so the tool name stays the visual anchor — exactly the
-    // `⏺ codypendent · <model>` convention the turn header already uses.
+    // `codypendent · <model>` convention the turn header already uses.
     const LABEL_RENDER_MAX_CHARS: usize = 48;
     let mut head = vec![Span::styled(format!("{marker} ⏺ {name} "), head_style)];
     if let Some(label) = card.label.as_deref().filter(|l| !l.is_empty() && !acp) {
@@ -3814,10 +4024,27 @@ fn tool_card_lines<'a>(card: &'a ToolCard, theme: &Theme, selected: bool, out: &
             }
         }
         out.push(Line::styled(
-            "    Alt-Y copy card · Alt-Enter collapse",
+            "    Alt-Y copy · Alt-Q quote · Alt-P inspect · Alt-S stash · Alt-Enter collapse",
             Style::default().fg(theme.focus.active),
         ));
     }
+}
+
+fn diff_style(line: &str, theme: &Theme) -> Style {
+    let (color, bg) = if line.starts_with('+') && !line.starts_with("+++") {
+        (theme.diff.added, theme.diff.added_bg)
+    } else if line.starts_with('-') && !line.starts_with("---") {
+        (theme.diff.removed, theme.diff.removed_bg)
+    } else if line.starts_with("@@") || line.starts_with("diff --git") {
+        (theme.diff.header, Color::Reset)
+    } else {
+        (theme.diff.context, Color::Reset)
+    };
+    let mut style = Style::default().fg(color);
+    if bg != Color::Reset {
+        style = style.bg(bg);
+    }
+    style
 }
 
 fn patch_lines<'a>(
@@ -3882,19 +4109,7 @@ fn patch_lines<'a>(
             (review.start, review.end.saturating_sub(review.start))
         });
         for line in patch.preview.lines().skip(start).take(count) {
-            let (color, bg) = if line.starts_with('+') && !line.starts_with("+++") {
-                (theme.diff.added, theme.diff.added_bg)
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                (theme.diff.removed, theme.diff.removed_bg)
-            } else if line.starts_with("@@") || line.starts_with("diff --git") {
-                (theme.diff.header, Color::Reset)
-            } else {
-                (theme.diff.context, Color::Reset)
-            };
-            let mut style = Style::default().fg(color);
-            if bg != Color::Reset {
-                style = style.bg(bg);
-            }
+            let style = diff_style(line, theme);
             out.push(Line::styled(format!("    {line}"), style));
         }
         if patch.preview_truncated {
@@ -3937,7 +4152,7 @@ fn reasoning_lines<'a>(
     out.push(Line::styled(
         format!(
             "{marker} thinking: {} ({line_count} line{})",
-            first_non_empty_line(text),
+            first_non_empty_line(text).trim_matches('*'),
             if line_count == 1 { "" } else { "s" }
         ),
         head_style,
@@ -3980,18 +4195,48 @@ fn note_lines<'a>(
     } else {
         "note"
     };
-    if line_count <= NOTE_INLINE_LINE_THRESHOLD {
+    let marker = if expanded { "▾" } else { "▸" };
+    if let Some((reason, exported)) = activity::recovery_note(text) {
+        let status = if exported {
+            "diff saved"
+        } else {
+            "only copy · no patch saved"
+        };
+        let style = if exported || selected {
+            head_style
+        } else {
+            Style::default().fg(theme.status.warning)
+        };
+        out.push(Line::styled(
+            format!("{marker} Worktree kept · {reason} · {status} · recovery details"),
+            style,
+        ));
+    } else if let Some((model, tier)) = activity::subscription_receipt(text) {
+        out.push(Line::styled(
+            format!("{marker} Hosted Auto · {tier} · Routing details"),
+            head_style,
+        ));
+        if expanded {
+            out.push(Line::styled(
+                format!("  {}", agent_label(model)),
+                head_style,
+            ));
+        }
+    } else if text == "context carried from the conversation" {
+        out.push(Line::styled("  Continuing this conversation", head_style));
+        return;
+    } else if line_count <= NOTE_INLINE_LINE_THRESHOLD {
         out.push(Line::styled(format!("• {kind}: {text}"), head_style));
         return;
+    } else {
+        out.push(Line::styled(
+            format!(
+                "{marker} {kind}: {} ({line_count} lines)",
+                first_non_empty_line(text)
+            ),
+            head_style,
+        ));
     }
-    let marker = if expanded { "▾" } else { "▸" };
-    out.push(Line::styled(
-        format!(
-            "{marker} {kind}: {} ({line_count} lines)",
-            first_non_empty_line(text)
-        ),
-        head_style,
-    ));
     if expanded {
         for line in text.lines() {
             out.push(Line::styled(
@@ -4363,11 +4608,11 @@ fn render_status_line(frame: &mut Frame, area: Rect, state: &AppState, theme: &T
                 Span::styled("● ", Style::default().fg(theme.status.success)),
                 Span::styled("Ready", Style::default().fg(theme.text.secondary)),
             ],
-            vec![
-                Chip::new("Enter", "send", Action::InputSubmit),
-                Chip::new("Alt+Enter", "newline", Action::InputNewline),
-                Chip::new("/", "commands", Action::OpenPalette),
-            ],
+            if state.layout == LayoutMode::Chat && state.has_runnable_models() {
+                vec![Chip::new("Enter", "send", Action::InputSubmit)]
+            } else {
+                vec![Chip::new("/", "commands", Action::OpenPalette)]
+            },
         )
     };
 
@@ -4644,6 +4889,9 @@ fn render_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
         }
         Overlay::ModePicker { query, selected } => {
             render_mode_picker(frame, area, state, theme, query, *selected);
+        }
+        Overlay::RunLayoutPicker { query, selected } => {
+            layout_picker::render(frame, area, state, theme, query, *selected)
         }
         Overlay::ThemePicker { query, selected } => {
             render_theme_picker(frame, area, state, theme, query, *selected);
@@ -5868,8 +6116,13 @@ fn render_model_picker(
         } else {
             HOSTED_AUTO_LABEL
         };
-        let label = card.map_or(route_label, |card| card.id.0.as_str());
-        let provider = card.map_or("Hosted routing", |card| card.provider.as_str());
+        let (label, subtitle) = match card {
+            Some(card) => match card.picker_alias() {
+                Some(name) => (name, card.id.0.as_str()),
+                None => (card.id.0.as_str(), card.provider.as_str()),
+            },
+            None => (route_label, "Hosted routing"),
+        };
         let is_selected = row == selected;
         let is_current = card.is_some_and(|card| current == Some(&card.id));
         let (readiness, readiness_color) = match card.map(|card| &card.readiness) {
@@ -5896,12 +6149,12 @@ fn render_model_picker(
                 theme.selection_aware_text_style(is_selected, theme.text.primary),
             ),
         ]);
-        let provider_line = picker_sub_line(
-            format!("      {provider}"),
+        let subtitle_line = picker_sub_line(
+            format!("      {subtitle}"),
             list_area.width,
             theme.selection_aware_text_style(is_selected, theme.text.muted),
         );
-        let item = ListItem::new(vec![head, provider_line]);
+        let item = ListItem::new(vec![head, subtitle_line]);
         items.push(if is_selected {
             item.style(theme.selection_style())
         } else {
@@ -8736,9 +8989,144 @@ fn textwrap_summary(summary: &str) -> Vec<String> {
     lines
 }
 
-/// The command palette: a filter line over a searchable list of every command,
-/// so the growing feature set is reachable without a permanent pane or a
-/// single-key binding each. Colors are Theme tokens only (RULE 7).
+enum PaletteRow {
+    Group(&'static str),
+    Command(usize),
+}
+
+fn palette_rows(entries: &[&crate::palette::PaletteEntry], grouped: bool) -> Vec<PaletteRow> {
+    let mut rows = Vec::new();
+    let mut previous = None;
+    for (index, entry) in entries.iter().enumerate() {
+        if grouped && previous != Some(entry.group) {
+            rows.push(PaletteRow::Group(entry.group));
+            previous = Some(entry.group);
+        }
+        rows.push(PaletteRow::Command(index));
+    }
+    rows
+}
+
+fn palette_search(query: &str, count: usize, width: usize, theme: &Theme) -> Line<'static> {
+    let total = crate::palette::COMMANDS.len();
+    let count = if width >= 30 {
+        format!("{count} of {total} ")
+    } else {
+        String::new()
+    };
+    let mut line = Line::from(vec![
+        Span::styled("/ ", theme.key()),
+        modal_search_value(query, width.saturating_sub(count.len() + 3), theme),
+        Span::styled("▏", theme.key()),
+    ]);
+    line.push_span(" ".repeat(width.saturating_sub(line.width() + count.len())));
+    line.push_span(Span::styled(count, theme.secondary()));
+    line
+}
+
+fn palette_command(
+    entry: &crate::palette::PaletteEntry,
+    selected: bool,
+    width: usize,
+    theme: &Theme,
+) -> Line<'static> {
+    let key = match entry.key {
+        "—" => "",
+        key if key.width() + 12 <= width => key,
+        _ => "",
+    };
+    let title = truncate_display_width(entry.title, width.saturating_sub(key.width() + 4));
+    let (command, label) = title.split_once("  ").unwrap_or(("", title.as_str()));
+    let style = |color| theme.selection_aware_text_style(selected, color);
+    let mut line = Line::from(Span::styled(
+        if selected { "▎ " } else { "  " },
+        style(theme.focus.active),
+    ));
+    if !command.is_empty() {
+        line.push_span(Span::styled(
+            format!("{command}  "),
+            style(theme.agent.tool),
+        ));
+    }
+    line.push_span(Span::styled(label.to_owned(), style(theme.text.primary)));
+    line.push_span(" ".repeat(width.saturating_sub(line.width() + key.width() + 1)));
+    line.push_span(Span::styled(key, style(theme.syntax.literal)));
+    line
+}
+
+fn palette_hint(width: u16, theme: &Theme) -> Line<'static> {
+    let mut line = Line::from(vec![
+        Span::styled("↑↓", theme.key()),
+        Span::styled("  Enter", theme.key()),
+        Span::styled(" run", theme.secondary()),
+        Span::styled("  Esc", theme.key()),
+    ]);
+    if width >= 30 {
+        line.push_span(Span::styled(" close", theme.secondary()));
+    }
+    if width >= 50 {
+        line.push_span(Span::styled("    click a row", theme.muted()));
+    }
+    line
+}
+
+fn palette_detail(frame: &mut Frame, area: Rect, text: &str, theme: &Theme) {
+    let width = usize::from(area.width);
+    let height = usize::from(area.height);
+    if height == 0 {
+        return;
+    }
+    let mut lines = wrap_display_width(text, width);
+    if lines.len() > height {
+        let tail = lines.split_off(height - 1).join(" ");
+        lines.push(truncate_display_width(&tail, width));
+    }
+    let lines: Vec<_> = lines.into_iter().map(Line::raw).collect();
+    frame.render_widget(Paragraph::new(lines).style(theme.secondary()), area);
+}
+
+fn palette_regions(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    row_count: usize,
+) -> [Rect; 4] {
+    let height = u16::try_from(row_count.clamp(3, 14)).unwrap_or(14) + 8;
+    let mut rect = centered_modal(area, 74, height);
+    if area.width < 28 {
+        rect.x = area.x;
+        rect.width = area.width;
+    }
+    let backdrop =
+        Rect::new(area.x, rect.y, area.width, rect.height.saturating_add(1)).intersection(area);
+    frame.render_widget(Clear, backdrop);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(theme.surface.background)),
+        backdrop,
+    );
+    let inner = modal_surface(frame, rect, "Command palette", state, theme).inner(Margin {
+        horizontal: u16::from(rect.width > 24),
+        vertical: 0,
+    });
+    let spacing = u16::from(inner.height >= 9);
+    let detail_height = match (inner.width, inner.height) {
+        (_, 0..=8) => 1,
+        (0..=44, _) => 3,
+        _ => 2,
+    };
+    let [search, _, list, _, detail, hint] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(spacing),
+        Constraint::Min(1),
+        Constraint::Length(spacing),
+        Constraint::Length(detail_height),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    [search, list, detail, hint]
+}
+
 fn render_palette(
     frame: &mut Frame,
     area: Rect,
@@ -8748,233 +9136,50 @@ fn render_palette(
     selected: usize,
 ) {
     let matches = crate::palette::filtered(query);
-    // Long command identities and descriptions are useful discovery content,
-    // not decorative copy. Use the available wide terminal rather than
-    // truncating them inside the old 112-column cap.
-    let rect = centered_modal(area, 148, 34);
-    let inner = modal_surface(frame, rect, "Command palette", state, theme);
-
-    let rows = modal_rows(inner, 1, 2);
-    render_modal_search(frame, rows[0], query, theme);
-
-    // The filtered command list: name / description / shortcut columns,
-    // grouped into contiguous sections (a dim label row per group) when the
-    // query is empty — filtering flattens the groups away since matches can
-    // straddle them.
-    let results_block = modal_panel(
-        format!(
-            "Commands  ·  {} of {} results",
-            matches.len(),
-            crate::palette::COMMANDS.len()
-        ),
-        theme,
+    let rows = palette_rows(&matches, query.trim().is_empty());
+    let [search, list, detail, hint] = palette_regions(frame, area, state, theme, rows.len());
+    let width = usize::from(list.width);
+    frame.render_widget(
+        Paragraph::new(palette_search(query, matches.len(), width, theme))
+            .style(theme.panel_style()),
+        search,
     );
-    let list_area = results_block.inner(rows[1]);
-    frame.render_widget(results_block, rows[1]);
-    let inner_w = list_area.width as usize;
-    // Below 68 columns the former three fixed columns collided: a long title
-    // occupied the same cells as its description and shortcut. Compact rows
-    // deliberately use two physical lines—identity+shortcut, then description.
-    // This preserves all three semantics instead of hiding whichever happens
-    // to fall off the right edge.
-    if inner_w < 68 {
-        const ROW_LINES: usize = 2;
-        let visible_rows = (usize::from(list_area.height) / ROW_LINES).max(1);
-        let first = first_visible_row(selected, matches.len(), visible_rows);
-        let last = (first + visible_rows).min(matches.len());
-        let mut items = Vec::new();
-        if matches.is_empty() {
-            items.push(ListItem::new(Line::styled(
-                "  no matching command",
-                Style::default().fg(theme.text.muted),
-            )));
-        }
-        for (command_index, entry) in matches.iter().enumerate().skip(first).take(visible_rows) {
-            let is_selected = command_index == selected;
-            let shortcut = if entry.key == "—" { "" } else { entry.key };
-            let shortcut_w = UnicodeWidthStr::width(shortcut);
-            let title_budget = inner_w.saturating_sub(3 + shortcut_w).max(1);
-            let title = truncate_display_width(entry.title, title_budget);
-            let occupied = 2 + UnicodeWidthStr::width(title.as_str()) + shortcut_w;
-            let gap = inner_w.saturating_sub(occupied).max(1);
-            let head = Line::from(vec![
-                Span::styled(
-                    if is_selected { "▎ " } else { "  " },
-                    theme.selection_aware_text_style(is_selected, theme.focus.active),
-                ),
-                Span::styled(
-                    title,
-                    theme.selection_aware_text_style(is_selected, theme.text.primary),
-                ),
-                Span::styled(
-                    " ".repeat(gap),
-                    theme.selection_aware_text_style(is_selected, theme.text.primary),
-                ),
-                Span::styled(
-                    shortcut.to_owned(),
-                    theme.selection_aware_text_style(is_selected, theme.status.info),
-                ),
-            ]);
-            let detail = Line::styled(
-                format!(
-                    "  {}",
-                    truncate_display_width(entry.description, inner_w.saturating_sub(2))
-                ),
-                theme.selection_aware_text_style(is_selected, theme.text.muted),
-            );
-            let item = ListItem::new(vec![head, detail]);
-            items.push(if is_selected {
-                item.style(theme.selection_style())
-            } else {
-                item
-            });
-        }
+    frame.render_widget(
+        Paragraph::new(palette_hint(hint.width, theme)).centered(),
+        hint,
+    );
+    let selected = selected.min(matches.len().saturating_sub(1));
+    let Some(current) = matches.get(selected) else {
         frame.render_widget(
-            List::new(items).style(Style::default().bg(theme.surface.panel)),
-            list_area,
+            Paragraph::new("No matches").style(theme.muted()).centered(),
+            list,
         );
-        frame.render_widget(
-            Paragraph::new(Line::styled(
-                "↑/↓ · Enter run · Esc close · click",
-                Style::default().fg(theme.text.muted),
-            ))
-            .alignment(Alignment::Center),
-            rows[2],
-        );
-        for (screen_row, command_index) in (first..last).enumerate() {
-            if let Some(hit) = visible_row_hit(list_area, screen_row, ROW_LINES as u16) {
-                state.register_hit(hit, Action::ActivateRow(command_index));
-            }
-        }
         return;
-    }
-
-    let key_w = matches
+    };
+    palette_detail(frame, detail, current.description, theme);
+    let active = rows
         .iter()
-        .filter(|entry| entry.key != "—")
-        .map(|entry| UnicodeWidthStr::width(entry.key))
-        .max()
-        .unwrap_or(0)
-        .clamp(3, 10);
-    let title_w = matches
-        .iter()
-        .map(|entry| UnicodeWidthStr::width(entry.title))
-        .max()
-        .unwrap_or(12)
-        .clamp(12, 38)
-        .min(inner_w.saturating_sub(key_w + 8));
-    // marker(2) + title + space + description(fill) + key
-    let desc_w = inner_w.saturating_sub(2 + title_w + 1 + key_w).max(1);
-    let show_groups = query.trim().is_empty();
-
-    // Build the actual visual rows first. Group headings consume terminal rows,
-    // so they must participate in the window calculation; counting commands
-    // alone lets the selection walk below the viewport on an 80x24 terminal.
-    enum PaletteVisualRow<'a> {
-        Group(&'a str),
-        Command(usize, &'a crate::palette::PaletteEntry),
-    }
-
-    let mut visual_rows = Vec::with_capacity(matches.len() + 4);
-    let mut last_group: Option<&str> = None;
-    for (idx, entry) in matches.iter().enumerate() {
-        if show_groups && last_group != Some(entry.group) {
-            visual_rows.push(PaletteVisualRow::Group(entry.group));
-            last_group = Some(entry.group);
-        }
-        visual_rows.push(PaletteVisualRow::Command(idx, entry));
-    }
-    let selected_visual = visual_rows
-        .iter()
-        .position(|row| matches!(row, PaletteVisualRow::Command(idx, _) if *idx == selected))
-        .unwrap_or(0);
-    let visible_rows = (list_area.height as usize).max(1);
-    let first = first_visible_row(selected_visual, visual_rows.len(), visible_rows);
-    let last = (first + visible_rows).min(visual_rows.len());
-
-    let mut items: Vec<ListItem> = Vec::new();
-    if matches.is_empty() {
-        items.push(ListItem::new(Line::styled(
-            "  no matching command",
-            Style::default().fg(theme.text.muted),
-        )));
-    }
-    for row in &visual_rows[first..last] {
-        match row {
-            PaletteVisualRow::Group(group) => items.push(ListItem::new(Line::styled(
-                format!("  {group}"),
-                Style::default()
-                    .fg(theme.text.muted)
-                    .add_modifier(Modifier::BOLD),
-            ))),
-            PaletteVisualRow::Command(idx, entry) => {
-                let is_selected = *idx == selected;
-                let marker = if is_selected { "▎ " } else { "  " };
-                // Unbound commands (`key == "—"`) show nothing in the shortcut
-                // column — never a fake `[—]` marker.
-                let key = if entry.key == "—" {
-                    " ".repeat(key_w)
-                } else {
-                    format!(
-                        "{}{}",
-                        " ".repeat(key_w.saturating_sub(UnicodeWidthStr::width(entry.key))),
-                        entry.key
-                    )
-                };
-                let title = truncate_display_width(entry.title, title_w);
-                let title_pad = title_w.saturating_sub(UnicodeWidthStr::width(title.as_str()));
-                let description = truncate_display_width(entry.description, desc_w);
-                let description_pad =
-                    desc_w.saturating_sub(UnicodeWidthStr::width(description.as_str()));
-                let head = Line::from(vec![
-                    Span::styled(
-                        marker,
-                        theme.selection_aware_text_style(is_selected, theme.focus.active),
-                    ),
-                    Span::styled(
-                        format!("{title}{}", " ".repeat(title_pad)),
-                        theme.selection_aware_text_style(is_selected, theme.text.primary),
-                    ),
-                    Span::styled(
-                        " ",
-                        theme.selection_aware_text_style(is_selected, theme.text.primary),
-                    ),
-                    Span::styled(
-                        format!("{description}{}", " ".repeat(description_pad)),
-                        theme.selection_aware_text_style(is_selected, theme.text.muted),
-                    ),
-                    Span::styled(
-                        key,
-                        theme.selection_aware_text_style(is_selected, theme.status.info),
-                    ),
-                ]);
-                let item = ListItem::new(head);
-                items.push(if is_selected {
-                    item.style(theme.selection_style())
-                } else {
-                    item
-                });
+        .position(|row| matches!(row, PaletteRow::Command(i) if *i == selected))
+        .unwrap_or_default();
+    let first = first_visible_row(active, rows.len(), usize::from(list.height));
+    for (row, target) in rows[first..].iter().zip(list.rows()) {
+        match *row {
+            PaletteRow::Group(group) => {
+                frame.render_widget(
+                    Paragraph::new(format!("  {group}")).style(theme.key()),
+                    target,
+                );
             }
-        }
-    }
-    frame.render_widget(
-        List::new(items).style(Style::default().bg(theme.surface.panel)),
-        list_area,
-    );
-    frame.render_widget(
-        Paragraph::new(Line::styled(
-            "↑/↓ select  ·  Enter run  ·  Esc close  ·  click a row",
-            Style::default().fg(theme.text.muted),
-        ))
-        .alignment(Alignment::Center),
-        rows[2],
-    );
-
-    // Register only the command rows in the exact visual slice rendered above.
-    for (screen_row, row) in visual_rows[first..last].iter().enumerate() {
-        if let PaletteVisualRow::Command(command_index, _) = row {
-            if let Some(hit) = visible_row_hit(list_area, screen_row, 1) {
-                state.register_hit(hit, Action::ActivateRow(*command_index));
+            PaletteRow::Command(index) => {
+                let focused = selected == index;
+                let line = palette_command(matches[index], focused, width, theme);
+                let style = if focused {
+                    theme.selection_style()
+                } else {
+                    theme.overlay_style()
+                };
+                frame.render_widget(Paragraph::new(line).style(style), target);
+                state.register_hit(target, Action::ActivateRow(index));
             }
         }
     }
@@ -12481,6 +12686,7 @@ fn first_non_empty_line(text: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    mod run_views;
     use super::*;
     use crate::action::Action;
     use crate::reduce::reduce;
@@ -12703,11 +12909,18 @@ mod tests {
     /// is browsed, tick 0.
     fn test_view<'t>(theme: &'t Theme, inner_width: u16) -> TranscriptView<'t> {
         TranscriptView {
+            layout: RunLayout::default(),
             theme,
             browsed: None,
             inner_width,
             tick: 0,
         }
+    }
+
+    // A Workbench sidebar can repeat off-screen tool names. Check the actual
+    // conversation pane when asserting scrolling, alignment or whitespace.
+    fn transcript_column(line: &str) -> &str {
+        line.split_once('│').map_or(line, |(left, _)| left)
     }
 
     fn render_to_string(state: &AppState, w: u16, h: u16) -> String {
@@ -13047,7 +13260,7 @@ mod tests {
         let text = render_to_string(&state, 80, 30);
         assert!(text.contains("Connect a runnable model"), "{text}");
         assert!(text.contains("saved models are not runnable"), "{text}");
-        assert!(text.contains("Press Enter with an empty message"), "{text}");
+        assert!(text.contains("Enter guided setup"), "{text}");
     }
 
     fn council_model(id: &str, provider: &str) -> ModelCard {
@@ -13579,7 +13792,8 @@ mod tests {
 
     #[test]
     fn wide_conversation_uses_a_centered_reading_measure() {
-        let state = running_build_state();
+        let mut state = running_build_state();
+        state.run_layout = RunLayout::Focus;
         let wide = render_to_string(&state, 160, 40);
         let wide_user = wide
             .lines()
@@ -13621,18 +13835,36 @@ mod tests {
     }
 
     #[test]
-    fn splash_shows_wordmark_tagline_version_and_stage() {
+    fn splash_shows_terminal_cat_wordmark_and_stage() {
         let text = render_splash_to_string(0, "connecting…", &[], false, 100, 30);
-        assert!(text.contains("███"), "block wordmark missing:\n{text}");
-        assert!(
-            text.contains("Many agents. One shared workspace"),
-            "tagline missing:\n{text}"
-        );
-        assert!(
-            text.contains(&format!("v{}", codypendent_protocol::BUILD_ID)),
-            "version missing:\n{text}"
-        );
-        assert!(text.contains("connecting…"), "stage missing:\n{text}");
+        for part in [
+            "█▄        ▄█",
+            "███▀ ▄██▀▀▀▀▀███",
+            "█▄▄▀ ▀▄▄▄",
+            "connecting…",
+        ] {
+            assert!(text.contains(part), "{part} missing:\n{text}");
+        }
+        assert!(!text.contains(codypendent_protocol::BUILD_ID));
+        assert!(!text.contains("ENTER"));
+    }
+
+    #[test]
+    fn splash_uses_the_active_theme_for_the_cat_and_keycap() {
+        for theme in [Theme::dark(), Theme::light(), Theme::ansi256()] {
+            let mut terminal = Terminal::new(TestBackend::new(86, 18)).expect("terminal");
+            terminal
+                .draw(|f| render_splash(f, 0, "Ready", &[], true, false, &theme))
+                .expect("draw");
+            let cells = terminal.backend().buffer().content();
+            let cell = |symbol| cells.iter().find(|cell| cell.symbol() == symbol).unwrap();
+            assert_eq!(cell("█").fg, theme.focus.active);
+            assert_eq!(cell("█").bg, theme.focus.active);
+            assert!(cells
+                .iter()
+                .any(|cell| cell.symbol() == "▄" && cell.fg == theme.text.heading));
+            assert_eq!(cell("E").bg, theme.focus.active);
+        }
     }
 
     #[test]
@@ -13651,51 +13883,35 @@ mod tests {
     }
 
     #[test]
-    fn splash_falls_back_to_plain_name_on_narrow_terminals() {
-        let text = render_splash_to_string(0, "loading workspace…", &[], false, 50, 24);
-        assert!(text.contains("codypendent"), "plain name missing:\n{text}");
-        assert!(
-            !text.contains("███"),
-            "block wordmark should drop at 50 cols:\n{text}"
-        );
-        assert!(
-            text.contains("loading workspace…"),
-            "stage missing:\n{text}"
-        );
+    fn splash_keeps_the_cat_and_action_in_a_narrow_pane() {
+        let text = render_splash_to_string(0, "Stereo is ready", &[], true, 26, 12);
+        for part in [
+            "█▄        ▄█",
+            "Codypendent",
+            "Stereo is ready",
+            "ENTER",
+            "open workspace",
+        ] {
+            assert!(text.contains(part), "{part} missing:\n{text}");
+        }
     }
 
     #[test]
-    fn splash_drops_tagline_and_version_on_short_terminals() {
+    fn splash_sheds_the_mark_on_short_terminals() {
         let text = render_splash_to_string(0, "starting daemon…", &[], false, 100, 6);
-        assert!(text.contains("codypendent"), "plain name missing:\n{text}");
-        assert!(text.contains("starting daemon…"), "stage missing:\n{text}");
-        assert!(
-            !text.contains("Many agents. One shared workspace"),
-            "tagline should drop at 6 rows:\n{text}"
-        );
+        assert!(text.contains("Codypendent"));
+        assert!(text.contains("starting daemon…"));
+        assert!(!text.contains("█▄        ▄█"));
     }
 
     #[test]
-    fn ready_splash_requires_enter_and_shows_first_run_shortcuts() {
-        let text = render_splash_to_string(4, "codypendent is ready", &[], true, 100, 30);
-        assert!(text.contains("✓"), "ready mark missing:\n{text}");
-        assert!(
-            text.contains("codypendent is ready"),
-            "ready state missing:\n{text}"
-        );
-        assert!(text.contains("ENTER"), "Enter keycap missing:\n{text}");
-        assert!(
-            text.contains("open workspace"),
-            "call to action missing:\n{text}"
-        );
-        assert!(
-            text.contains("F2 workspace"),
-            "shortcut help missing:\n{text}"
-        );
-        assert!(
-            !text.contains('⠼'),
-            "ready state must not look busy:\n{text}"
-        );
+    fn ready_splash_shows_the_workspace_and_enter_prompt() {
+        let text = render_splash_to_string(4, "Stereo is ready", &[], true, 100, 30);
+        for part in ["✓", "Stereo is ready", "ENTER", "open workspace"] {
+            assert!(text.contains(part), "{part} missing:\n{text}");
+        }
+        assert!(!text.contains('⠼'));
+        assert!(!text.contains("F2 workspace"));
     }
 
     #[test]
@@ -14280,7 +14496,7 @@ mod tests {
     /// Task 3 (codex chat shell): a successful run's reply already ended the
     /// turn as streamed model prose, so the `Completed` cell must render
     /// nothing — no second/third echo of the same reply — and the turn's
-    /// first agent cell gets a `⏺ codypendent` header.
+    /// first agent cell gets a `codypendent` header.
     #[test]
     fn a_completed_success_shows_the_reply_once_no_echo() {
         let mut s = AppState::new();
@@ -14319,13 +14535,86 @@ mod tests {
         );
         assert!(!out.contains("run completed"), "no completed echo:\n{out}");
         assert!(
-            out.contains("⏺ codypendent"),
+            out.contains("  codypendent"),
             "assistant header shown before the reply:\n{out}"
         );
     }
 
+    #[test]
+    fn build_verification_failure_is_distinct_from_provider_failure() {
+        let detail = "A check timed out. token=private-test-value";
+        for (reason, error) in [
+            (
+                detail.to_owned(),
+                Some(codypendent_protocol::CodypendentError::new(
+                    "run.verification-failed",
+                    detail,
+                    false,
+                )),
+            ),
+            (format!("Build verification failed. {detail}"), None),
+        ] {
+            let mut s = AppState::new();
+            let run_id = RunId::new();
+            reduce(
+                &mut s,
+                system_ev(EventBody::RunStarted {
+                    run_id,
+                    objective: "run the tests".to_owned(),
+                    mode: AgentMode::Build,
+                }),
+            );
+            s.runs[0].model = Some(codypendent_protocol::ModelId(
+                "acp/claude-acp#sonnet".into(),
+            ));
+            reduce(
+                &mut s,
+                system_ev(EventBody::RunCompleted {
+                    run_id,
+                    disposition: RunDisposition::Failed { reason, error },
+                    chronicle: filler_chronicle(),
+                }),
+            );
+            let collapsed = render_to_string(&s, 140, 24);
+            assert!(
+                collapsed.contains("Build verification failed"),
+                "{collapsed}"
+            );
+            assert!(!collapsed.contains("connection failed"), "{collapsed}");
+            let entry = s.runs[0].transcript.len() - 1;
+            reduce(&mut s, Action::ActivateFold { run: 0, entry });
+            reduce(&mut s, Action::CopyFocusedCard);
+            let copied = s
+                .drain_outbox()
+                .into_iter()
+                .find_map(|intent| match intent {
+                    crate::action::Intent::CopyText { text } => Some(text),
+                    _ => None,
+                })
+                .expect("copy the verification card");
+            for text in [
+                render_to_string(&s, 140, 24),
+                crate::accessible_snapshot(&s),
+                copied,
+            ] {
+                assert!(
+                    text.contains("Build verification failed. A check timed out."),
+                    "{text}"
+                );
+                for misleading in [
+                    "connection failed",
+                    "could not reach the provider",
+                    "ACP failure",
+                    "private-test-value",
+                ] {
+                    assert!(!text.contains(misleading), "{text}");
+                }
+            }
+        }
+    }
+
     /// A run that fails before producing any prose has no `Model`/`Tool`/
-    /// `Patch` cell — so it must not render a lone `⏺ codypendent` header
+    /// `Patch` cell — so it must not render a lone `codypendent` header
     /// with nothing under it. It shows its failure reason, tersely (no
     /// leftover "run failed:" verbiage from the old always-visible echo).
     #[test]
@@ -14361,7 +14650,7 @@ mod tests {
             "terse reason, not the old verbose echo:\n{out}"
         );
         assert!(
-            !out.contains("⏺ codypendent"),
+            !out.contains("  codypendent"),
             "no agent cell ever ran, so no lone header:\n{out}"
         );
     }
@@ -14540,7 +14829,7 @@ mod tests {
         );
         let out = render_to_string(&s, 80, 20);
         assert_eq!(
-            out.matches("⏺ codypendent").count(),
+            out.matches("  codypendent").count(),
             1,
             "header appears exactly once for the whole turn:\n{out}"
         );
@@ -14707,7 +14996,7 @@ mod tests {
             "the second (live) run's turn must also be visible:\n{out}"
         );
         assert_eq!(
-            out.matches("⏺ codypendent").count(),
+            out.matches("  codypendent").count(),
             2,
             "each turn gets its own assistant header:\n{out}"
         );
@@ -14980,7 +15269,7 @@ mod tests {
         reduce(&mut state, Action::Help);
         let text = render_to_string(&state, 110, 34);
         assert!(text.contains("Help"));
-        assert!(text.contains("command palette"));
+        assert!(text.contains("/ or Ctrl-P") && text.contains("search commands"));
         state.help_query = "detach".to_owned();
         let filtered = render_to_string(&state, 110, 34);
         assert!(
@@ -15159,6 +15448,108 @@ mod tests {
     }
 
     #[test]
+    fn welcome_ignores_installed_and_finished_workflows_but_reports_live_agents() {
+        let mut state = AppState::new();
+        state.workflow = vec![telemetry_agent("not started"), telemetry_agent("completed")];
+        let idle = render_to_string(&state, 90, 24);
+        assert!(
+            !idle.contains("model none") && !idle.contains("ctx "),
+            "{idle}"
+        );
+        state
+            .workflow
+            .extend([telemetry_agent("preparing"), telemetry_agent("queued")]);
+        assert!(render_to_string(&state, 90, 24).contains("agents 1+1"));
+    }
+
+    #[test]
+    fn welcome_palette_shadow_does_not_cut_the_footer_in_half() {
+        let mut state = AppState::new();
+        state.runnable_models.push(ModelId("ready".to_owned()));
+        reduce(&mut state, Action::OpenPalette);
+        for width in [44, 84, 120] {
+            let text = render_to_string(&state, width, 26);
+            let mut rows = text.lines().skip_while(|line| !line.contains('╰'));
+            assert!(rows.next().is_some());
+            assert_eq!(rows.next().unwrap().trim(), "", "{text}");
+        }
+    }
+
+    #[test]
+    fn welcome_controls_match_live_model_and_session() {
+        let mut state = AppState::new();
+        state.runnable_models.push(ModelId("ready".to_owned()));
+        state.pending_model = Some(ModelId("chosen".to_owned()));
+        for width in [40, 48, 80, 132] {
+            let text = render_to_string(&state, width, 24);
+            for (label, action) in [
+                ("chosen", Action::OpenModelPicker),
+                (mode_label(state.default_mode), Action::OpenModePicker),
+                ("/resume", Action::OpenSessionPicker),
+            ] {
+                let (row, line) = text
+                    .lines()
+                    .enumerate()
+                    .find(|(_, line)| line.contains(label))
+                    .unwrap();
+                let column = UnicodeWidthStr::width(&line[..line.find(label).unwrap()]) as u16;
+                assert_eq!(click_at(&state, column, row as u16), Some(action));
+            }
+        }
+    }
+
+    #[test]
+    fn welcome_targets_match_their_labels_and_yield_to_a_draft() {
+        let mut state = AppState::new();
+        state.runnable_models.push(ModelId("ready".to_owned()));
+        for width in [40, 48, 80, 121] {
+            let text = render_to_string(&state, width, 24);
+            assert!(text.contains("What should we build?"), "{text}");
+            for label in [
+                "model none",
+                "ctx ",
+                "agents 0+0",
+                "via —",
+                "health:ok",
+                "MESSAGE",
+            ] {
+                assert!(!text.contains(label), "{text}");
+            }
+            let (row, line) = text
+                .lines()
+                .enumerate()
+                .find(|(_, line)| line.contains("/ Commands"))
+                .unwrap();
+            for (label, action) in [
+                ("/ Commands", Action::OpenPalette),
+                ("@ Files", Action::InputChar('@')),
+                ("F2 Workspace", Action::ToggleLayout),
+            ] {
+                if width == 40 && label == "F2 Workspace" && !line.contains(label) {
+                    continue;
+                }
+                let start = line
+                    .find(label)
+                    .unwrap_or_else(|| panic!("{label} missing: {text}"));
+                let column = UnicodeWidthStr::width(&line[..start]) as u16;
+                assert_eq!(click_at(&state, column, row as u16), Some(action.clone()));
+                assert_eq!(
+                    click_at(&state, column + label.len() as u16 - 1, row as u16),
+                    Some(action)
+                );
+            }
+        }
+        state.composer = "draft".to_owned();
+        let text = render_to_string(&state, 48, 24);
+        assert!(text.contains("draft") && !text.contains("What should we build?"));
+        assert!(!state
+            .hit_map
+            .borrow()
+            .iter()
+            .any(|(_, a)| matches!(a, Action::InputChar('@'))));
+    }
+
+    #[test]
     fn renders_empty_state_without_panicking() {
         let state = AppState::new();
         let text = render_to_string(&state, 80, 24);
@@ -15185,7 +15576,7 @@ mod tests {
         // The persistent composer + its follow-up placeholder (the run is live).
         assert!(text.contains("❯"), "composer prompt:\n{text}");
         assert!(
-            text.contains("Queue a follow-up while the agent works"),
+            text.contains("Queue a follow-up"),
             "follow-up placeholder:\n{text}"
         );
         assert!(text.contains("Running"), "context footer:\n{text}");
@@ -15293,7 +15684,7 @@ mod tests {
             telemetry_row.contains("model gpt-5.1-codex")
                 && telemetry_row.contains("ctx ")
                 && telemetry_row.contains("42/58%")
-                && telemetry_row.contains("agents 0+0"),
+                && !telemetry_row.contains("agents 0+0"),
             "durable telemetry should occupy the final row:\n{telemetry_row:?}"
         );
 
@@ -15494,7 +15885,6 @@ mod tests {
             "cost $12.34",
             "permissions full access",
             "branch/worktree codex/status-strip",
-            "Shift-drag copy",
             "health connected",
         ] {
             assert!(strip.contains(field), "missing {field:?}: {strip}");
@@ -15507,12 +15897,12 @@ mod tests {
     }
 
     #[test]
-    fn composer_has_three_text_rows_and_explicit_send_and_queue_semantics() {
+    fn composer_uses_a_single_padded_line_and_keeps_queue_actions() {
         let idle = AppState::new();
         for width in [40, 60, 80, 120] {
-            assert_eq!(composer_box_height("", width), 4);
+            assert_eq!(composer_box_height("", width), 3);
             let text = render_to_string(&idle, width, 18);
-            assert!(text.contains("MESSAGE · Enter sends"), "{width}:\n{text}");
+            assert!(text.contains("❯ Start setup…"), "{width}:\n{text}");
         }
 
         let mut live = running_build_state();
@@ -15522,10 +15912,7 @@ mod tests {
             let height = composer_box_height(&live.composer, width);
             assert!((4..=COMPOSER_MAX_HEIGHT).contains(&height));
             let text = render_to_string(&live, width, 24);
-            assert!(
-                text.contains("FOLLOW-UP · Enter queues"),
-                "{width}:\n{text}"
-            );
+            assert!(text.contains("Follow-up draft ready"), "{width}:\n{text}");
             if width >= 80 {
                 assert!(text.contains("queue message"), "{width}:\n{text}");
                 assert!(text.contains("interrupt"), "{width}:\n{text}");
@@ -15967,7 +16354,7 @@ mod tests {
     }
 
     #[test]
-    fn command_palette_aligns_columns_groups_and_drops_the_dash() {
+    fn command_palette_groups_unfiltered_commands_and_drops_the_dash() {
         let mut state = running_build_state();
         reduce(&mut state, Action::OpenPalette);
         let all = render_to_string(&state, 120, 40);
@@ -15981,7 +16368,6 @@ mod tests {
         );
         // The confusing unbound-key marker is gone.
         assert!(!all.contains("[—]"), "no [—] marker:\n{all}");
-        // The header hint invites clicking.
         assert!(all.contains("click a row"), "click hint:\n{all}");
 
         // Filtering hides the group labels.
@@ -16004,14 +16390,32 @@ mod tests {
         assert!(all.contains("Command palette"), "title missing:\n{all}");
         // Unfiltered, it lists commands with their key hints.
         assert!(all.contains("New run"), "command missing:\n{all}");
-        assert!(all.contains("Docs Studio"), "command missing:\n{all}");
+        assert!(all.contains("Type to filter…"), "{all}");
+        assert!(!all.contains("╭ Search "), "{all}");
+        assert!(!all.contains("╭ Commands "), "{all}");
         assert!(!all.contains("[—]"), "no dash marker:\n{all}");
+
+        let docs = crate::palette::COMMANDS
+            .iter()
+            .position(|entry| entry.title.contains("Docs Studio"))
+            .unwrap();
+        for _ in 0..docs {
+            reduce(&mut state, Action::SelectNext);
+        }
+        let scrolled = render_to_string(&state, 120, 40);
+        assert!(scrolled.contains("▎ /docs  Docs Studio"), "{scrolled}");
 
         // Typing filters the list down.
         for c in "docs".chars() {
             reduce(&mut state, Action::InputChar(c));
         }
         let filtered = render_to_string(&state, 120, 40);
+        let count = crate::palette::filtered("docs").len();
+        let total = crate::palette::COMMANDS.len();
+        assert!(
+            filtered.contains(&format!("{count} of {total}")),
+            "{filtered}"
+        );
         assert!(
             filtered.contains("Docs Studio"),
             "match missing:\n{filtered}"
@@ -16027,6 +16431,16 @@ mod tests {
         for width in [40, 60, 80, 120] {
             let mut state = running_build_state();
             reduce(&mut state, Action::OpenPalette);
+            let first = render_to_string(&state, width, 40);
+            assert!(first.contains("review routine"), "{first}");
+            assert!(!first.contains("review persistent"), "{first}");
+            let index = crate::palette::COMMANDS
+                .iter()
+                .position(|entry| entry.title == "Setup & diagnostics")
+                .unwrap();
+            for _ in 0..index {
+                reduce(&mut state, Action::SelectNext);
+            }
             let text = render_to_string(&state, width, 40);
             assert!(
                 text.contains("Command palette"),
@@ -16048,17 +16462,19 @@ mod tests {
             let hits = state.hit_map.borrow();
             let (rect, _) = hits
                 .iter()
-                .find(|(_, action)| action == &Action::ActivateRow(0))
+                .find(|(_, action)| action == &Action::ActivateRow(index))
                 .unwrap_or_else(|| panic!("selected command needs a hit target at {width}"));
             assert!(
                 rect.right() <= width,
                 "hit target overran {width}: {rect:?}"
             );
-            assert_eq!(
-                rect.height,
-                if width < 80 { 2 } else { 1 },
-                "compact command rows must expose their full two-line target"
-            );
+            assert_eq!(rect.height, 1);
+            for x in [rect.x, rect.right() - 1] {
+                assert_eq!(
+                    crate::input::hit_test(&hits, x, rect.y),
+                    Some(Action::ActivateRow(index))
+                );
+            }
         }
 
         let mut cooked = running_build_state();
@@ -16070,6 +16486,62 @@ mod tests {
             "{snapshot}"
         );
         assert!(snapshot.contains("no direct shortcut"), "{snapshot}");
+    }
+
+    #[test]
+    fn command_palette_selection_and_accents_follow_the_theme_without_side_fragments() {
+        let mut state = running_build_state();
+        reduce(&mut state, Action::OpenPalette);
+        for theme in [Theme::dark(), Theme::light()] {
+            let buffer = render_buffer(&state, 120, 40, &theme);
+            let hits = state.hit_map.borrow();
+            let row = |index| {
+                hits.iter()
+                    .find(|(_, action)| *action == Action::ActivateRow(index))
+                    .unwrap()
+                    .0
+            };
+            let first = row(0);
+            let selected = &buffer[(first.x, first.y)];
+            assert_eq!(selected.symbol(), "▎");
+            assert_eq!(selected.bg, theme.selection.background);
+            assert_eq!(selected.fg, theme.selection.foreground);
+            let next = row(1);
+            assert_eq!(buffer[(next.x + 2, next.y)].fg, theme.agent.tool);
+            let run = row(4);
+            let key = &buffer[(run.right() - 2, run.y)];
+            assert_eq!(key.symbol(), "n");
+            assert_eq!(key.fg, theme.syntax.literal);
+            for x in (0..first.x - 2).chain(first.right() + 2..120) {
+                assert_eq!(buffer[(x, first.y)].symbol(), " ");
+            }
+        }
+    }
+
+    #[test]
+    fn model_picker_finds_copilot_fusion_and_stages_the_original_id() {
+        for agent in ["copilot", "github-copilot-cli", "copilot@1.2.3"] {
+            let mut state = AppState::new();
+            let supplier = format!("acp/{agent}");
+            let pinned = format!("{supplier}#auto");
+            state.models = vec![
+                council_model("acp/copilot#gpt-6.2-sol", "acp"),
+                council_model("acp/other#auto", "acp"),
+                council_model(&pinned, "acp"),
+                council_model(&supplier, "acp"),
+            ];
+            state.overlay = Overlay::ModelPicker {
+                query: "FuSiOn".into(),
+                selected: 0,
+            };
+            let text = render_to_string(&state, 124, 40);
+            assert!(text.contains("GitHub Copilot · Fusion default"), "{text}");
+            assert!(text.contains(&pinned), "{text}");
+            assert_eq!(filter_models(&state.models, "FuSiOn"), vec![2, 3]);
+            assert_eq!(state.models[3].acp_supplier(), Some(agent));
+            reduce(&mut state, Action::InputSubmit);
+            assert_eq!(state.pending_model, Some(ModelId(pinned)));
+        }
     }
 
     #[test]
@@ -18039,12 +18511,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_tail_rail_prefix_aligns_first_line_with_continuations() {
-        // Regression (FIX 4): the `"▌ "` first-line branch sliced `[3..]`,
-        // dropping only the 3-byte glyph and KEEPING its trailing space, then
-        // prepended `"▎ "` — producing a DOUBLE space (`▎  Hello`) while
-        // continuation rows (`"  "` → `[2..]`) rendered a single space
-        // (`▎ World`). The first streaming line must line up with the rest.
+    fn streaming_reply_aligns_with_its_header_without_markers() {
         let mut s = AppState::new();
         let run_id = RunId::new();
         reduce(
@@ -18055,8 +18522,6 @@ mod tests {
                 mode: AgentMode::Build,
             }),
         );
-        // A streaming (un-finalized) multi-line model reply exercises the plain
-        // streaming-tail path where the `"▌ "` prefix is rewritten to the rail.
         reduce(
             &mut s,
             system_ev(EventBody::ModelStreamDelta {
@@ -18078,13 +18543,9 @@ mod tests {
         };
         let first = joined("Hello");
         let cont = joined("World");
-        assert_eq!(first, "▎ Hello", "first streaming line has a double space");
-        // The last streaming line carries a `▋` cursor caret; the rail prefix
-        // before the text must still be the single-space `▎ ` the first line uses.
-        assert!(
-            cont.starts_with("▎ World"),
-            "continuation line rail changed: {cont:?}"
-        );
+        assert!(joined("codypendent").starts_with("  codypendent"));
+        assert_eq!(first, "  Hello");
+        assert_eq!(cont, "  World▋");
     }
 
     // --- Task 7: RowKind::Rich + style_for (finalized rich rows) ---
@@ -18318,7 +18779,7 @@ mod tests {
 
     #[test]
     fn a_tall_transcript_still_tails_the_latest_row() {
-        // Overflow path unchanged: following pins to the tail.
+        // The visible tail must survive a resize or a growing composer.
         let mut s = AppState::new();
         let run_id = RunId::new();
         reduce(
@@ -18342,15 +18803,37 @@ mod tests {
                 thought: false,
             }),
         );
-        let out = render_to_string(&s, 80, 20);
-        assert!(
-            out.contains("THE FINAL LINE"),
-            "the tail is visible while following:\n{out}"
-        );
-        assert!(
-            !out.contains("body line 0"),
-            "the head has scrolled off:\n{out}"
-        );
+        for (height, draft, top, bottom) in [
+            (12, "", 0, 0),
+            (14, "", 0, 1),
+            (20, "", 1, 1),
+            (40, "first\nsecond", 1, 2),
+        ] {
+            s.composer = draft.into();
+            let composer = usize::from(height - 2 - composer_box_height(draft, 80));
+            for follow in [true, false] {
+                s.runs[0].follow = follow;
+                s.runs[0].scroll = 0;
+                let out = render_to_string(&s, 80, height);
+                let rows: Vec<_> = out.lines().collect();
+                let body = &rows[1..composer];
+                assert_eq!(
+                    body.iter().take_while(|r| r.trim().is_empty()).count(),
+                    top,
+                    "{out}"
+                );
+                assert_eq!(
+                    body.iter()
+                        .rev()
+                        .take_while(|r| r.trim().is_empty())
+                        .count(),
+                    bottom,
+                    "{out}"
+                );
+                assert_eq!(out.contains("THE FINAL LINE"), follow, "{out}");
+                assert_eq!(out.contains("scrolling"), !follow, "{out}");
+            }
+        }
     }
 
     // --- Task 2: turn / role renderer ---
@@ -18384,14 +18867,14 @@ mod tests {
         let s = running_build_state(); // serves "gpt-5.1-codex"
         let out = render_to_string(&s, 110, 30);
         assert!(
-            out.contains("⏺ codypendent · gpt-5.1-codex"),
+            out.contains("  codypendent · gpt-5.1-codex"),
             "model in the turn header:\n{out}"
         );
     }
 
     /// Turn spacing (transcript "too cramped" fix): mirroring the existing
     /// blank line before a follow-up `You` turn, a blank line now separates
-    /// the user's message from the assistant's `⏺ codypendent` header too —
+    /// the user's message from the assistant's `codypendent` header too —
     /// so the reply doesn't jam straight onto the user's text. The header
     /// and its own body stay glued together (no blank in between); only the
     /// turn boundary gets the gap.
@@ -18399,7 +18882,7 @@ mod tests {
     fn a_blank_line_separates_the_user_turn_from_the_assistant_header() {
         let s = running_build_state(); // objective → User turn, then a Model reply
         let out = render_to_string(&s, 110, 30);
-        let rows: Vec<&str> = out.lines().collect();
+        let rows: Vec<&str> = out.lines().map(transcript_column).collect();
         let user_header = rows
             .iter()
             // (the header also carries its dim right-aligned turn clock)
@@ -18412,7 +18895,7 @@ mod tests {
         let assistant_header = rows
             .iter()
             .skip(user_header)
-            .position(|r| r.contains("⏺ codypendent"))
+            .position(|r| r.contains("  codypendent"))
             .map(|p| p + user_header)
             .expect("assistant header");
         assert!(
@@ -18459,7 +18942,7 @@ mod tests {
         // assertion no longer isolates the turn header.
         let assistant_header = out
             .lines()
-            .find(|line| line.contains("⏺ codypendent"))
+            .find(|line| line.contains("  codypendent"))
             .expect("an assistant header row");
         assert!(
             !assistant_header.contains('·'),
@@ -19127,7 +19610,9 @@ mod tests {
         );
         let tail = render_to_string(&s, 100, 20);
         assert!(
-            !tail.contains("NEEDLE-TOOL"),
+            !tail
+                .lines()
+                .any(|row| transcript_column(row).contains("NEEDLE-TOOL")),
             "the tool card starts off-screen at the tail:\n{tail}"
         );
 
@@ -19135,7 +19620,9 @@ mod tests {
         s.runs[0].transcript_selected = 1;
         let browsed = render_to_string(&s, 100, 20);
         assert!(
-            browsed.contains("NEEDLE-TOOL"),
+            browsed
+                .lines()
+                .any(|row| transcript_column(row).contains("NEEDLE-TOOL")),
             "browsing must scroll the selected fold into view:\n{browsed}"
         );
         assert!(
@@ -19323,15 +19810,15 @@ mod tests {
             .find(|row| row.trim_start().starts_with("You"))
             .expect("the user turn header");
         assert!(
-            you.trim_end().ends_with(&expected),
+            transcript_column(you).trim_end().ends_with(&expected),
             "the user turn header ends with its clock ({expected}): {you:?}"
         );
         let agent = text
             .lines()
-            .find(|row| row.contains("⏺ codypendent"))
+            .find(|row| row.contains("  codypendent"))
             .expect("the agent turn header");
         assert!(
-            agent.trim_end().ends_with(&expected),
+            transcript_column(agent).trim_end().ends_with(&expected),
             "the agent turn header ends with its clock ({expected}): {agent:?}"
         );
 
@@ -20153,7 +20640,7 @@ mod tests {
         );
         let text = render_to_string(&state, 120, 30);
         assert!(
-            text.contains("⏺ codypendent · plan"),
+            text.contains("  codypendent · plan"),
             "text must contain stamped plan mode:\n{text}"
         );
     }
@@ -20194,11 +20681,11 @@ mod tests {
         );
         let text = render_to_string(&state, 120, 30);
         assert!(
-            text.contains("⏺ codypendent"),
+            text.contains("  codypendent"),
             "text must contain header:\n{text}"
         );
         assert!(
-            !text.contains("⏺ codypendent · build"),
+            !text.contains("  codypendent · build"),
             "build mode must remain unstamped:\n{text}"
         );
     }

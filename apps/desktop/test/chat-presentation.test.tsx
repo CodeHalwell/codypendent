@@ -147,6 +147,22 @@ describe("readable chat actions", () => {
     expect(screen.queryByText("Provider error details")).toBeNull();
   });
 
+  it("refreshes retry actions and recovery state when a failure row is unchanged", () => {
+    const items: TranscriptItem[] = [
+      { id: "failed", type: "failure", runId: "run", text: "Timed out", objective: "Fix it", timestamp: "" },
+    ];
+    const oldRetry = vi.fn();
+    const retry = vi.fn();
+    const view = render(<Transcript connectionStatus="connected" onRetry={oldRetry} items={items} />);
+    view.rerender(<Transcript connectionStatus="connected" onRetry={retry} items={items} />);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(retry).toHaveBeenCalledWith("Fix it", "run");
+    expect(oldRetry).not.toHaveBeenCalled();
+    view.rerender(<Transcript connectionStatus="connected" onRetry={retry} items={items} recoveredRuns={new Set(["run"])} />);
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.getByText("Earlier model connection attempt")).toBeTruthy();
+  });
+
   it.each(["none", "daemon", "retry"] as const)("offers only retry for a generic %s failure", (remedy) => {
     render(<Transcript connectionStatus="connected" onRetry={vi.fn()} onOpenView={vi.fn()} items={[
       { id: "failure", type: "failure", text: "ACP agent startup timed out", remedy, objective: "Do the task", timestamp: "" },

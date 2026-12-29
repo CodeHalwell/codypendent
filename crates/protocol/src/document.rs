@@ -123,21 +123,12 @@ struct ByteSchema;
 
 #[cfg(feature = "schema-export")]
 impl schemars::JsonSchema for ByteSchema {
-    fn schema_name() -> String {
-        "Byte".to_owned()
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Byte".into()
     }
 
-    fn json_schema(_: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
-        let mut schema = schemars::schema::SchemaObject {
-            instance_type: Some(schemars::schema::InstanceType::Integer.into()),
-            ..Default::default()
-        };
-        schema.number = Some(Box::new(schemars::schema::NumberValidation {
-            minimum: Some(0.0),
-            maximum: Some(255.0),
-            ..Default::default()
-        }));
-        schema.into()
+    fn json_schema(_: &mut schemars::generate::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type": "integer", "minimum": 0, "maximum": 255})
     }
 }
 

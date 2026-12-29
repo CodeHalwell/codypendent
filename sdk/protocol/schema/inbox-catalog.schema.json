@@ -11,15 +11,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Approval"
-              ],
+              "const": "Approval",
               "type": "string"
             }
           },
           "required": [
-            "approval_id",
-            "type"
+            "type",
+            "approval_id"
           ],
           "type": "object"
         },
@@ -30,15 +28,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Question"
-              ],
+              "const": "Question",
               "type": "string"
             }
           },
           "required": [
-            "question_id",
-            "type"
+            "type",
+            "question_id"
           ],
           "type": "object"
         },
@@ -49,15 +45,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Session"
-              ],
+              "const": "Session",
               "type": "string"
             }
           },
           "required": [
-            "session_id",
-            "type"
+            "type",
+            "session_id"
           ],
           "type": "object"
         },
@@ -72,25 +66,21 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Run"
-              ],
+              "const": "Run",
               "type": "string"
             }
           },
           "required": [
-            "run_id",
+            "type",
             "session_id",
-            "type"
+            "run_id"
           ],
           "type": "object"
         },
         {
           "properties": {
             "type": {
-              "enum": [
-                "Workflow"
-              ],
+              "const": "Workflow",
               "type": "string"
             },
             "workflow_id": {
@@ -111,15 +101,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Plugin"
-              ],
+              "const": "Plugin",
               "type": "string"
             }
           },
           "required": [
-            "plugin_id",
-            "type"
+            "type",
+            "plugin_id"
           ],
           "type": "object"
         },
@@ -130,24 +118,20 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Repository"
-              ],
+              "const": "Repository",
               "type": "string"
             }
           },
           "required": [
-            "repository_id",
-            "type"
+            "type",
+            "repository_id"
           ],
           "type": "object"
         },
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -159,7 +143,7 @@
       ]
     },
     "InboxEntry": {
-      "description": "Repository-authorized client projection of an inbox row.\n\nThere is intentionally no `owner_id`: authorization and owner scoping are repository concerns and cannot be selected or asserted by a client.",
+      "description": "Repository-authorized client projection of an inbox row.\n\nThere is intentionally no `owner_id`: authorization and owner scoping are\nrepository concerns and cannot be selected or asserted by a client.",
       "properties": {
         "acknowledged_at": {
           "format": "date-time",
@@ -183,8 +167,7 @@
           ]
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/InboxEntryId"
         },
         "kind": {
           "$ref": "#/definitions/InboxEntryKind"
@@ -194,7 +177,7 @@
           "type": "string"
         },
         "resolved_at": {
-          "description": "Set only when the authoritative source operation resolves. Inbox acknowledgement and dismissal never decide an approval or question.",
+          "description": "Set only when the authoritative source operation resolves. Inbox\nacknowledgement and dismissal never decide an approval or question.",
           "format": "date-time",
           "type": [
             "string",
@@ -222,15 +205,20 @@
         }
       },
       "required": [
-        "created_at",
-        "deep_link",
         "id",
-        "kind",
         "repository_id",
+        "kind",
+        "title",
         "source",
-        "title"
+        "deep_link",
+        "created_at"
       ],
       "type": "object"
+    },
+    "InboxEntryId": {
+      "description": "Stable identity of one durable owner-scoped inbox entry.",
+      "format": "uuid",
+      "type": "string"
     },
     "InboxEntryKind": {
       "description": "The human work or notification represented by an inbox entry.",
@@ -238,9 +226,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "ApprovalRequest"
-              ],
+              "const": "ApprovalRequest",
               "type": "string"
             }
           },
@@ -252,9 +238,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "AgentQuestion"
-              ],
+              "const": "AgentQuestion",
               "type": "string"
             }
           },
@@ -266,9 +250,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "RunCompleted"
-              ],
+              "const": "RunCompleted",
               "type": "string"
             }
           },
@@ -280,9 +262,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "RunFailed"
-              ],
+              "const": "RunFailed",
               "type": "string"
             }
           },
@@ -294,9 +274,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "BudgetWarning"
-              ],
+              "const": "BudgetWarning",
               "type": "string"
             }
           },
@@ -308,9 +286,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "WorkflowBlocked"
-              ],
+              "const": "WorkflowBlocked",
               "type": "string"
             }
           },
@@ -322,9 +298,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "PluginPermissionChanged"
-              ],
+              "const": "PluginPermissionChanged",
               "type": "string"
             }
           },
@@ -336,9 +310,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "RunnerFailed"
-              ],
+              "const": "RunnerFailed",
               "type": "string"
             }
           },
@@ -350,9 +322,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -369,9 +339,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unread"
-              ],
+              "const": "Unread",
               "type": "string"
             }
           },
@@ -383,9 +351,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Acknowledged"
-              ],
+              "const": "Acknowledged",
               "type": "string"
             }
           },
@@ -397,9 +363,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Dismissed"
-              ],
+              "const": "Dismissed",
               "type": "string"
             }
           },
@@ -411,9 +375,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Resolved"
-              ],
+              "const": "Resolved",
               "type": "string"
             }
           },
@@ -425,9 +387,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -467,9 +427,13 @@
       "description": "Cursor-based inbox list request.",
       "properties": {
         "cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "filters": {
@@ -482,7 +446,7 @@
         },
         "limit": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -497,47 +461,39 @@
         {
           "properties": {
             "entry_id": {
-              "format": "uuid",
-              "type": "string"
+              "$ref": "#/definitions/InboxEntryId"
             },
             "type": {
-              "enum": [
-                "Acknowledge"
-              ],
+              "const": "Acknowledge",
               "type": "string"
             }
           },
           "required": [
-            "entry_id",
-            "type"
+            "type",
+            "entry_id"
           ],
           "type": "object"
         },
         {
           "properties": {
             "entry_id": {
-              "format": "uuid",
-              "type": "string"
+              "$ref": "#/definitions/InboxEntryId"
             },
             "type": {
-              "enum": [
-                "Dismiss"
-              ],
+              "const": "Dismiss",
               "type": "string"
             }
           },
           "required": [
-            "entry_id",
-            "type"
+            "type",
+            "entry_id"
           ],
           "type": "object"
         },
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -558,9 +514,13 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },
@@ -602,8 +562,8 @@
         }
       },
       "required": [
-        "dedup_key",
-        "identity"
+        "identity",
+        "dedup_key"
       ],
       "type": "object"
     },
@@ -617,15 +577,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Approval"
-              ],
+              "const": "Approval",
               "type": "string"
             }
           },
           "required": [
-            "approval_id",
-            "type"
+            "type",
+            "approval_id"
           ],
           "type": "object"
         },
@@ -636,15 +594,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Question"
-              ],
+              "const": "Question",
               "type": "string"
             }
           },
           "required": [
-            "question_id",
-            "type"
+            "type",
+            "question_id"
           ],
           "type": "object"
         },
@@ -655,15 +611,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Run"
-              ],
+              "const": "Run",
               "type": "string"
             }
           },
           "required": [
-            "run_id",
-            "type"
+            "type",
+            "run_id"
           ],
           "type": "object"
         },
@@ -673,24 +627,20 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Budget"
-              ],
+              "const": "Budget",
               "type": "string"
             }
           },
           "required": [
-            "budget_id",
-            "type"
+            "type",
+            "budget_id"
           ],
           "type": "object"
         },
         {
           "properties": {
             "type": {
-              "enum": [
-                "Workflow"
-              ],
+              "const": "Workflow",
               "type": "string"
             },
             "workflow_id": {
@@ -711,15 +661,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Plugin"
-              ],
+              "const": "Plugin",
               "type": "string"
             }
           },
           "required": [
-            "plugin_id",
-            "type"
+            "type",
+            "plugin_id"
           ],
           "type": "object"
         },
@@ -729,24 +677,20 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "Runner"
-              ],
+              "const": "Runner",
               "type": "string"
             }
           },
           "required": [
-            "runner_id",
-            "type"
+            "type",
+            "runner_id"
           ],
           "type": "object"
         },
         {
           "properties": {
             "type": {
-              "enum": [
-                "Unknown"
-              ],
+              "const": "Unknown",
               "type": "string"
             }
           },
@@ -756,6 +700,10 @@
           "type": "object"
         }
       ]
+    },
+    "PageCursor": {
+      "description": "An opaque continuation token issued by the daemon.",
+      "type": "string"
     }
   },
   "properties": {
@@ -774,9 +722,9 @@
   },
   "required": [
     "entry",
+    "query",
     "mutation",
-    "page",
-    "query"
+    "page"
   ],
   "title": "InboxCatalog",
   "type": "object"

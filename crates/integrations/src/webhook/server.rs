@@ -76,7 +76,7 @@ pub async fn serve(listener: TcpListener, ingestor: Arc<WebhookIngestor>) -> std
 /// rejected rather than allowed to grow our buffer without bound.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// The most body bytes we accept across any endpoint. A larger `Content-Length`
-/// is refused up front instead of read.
+/// is rejected before we buffer the body.
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Parse the endpoint identifier from the HTTP request path.
@@ -227,7 +227,20 @@ async fn write_response(stream: &mut TcpStream, code: u16, reason: &str) -> std:
     let response =
         format!("HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     stream.write_all(response.as_bytes()).await?;
-    stream.flush().await
+    stream.shutdown().await?;
+
+    // Closing a socket with unread request bytes can reset the connection
+    // and discard the response. Send EOF first so clients waiting for the
+    // status can finish, then briefly discard any upload already in flight.
+    if matches!(code, 400 | 405 | 413 | 431) {
+        let mut pending = stream.take(64 * 1024);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            tokio::io::copy(&mut pending, &mut tokio::io::sink()),
+        )
+        .await;
+    }
+    Ok(())
 }
 
 /// The index of the first occurrence of `needle` in `haystack`, if any.

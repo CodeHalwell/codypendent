@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Codypendent · Terminal Cat · Petrol</title>
+  <g transform="translate(100 100) scale(.824)"><path fill="#073937" d="M320 0H680C776 0 822 0 878 29C918 49 951 82 971 122C1000 178 1000 224 1000 320V680C1000 776 1000 822 971 878C951 918 918 951 878 971C822 1000 776 1000 680 1000H320C224 1000 178 1000 122 971C82 951 49 918 29 878C0 822 0 776 0 680V320C0 224 0 178 29 122C49 82 82 49 122 29C178 0 224 0 320 0Z"/>
+  <path fill="#FFBD38" d="M136 501L210 173Q216 145 236 166L361 318H639L764 166Q784 145 790 173L806 236L774 271Q769 278 778 277L814 270L864 501C902 680 749 809 500 809C251 809 98 680 136 501Z"/>
+  <path d="M310 448L408 527L310 606M557 597H703" stroke="#08292B" stroke-width="54" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  </g>
+</svg>

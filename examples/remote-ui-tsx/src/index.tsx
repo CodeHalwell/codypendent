@@ -2,12 +2,11 @@ import {
   Badge,
   Box,
   Button,
-  Heading,
   Row,
   Stack,
   Text,
-  createWorker,
 } from "@codypendent/ui";
+import { createPureUiSurface, defaultWorkerCapabilities, runStdioUiWorker } from "@codypendent/ui/worker";
 
 export interface AgentCardProps {
   agent: { id: string; name: string; status: "idle" | "running" | "failed" };
@@ -27,7 +26,7 @@ export function AgentCard({ agent }: AgentCardProps) {
         <Text weight="bold">Status:</Text>
         <Badge tone={tone}>{agent.status}</Badge>
       </Row>
-      <Button action="open-agent" payload={{ agentId: agent.id }}>
+      <Button id="open-agent" localEvents={["press"]} payload={{ agentId: agent.id }}>
         Open
       </Button>
     </Box>
@@ -41,7 +40,7 @@ export interface PullRequestPanelProps {
 export function PullRequestPanel({ pr }: PullRequestPanelProps) {
   return (
     <Stack gap={1} border="single" title={`PR #${pr.number}`}>
-      <Heading value={pr.title} />
+      <Text role="heading" value={pr.title} />
       <Row gap={2}>
         <Text>Branch: {pr.branch}</Text>
         <Badge tone={pr.reviewsApproved ? "positive" : "warning"}>
@@ -49,10 +48,10 @@ export function PullRequestPanel({ pr }: PullRequestPanelProps) {
         </Badge>
       </Row>
       <Row gap={1}>
-        <Button action="merge-pr" payload={{ prNumber: pr.number }}>
+        <Button id="merge-pr" localEvents={["press"]} payload={{ prNumber: pr.number }}>
           Merge
         </Button>
-        <Button action="close-pr" payload={{ prNumber: pr.number }}>
+        <Button id="close-pr" localEvents={["press"]} payload={{ prNumber: pr.number }}>
           Close
         </Button>
       </Row>
@@ -78,17 +77,25 @@ export function MainView() {
   );
 }
 
-export const worker = createWorker({
+export const worker = createPureUiSurface({
+  documentId: "main",
   render: () => <MainView />,
-  actions: {
-    "open-agent": async (payload) => {
-      console.log("Opening agent:", payload);
-    },
-    "merge-pr": async (payload) => {
-      console.log("Merging PR:", payload);
-    },
-    "close-pr": async (payload) => {
-      console.log("Closing PR:", payload);
-    },
+  onEvent(event) {
+    if (event.type !== "press") return false;
+    // stdout carries the worker protocol. Send example diagnostics to stderr.
+    switch (event.targetId) {
+      case "open-agent": console.error("Opening agent", event.payload); break;
+      case "merge-pr": console.error("Merging PR", event.payload); break;
+      case "close-pr": console.error("Closing PR", event.payload); break;
+      default: return false;
+    }
+    return true;
   },
+});
+
+await runStdioUiWorker({
+  pluginId: "example-remote-ui-tsx",
+  capabilityOffer: defaultWorkerCapabilities({ capabilities: [], contributionPoints: ["panel"] }),
+  surfaces: [worker],
+  contributions: [{ id: "example-agent-card", point: "panel", renderer: "MainView", documentId: "main" }],
 });

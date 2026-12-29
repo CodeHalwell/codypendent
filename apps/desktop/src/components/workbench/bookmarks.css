@@ -1,0 +1,11 @@
+.ide-bookmark { display: flex; align-items: center; padding-right: 4px; }
+.ide-bookmark .wb-row { flex: 1; min-width: 0; }
+.ide-bookmark .wb-row svg { color: var(--ide-file-accent); flex: none; }
+.ide-mark-count, .ide-mark-folder { color: var(--cody-text-muted); font-size: 11px; font-weight: 400; }
+.ide-mark-count { float: right; font-variant-numeric: tabular-nums; }
+.ide-mark-folder { max-width: 36%; }
+.ide-line-number[data-bookmarked="true"]::after {
+  content: ""; position: absolute; right: .35ch; top: 50%; transform: translateY(-50%);
+  width: 7px; height: 10px; background: var(--ide-file-accent);
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 75%, 0 100%);
+}

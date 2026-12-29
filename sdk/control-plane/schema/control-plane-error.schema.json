@@ -29,8 +29,8 @@
     }
   },
   "required": [
-    "message",
-    "type"
+    "type",
+    "message"
   ],
   "title": "ControlPlaneError",
   "type": "object"

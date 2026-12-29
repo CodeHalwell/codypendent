@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "id": "mulberry",
+  "title": "Mulberry",
+  "description": "Berry and soft pink accents on pearl and dark plum.",
+  "theme": {
+    "light": "#953564",
+    "dark": "#ffa4d3",
+    "canvas": [
+      "#fff8fb",
+      "#231622"
+    ]
+  },
+  "commands": []
+}

@@ -1,12 +1,9 @@
 //! The LLM-extractor seam (M3a): a trait `harvest_memories` calls alongside
 //! the pure heuristic/agent-tool producers, plus the zero-model-deps default.
 //!
-//! This module holds ONLY the trait + its input shape + the default
-//! no-op implementation — no model client, no HTTP, no `agent-framework-rs`
-//! dependency. The model-backed `LlmFactExtractor` lives in `crates/runtime`
-//! (ADR-009: the only crate allowed to depend on `agent-framework-rs`) and
-//! implements this trait from the outside, so `crates/knowledge` never learns
-//! about models.
+//! This module owns the trait, inputs and no-op implementation. The
+//! model-backed implementation lives in `crates/runtime`. The knowledge
+//! crate uses the framework's code contracts without a model provider.
 //!
 //! `FactExtractor::extract` returns `Vec<CandidateMemory>`, never `Result`:
 //! the never-fail contract is structural, not merely a convention harvest
@@ -62,10 +59,7 @@ pub trait FactExtractor: Send + Sync {
     async fn extract(&self, input: ExtractionInput<'_>) -> Vec<CandidateMemory>;
 }
 
-/// The default extractor when no model is configured (or none is needed):
-/// produces nothing. Zero model deps, so `crates/knowledge` never depends on
-/// `agent-framework-rs`; `harvest_memories` behaves exactly as it did before
-/// M3a when this is the injected extractor.
+/// The default extractor produces no facts and never calls a model.
 pub struct NoopExtractor;
 
 #[async_trait::async_trait]

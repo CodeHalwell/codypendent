@@ -264,8 +264,13 @@ fn append_transcript(
                 "Completed: {}",
                 clean(summary.as_deref().unwrap_or("success"))
             )),
-            RunDisposition::Failed { reason, .. } => {
-                if let Some(failure) = crate::state::acp_failure_summary(model, reason) {
+            RunDisposition::Failed { reason, error } => {
+                if let Some(message) = crate::state::verification_failure(reason, error.as_ref()) {
+                    lines.push(clean(&message));
+                    lines.push(
+                        "Failure controls: alt R retries; alt Y copies this safe card.".to_owned(),
+                    );
+                } else if let Some(failure) = crate::state::acp_failure_summary(model, reason) {
                     lines.push(format!(
                         "ACP failure: provider {}; model {}; phase {}; cause {}",
                         clean(&failure.provider),
@@ -536,9 +541,14 @@ fn append_overlay(lines: &mut Vec<String>, state: &AppState) {
                     } else {
                         "concrete configured model; Enter stages it"
                     };
+                    let id = clean(&card.id.0);
+                    let label = match card.picker_alias() {
+                        Some(name) => format!("{name} ({id})"),
+                        None => id,
+                    };
                     format!(
                         "{}; provider {}; {}; {}",
-                        clean(&card.id.0),
+                        label,
                         clean(&card.provider),
                         model_readiness_label(&card.readiness),
                         kind
@@ -628,6 +638,22 @@ fn append_overlay(lines: &mut Vec<String>, state: &AppState) {
                 .collect();
             append_picker_rows(lines, "supplier model", rows, *selected);
             lines.push("Model controls: arrows, page, Home, or End move; Enter adds the concrete model; control R reconnects and tests the supplier; Escape closes.".to_owned());
+        }
+        Overlay::RunLayoutPicker { query, selected } => {
+            lines.push(format!("Run layout picker: query {}", clean(query)));
+            let rows = crate::RunLayout::matching(query)
+                .into_iter()
+                .map(|layout| {
+                    let current = if layout == state.run_layout { " (current)" } else { "" };
+                    format!(
+                        "{} {}{current} - {}",
+                        layout.index() + 1,
+                        layout.name(),
+                        layout.summary()
+                    )
+                })
+                .collect();
+            append_picker_rows(lines, "layout", rows, *selected);
         }
         Overlay::ModePicker { query, selected } => {
             lines.push(format!("Mode picker: query {}", clean(query)));
@@ -1021,6 +1047,7 @@ fn overlay_name(overlay: &Overlay) -> &'static str {
         Overlay::Kanban => "task board",
         Overlay::UiPlugins => "Remote UI plugins",
         Overlay::ThemePicker { .. } => "theme picker",
+        Overlay::RunLayoutPicker { .. } => "run layout picker",
         Overlay::SessionPicker { .. } => "resume session",
         Overlay::SessionLibrary { .. } => "session library",
         Overlay::SessionRename { .. } => "rename session",
@@ -1083,7 +1110,7 @@ fn controls_for(mode: InputMode) -> &'static str {
     match mode {
         InputMode::Help => "Help controls: type TEXT to filter; backspace, clear, up, down, pageup, pagedown, home, end; esc closes; quit detaches.",
         InputMode::Composer => {
-            "Controls: type a message and press Enter, Home/End move within a line, or use help, /, F6, Shift-F6, quit"
+            "Controls: type a message and press Enter, Home/End move within a line, or use help, /, /model, /mode, /layout, /resume, /sessions, F6, Shift-F6, quit"
         }
         InputMode::RemoteUi => {
             "Controls: Tab or backtab move focus, Enter activates, type TEXT edits, Shift-F6 changes document, Esc returns"
@@ -1121,6 +1148,22 @@ pub fn map_accessible_input(line: &str, mode: InputMode) -> Vec<Action> {
         "help" | "?" => return vec![Action::Help],
         "quit" | "exit" => return vec![Action::Detach],
         "/" | "commands" => return vec![Action::OpenPalette],
+        "/model" if mode == InputMode::Composer => return vec![Action::OpenModelPicker],
+        "/mode" if mode == InputMode::Composer => return vec![Action::OpenModePicker],
+        "/layout" if mode == InputMode::Composer => return vec![Action::OpenRunLayoutPicker],
+        text if mode == InputMode::Composer
+            && text.starts_with('/')
+            && crate::palette::layout_argument(text).is_some() =>
+        {
+            return vec![
+                Action::OpenPalette,
+                Action::InputPaste(command[1..].to_owned()),
+                Action::InputSubmit,
+            ]
+        }
+        "/resume" | "/sessions" if mode == InputMode::Composer => {
+            return vec![Action::OpenSessionPicker]
+        }
         // Approval-mode aliases write session state; they are commands of the
         // base composer only. In any overlay-owned mode they must stay plain
         // text so an editor buffer, the onboarding wizard, or a rename dialog
@@ -1193,6 +1236,9 @@ pub fn map_accessible_input(line: &str, mode: InputMode) -> Vec<Action> {
         "alt-up" | "previous-card" => return vec![Action::BrowseFoldPrev],
         "alt-down" | "next-card" => return vec![Action::BrowseFoldNext],
         "alt-enter" | "expand-card" => return vec![Action::Expand],
+        "alt-q" | "quote-card" => return vec![Action::QuoteFocusedCard],
+        "alt-s" | "stash" => return vec![Action::SwapSavedPrompt],
+        "alt-p" | "expand-references" => return vec![Action::ExpandReferences],
         "alt-y" | "copy-card" => return vec![Action::CopyFocusedCard],
         "copy" | "copy-result" => return vec![Action::CopyFocusedCard],
         "alt-r" | "retry-card" => return vec![Action::RetryFailedRun],
@@ -1892,6 +1938,63 @@ mod tests {
         assert_eq!(map_accessible_input("esc", InputMode::Approval), no_op);
         assert_eq!(map_accessible_input("home", InputMode::Editing), no_op);
         assert_eq!(map_accessible_input("end", InputMode::Confirm), no_op);
+    }
+
+    #[test]
+    fn cooked_home_shortcuts_match_the_typed_palette() {
+        for (command, expected) in [
+            ("/model", Action::OpenModelPicker),
+            ("/mode", Action::OpenModePicker),
+            ("/layout", Action::OpenRunLayoutPicker),
+            ("/resume", Action::OpenSessionPicker),
+            ("/sessions", Action::OpenSessionPicker),
+        ] {
+            assert!(controls_for(InputMode::Composer).contains(command));
+            let mut typed = AppState::new();
+            for c in command.chars() {
+                crate::reduce(&mut typed, Action::InputChar(c));
+            }
+            crate::reduce(&mut typed, Action::InputSubmit);
+
+            let mut cooked = AppState::new();
+            crate::reduce(&mut cooked, Action::InputPaste("unfinished draft".into()));
+            let actions = map_accessible_input(command, cooked.input_mode());
+            assert_eq!(actions, vec![expected]);
+            for action in actions {
+                crate::reduce(&mut cooked, action);
+            }
+            assert_ne!(typed.overlay, Overlay::None);
+            assert_eq!(cooked.composer, "unfinished draft");
+            assert_eq!(cooked.overlay, typed.overlay, "{command}");
+            assert_eq!(cooked.drain_outbox(), typed.drain_outbox(), "{command}");
+        }
+    }
+
+    #[test]
+    fn cooked_picker_shortcuts_require_exact_composer_commands() {
+        for command in ["/model", "/mode", "/layout", "/resume", "/sessions"] {
+            for mode in [InputMode::Editing, InputMode::Palette] {
+                assert_eq!(
+                    map_accessible_input(command, mode),
+                    vec![Action::InputPaste(command.into())]
+                );
+            }
+            assert_eq!(
+                map_accessible_input(command, InputMode::Approval),
+                vec![unsupported_command()]
+            );
+            assert_eq!(
+                map_accessible_input(&format!("type {command}"), InputMode::Composer),
+                vec![Action::InputPaste(command.into())]
+            );
+        }
+        assert_eq!(
+            map_accessible_input("/model notes", InputMode::Composer),
+            vec![
+                Action::InputPaste("/model notes".into()),
+                Action::InputSubmit
+            ]
+        );
     }
 
     #[test]

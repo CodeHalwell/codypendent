@@ -5,7 +5,9 @@
 //! the queue survives client reconnects and daemon restarts.
 
 use chrono::Utc;
-use codypendent_protocol::{AgentMode, PendingPromptView, PromptDelivery, PromptId, SessionId};
+use codypendent_protocol::{
+    AgentMode, PendingPromptView, PromptDelivery, PromptId, QueuedModel, SessionId,
+};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 
 /// In-memory representation of a `pending_prompts` row.
@@ -17,6 +19,8 @@ pub struct QueueEntry {
     pub text: String,
     pub mode: AgentMode,
     pub delivery: PromptDelivery,
+    pub model: Option<QueuedModel>,
+    pub target_run: Option<codypendent_protocol::RunId>,
 }
 
 fn delivery_to_str(delivery: PromptDelivery) -> &'static str {
@@ -100,9 +104,8 @@ pub async fn snapshot_pool(
     snapshot(&mut conn, session_id).await
 }
 
-/// Enqueue a prompt. Dedupes by exact prompt text: re-submitting an existing
-/// prompt updates it (steer delivery wins and moves to the front).
-/// Otherwise inserts a new prompt (steer to the front, queue to the back).
+/// A new submission gets its own prompt ID, even when two texts are identical.
+/// The command transaction handles replay by idempotency key before enqueue.
 pub async fn enqueue(
     tx: &mut SqliteConnection,
     session_id: SessionId,
@@ -110,80 +113,64 @@ pub async fn enqueue(
     mode: AgentMode,
     delivery: PromptDelivery,
 ) -> anyhow::Result<Vec<PendingPromptView>> {
+    enqueue_with_model(tx, session_id, text, mode, None, delivery).await
+}
+
+pub(crate) async fn enqueue_with_model(
+    tx: &mut SqliteConnection,
+    session_id: SessionId,
+    text: &str,
+    mode: AgentMode,
+    model: Option<QueuedModel>,
+    delivery: PromptDelivery,
+) -> anyhow::Result<Vec<PendingPromptView>> {
+    enqueue_submission(tx, session_id, text, mode, model, delivery, None).await
+}
+
+pub(crate) async fn enqueue_submission(
+    tx: &mut SqliteConnection,
+    session_id: SessionId,
+    text: &str,
+    mode: AgentMode,
+    model: Option<QueuedModel>,
+    delivery: PromptDelivery,
+    target: Option<codypendent_protocol::RunId>,
+) -> anyhow::Result<Vec<PendingPromptView>> {
+    let target_run = if delivery != PromptDelivery::Steer {
+        None
+    } else if let Some(id) = target {
+        Some(id.to_string())
+    } else {
+        sqlx::query_scalar::<_,String>("SELECT id FROM runs WHERE session_id=? AND state NOT IN ('Completed','Failed','Cancelled') ORDER BY rowid DESC LIMIT 1")
+        .bind(session_id.to_string()).fetch_optional(&mut *tx).await?
+    };
+    let model_json = model.as_ref().map(serde_json::to_string).transpose()?;
     let session_str = session_id.to_string();
     let mode_str = mode_to_str(mode);
     let delivery_str = delivery_to_str(delivery);
 
-    let existing = sqlx::query(
-        "SELECT id, position, delivery FROM pending_prompts \
-         WHERE session_id = ? AND text = ?",
-    )
-    .bind(&session_str)
-    .bind(text)
-    .fetch_optional(&mut *tx)
-    .await?;
-
-    if let Some(row) = existing {
-        let id_str: String = row.get("id");
-        let old_pos: i64 = row.get("position");
-        let old_del_str: String = row.get("delivery");
-        let old_delivery = str_to_delivery(&old_del_str);
-
-        let final_delivery =
-            if delivery == PromptDelivery::Steer || old_delivery == PromptDelivery::Steer {
-                PromptDelivery::Steer
-            } else {
-                PromptDelivery::Queue
-            };
-
-        let new_pos =
-            if final_delivery == PromptDelivery::Steer && old_delivery != PromptDelivery::Steer {
-                let min_pos: Option<i64> = sqlx::query_scalar(
-                    "SELECT MIN(position) FROM pending_prompts WHERE session_id = ?",
-                )
+    let new_pos = if delivery == PromptDelivery::Steer {
+        let min_pos: Option<i64> =
+            sqlx::query_scalar("SELECT MIN(position) FROM pending_prompts WHERE session_id = ?")
                 .bind(&session_str)
                 .fetch_one(&mut *tx)
                 .await?;
-                min_pos.unwrap_or(0) - 1
-            } else {
-                old_pos
-            };
-
-        sqlx::query(
-            "UPDATE pending_prompts SET position = ?, mode = ?, delivery = ? \
-             WHERE id = ?",
-        )
-        .bind(new_pos)
-        .bind(mode_str)
-        .bind(delivery_to_str(final_delivery))
-        .bind(&id_str)
-        .execute(&mut *tx)
-        .await?;
+        min_pos.unwrap_or(0) - 1
     } else {
-        let new_pos = if delivery == PromptDelivery::Steer {
-            let min_pos: Option<i64> = sqlx::query_scalar(
-                "SELECT MIN(position) FROM pending_prompts WHERE session_id = ?",
-            )
-            .bind(&session_str)
-            .fetch_one(&mut *tx)
-            .await?;
-            min_pos.unwrap_or(0) - 1
-        } else {
-            let max_pos: Option<i64> = sqlx::query_scalar(
-                "SELECT MAX(position) FROM pending_prompts WHERE session_id = ?",
-            )
-            .bind(&session_str)
-            .fetch_one(&mut *tx)
-            .await?;
-            max_pos.map_or(0, |p| p + 1)
-        };
+        let max_pos: Option<i64> =
+            sqlx::query_scalar("SELECT MAX(position) FROM pending_prompts WHERE session_id = ?")
+                .bind(&session_str)
+                .fetch_one(&mut *tx)
+                .await?;
+        max_pos.map_or(0, |p| p + 1)
+    };
 
-        let id = PromptId::new();
-        let now = Utc::now().to_rfc3339();
+    let id = PromptId::new();
+    let now = Utc::now().to_rfc3339();
 
-        sqlx::query(
-            "INSERT INTO pending_prompts (id, session_id, position, text, mode, delivery, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+    sqlx::query(
+            "INSERT INTO pending_prompts (id, session_id, position, text, mode, delivery, created_at, model_json, target_run) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(&session_str)
@@ -192,10 +179,10 @@ pub async fn enqueue(
         .bind(mode_str)
         .bind(delivery_str)
         .bind(&now)
+        .bind(model_json)
+        .bind(target_run)
         .execute(&mut *tx)
         .await?;
-    }
-
     snapshot(tx, session_id).await
 }
 
@@ -278,6 +265,11 @@ pub async fn update(
     .execute(&mut *tx)
     .await?;
 
+    if old_delivery != new_delivery {
+        sqlx::query("UPDATE pending_prompts SET target_run=CASE WHEN delivery='steer' THEN
+            (SELECT id FROM runs WHERE session_id=? AND state NOT IN ('Completed','Failed','Cancelled') ORDER BY rowid DESC LIMIT 1) END
+            WHERE id=?").bind(&session_str).bind(&prompt_str).execute(&mut *tx).await?;
+    }
     let snap = snapshot(tx, session_id).await?;
     Ok(Some(snap))
 }
@@ -319,42 +311,7 @@ pub async fn consume_steer(
     tx: &mut SqliteConnection,
     session_id: SessionId,
 ) -> anyhow::Result<Option<(QueueEntry, Vec<PendingPromptView>)>> {
-    let session_str = session_id.to_string();
-    let row = sqlx::query(
-        "SELECT id, position, text, mode, delivery FROM pending_prompts \
-         WHERE session_id = ? AND delivery = 'steer' \
-         ORDER BY position ASC LIMIT 1",
-    )
-    .bind(&session_str)
-    .fetch_optional(&mut *tx)
-    .await?;
-
-    if let Some(r) = row {
-        let id_str: String = r.get("id");
-        let id = id_str.parse::<PromptId>()?;
-        let position: i64 = r.get("position");
-        let text: String = r.get("text");
-        let mode_str: String = r.get("mode");
-        let delivery_str: String = r.get("delivery");
-
-        sqlx::query("DELETE FROM pending_prompts WHERE id = ?")
-            .bind(&id_str)
-            .execute(&mut *tx)
-            .await?;
-
-        let entry = QueueEntry {
-            id,
-            session_id,
-            position,
-            text,
-            mode: str_to_mode(&mode_str),
-            delivery: str_to_delivery(&delivery_str),
-        };
-        let snap = snapshot(tx, session_id).await?;
-        Ok(Some((entry, snap)))
-    } else {
-        Ok(None)
-    }
+    pop_front(tx, session_id, true).await
 }
 
 /// Pop the front row regardless of delivery.
@@ -362,42 +319,53 @@ pub async fn shift_next(
     tx: &mut SqliteConnection,
     session_id: SessionId,
 ) -> anyhow::Result<Option<(QueueEntry, Vec<PendingPromptView>)>> {
-    let session_str = session_id.to_string();
+    pop_front(tx, session_id, false).await
+}
+
+async fn pop_front(
+    tx: &mut SqliteConnection,
+    session_id: SessionId,
+    steer_only: bool,
+) -> anyhow::Result<Option<(QueueEntry, Vec<PendingPromptView>)>> {
+    let Some(entry) = peek_front(tx, session_id, steer_only).await? else {
+        return Ok(None);
+    };
+    let remaining = delete(tx, session_id, entry.id).await?;
+    Ok(remaining.map(|views| (entry, views)))
+}
+
+async fn peek_front(
+    conn: &mut SqliteConnection,
+    session_id: SessionId,
+    steer_only: bool,
+) -> anyhow::Result<Option<QueueEntry>> {
     let row = sqlx::query(
-        "SELECT id, position, text, mode, delivery FROM pending_prompts \
-         WHERE session_id = ? \
+        "SELECT id, position, text, mode, delivery, model_json, target_run FROM pending_prompts \
+         WHERE session_id = ? AND (NOT ? OR delivery = 'steer') \
          ORDER BY position ASC LIMIT 1",
     )
-    .bind(&session_str)
-    .fetch_optional(&mut *tx)
+    .bind(session_id.to_string())
+    .bind(steer_only)
+    .fetch_optional(conn)
     .await?;
 
-    if let Some(r) = row {
-        let id_str: String = r.get("id");
-        let id = id_str.parse::<PromptId>()?;
-        let position: i64 = r.get("position");
-        let text: String = r.get("text");
-        let mode_str: String = r.get("mode");
-        let delivery_str: String = r.get("delivery");
-
-        sqlx::query("DELETE FROM pending_prompts WHERE id = ?")
-            .bind(&id_str)
-            .execute(&mut *tx)
-            .await?;
-
-        let entry = QueueEntry {
-            id,
+    row.map(|row| {
+        let model: Option<String> = row.try_get("model_json")?;
+        Ok(QueueEntry {
+            id: row.try_get::<&str, _>("id")?.parse()?,
             session_id,
-            position,
-            text,
-            mode: str_to_mode(&mode_str),
-            delivery: str_to_delivery(&delivery_str),
-        };
-        let snap = snapshot(tx, session_id).await?;
-        Ok(Some((entry, snap)))
-    } else {
-        Ok(None)
-    }
+            position: row.try_get("position")?,
+            text: row.try_get("text")?,
+            mode: str_to_mode(row.try_get("mode")?),
+            delivery: str_to_delivery(row.try_get("delivery")?),
+            model: model.as_deref().map(serde_json::from_str).transpose()?,
+            target_run: row
+                .try_get::<Option<String>, _>("target_run")?
+                .map(|s| s.parse())
+                .transpose()?,
+        })
+    })
+    .transpose()
 }
 
 /// Put an entry back at the front of the queue after a failed apply.
@@ -415,8 +383,8 @@ pub async fn requeue_front(
     let now = Utc::now().to_rfc3339();
 
     sqlx::query(
-        "INSERT INTO pending_prompts (id, session_id, position, text, mode, delivery, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?) \
+        "INSERT INTO pending_prompts (id, session_id, position, text, mode, delivery, created_at, model_json, target_run) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(id) DO UPDATE SET position = excluded.position",
     )
     .bind(entry.id.to_string())
@@ -426,6 +394,8 @@ pub async fn requeue_front(
     .bind(mode_to_str(entry.mode))
     .bind(delivery_to_str(entry.delivery))
     .bind(&now)
+    .bind(entry.model.as_ref().map(serde_json::to_string).transpose()?)
+    .bind(entry.target_run.map(|id|id.to_string()))
     .execute(&mut *tx)
     .await?;
 
@@ -516,13 +486,23 @@ impl PromptQueueDrainer {
                                 failures = 0;
                             }
 
-                            let is_empty = match snapshot_pool(&pool, session_id).await {
-                                Ok(prompts) => prompts.is_empty(),
-                                Err(_) => true,
-                            };
-
-                            if is_empty {
-                                break;
+                            // Synchronise the last empty check with notify() admission.
+                            // A new enqueue can either wake this watcher or create a new
+                            // one, never land between the empty check and unregister.
+                            match snapshot_pool(&pool, session_id).await {
+                                Ok(prompts) if prompts.is_empty() => {
+                                    let mut active = set_clone.lock().await;
+                                    match snapshot_pool(&pool, session_id).await {
+                                        Ok(prompts) if prompts.is_empty() => {
+                                            active.remove(&session_id);
+                                            return;
+                                        }
+                                        Ok(_) => continue,
+                                        Err(_) => failures = failures.saturating_add(1),
+                                    }
+                                }
+                                Err(_) => failures = failures.saturating_add(1),
+                                _ => {}
                             }
 
                             // A drain that FAILED has no event coming to wake it
@@ -567,17 +547,8 @@ impl PromptQueueDrainer {
                                                     // daemon restarted.
                                                     RunState::Completed
                                                     | RunState::Failed => continue,
-                                                    // Cancellation clears the queue
-                                                    // by intent.
-                                                    RunState::Cancelled => {
-                                                        let tx = pool.begin().await.ok();
-                                                        if let Some(mut tx) = tx {
-                                                            let _ =
-                                                                clear(&mut tx, session_id).await;
-                                                            let _ = tx.commit().await;
-                                                        }
-                                                        break;
-                                                    }
+                                                    // Queue clearing already committed with cancellation.
+                                                    RunState::Cancelled => continue,
                                                     _ => {}
                                                 }
                                             }
@@ -644,225 +615,193 @@ pub async fn drain_prompt_queue_once(
     session_id: SessionId,
 ) -> anyhow::Result<()> {
     let projection = projections::session_projection(pool, session_id).await?;
-    let active_run_id = projection.active_runs.first().copied();
-
-    if let Some(active_run) = active_run_id {
-        if let Some(exec) = executor {
-            loop {
-                // 1. Consume the next steer and PERSIST that consumption (queue
-                //    deletion + the `PendingPromptsChanged` reflecting it) BEFORE
-                //    any external delivery. Delivering first and committing after
-                //    is the bug (F3): if the commit failed or the daemon crashed
-                //    after `steer_run` but before commit, SQLite would roll the
-                //    deletion back while the agent had already acted on the steer,
-                //    and the next drain / recovery would consume and deliver the
-                //    SAME steer again — repeating its edits/tool calls. Committing
-                //    the consumption first makes delivery at-most-once: a failure
-                //    after this point can never re-deliver.
-                let mut tx = pool.begin().await?;
-                let Some((steer_entry, remaining)) = consume_steer(&mut tx, session_id).await?
-                else {
-                    tx.rollback().await?;
-                    break;
-                };
-                let seq = crate::commands::next_sequence(&mut *tx, session_id).await?;
-                let actor = Actor::System;
-                let consumed_body = EventBody::PendingPromptsChanged { prompts: remaining };
-                crate::commands::append_event(
-                    &mut tx,
-                    session_id,
-                    seq,
-                    &actor,
-                    &consumed_body,
-                    &Utc::now().to_rfc3339(),
-                    None,
-                )
-                .await?;
-                tx.commit().await?;
-                subscriptions.publish(
-                    session_id,
-                    SessionEvent {
-                        sequence: u64::try_from(seq)?,
-                        occurred_at: Utc::now(),
-                        causation_id: None,
-                        correlation_id: None,
-                        actor: actor.clone(),
-                        body: consumed_body,
-                    },
-                );
-
-                // 2. Now deliver to the live run.
-                if exec.steer_run(active_run, steer_entry.text.clone()) {
-                    // Delivered: journal `SteeringQueued`. A crash between the
-                    // delivery and this append merely loses an informational
-                    // event, never re-delivers (the prompt is already consumed).
-                    let mut tx = pool.begin().await?;
-                    let seq = crate::commands::next_sequence(&mut *tx, session_id).await?;
-                    let body = EventBody::SteeringQueued { run_id: active_run };
-                    crate::commands::append_event(
-                        &mut tx,
-                        session_id,
-                        seq,
-                        &actor,
-                        &body,
-                        &Utc::now().to_rfc3339(),
-                        None,
-                    )
-                    .await?;
-                    tx.commit().await?;
-                    subscriptions.publish(
-                        session_id,
-                        SessionEvent {
-                            sequence: u64::try_from(seq)?,
-                            occurred_at: Utc::now(),
-                            causation_id: None,
-                            correlation_id: None,
-                            actor: actor.clone(),
-                            body,
-                        },
-                    );
-                } else {
-                    // The run is no longer steerable in this process. The steer
-                    // was consumed but not applied — durably requeue it to the
-                    // front so it is retried, then stop draining.
-                    let mut tx = pool.begin().await?;
-                    let restored = requeue_front(&mut tx, &steer_entry).await?;
-                    let seq = crate::commands::next_sequence(&mut *tx, session_id).await?;
-                    let body = EventBody::PendingPromptsChanged { prompts: restored };
-                    crate::commands::append_event(
-                        &mut tx,
-                        session_id,
-                        seq,
-                        &actor,
-                        &body,
-                        &Utc::now().to_rfc3339(),
-                        None,
-                    )
-                    .await?;
-                    tx.commit().await?;
-                    subscriptions.publish(
-                        session_id,
-                        SessionEvent {
-                            sequence: u64::try_from(seq)?,
-                            occurred_at: Utc::now(),
-                            causation_id: None,
-                            correlation_id: None,
-                            actor,
-                            body,
-                        },
-                    );
-                    break;
-                }
-            }
-        }
+    if !projection.active_runs.is_empty() {
+        // Active native loops pull from the durable queue themselves. An ACP
+        // run leaves steering alone until it becomes a normal follow-up.
+        return Ok(());
+    }
+    let Some(front) = peek_front(&mut *pool.acquire().await?, session_id, false).await? else {
+        return Ok(());
+    };
+    let (cmd, provenance) = queued_run(pool, &front).await?;
+    let ctx = ApplyContext {
+        client_id: ClientId::new(),
+        role: ClientRole::Contributor,
+        principal: PeerPrincipal::from_uid(daemon_uid),
+    };
+    // Persist the run before deletion. A crash between these steps replays the same key.
+    let outcome = commands
+        .apply(pool, ctx, cmd)
+        .await
+        .map_err(|err| anyhow::anyhow!("could not apply queued prompt: {err:?}"))?;
+    let mut tx = pool.begin().await?;
+    if let Some(prompts) = delete(&mut tx, session_id, front.id).await? {
+        publish_queue_event(
+            tx,
+            subscriptions,
+            session_id,
+            EventBody::PendingPromptsChanged { prompts },
+        )
+        .await?;
     } else {
-        // PEEK the front prompt without removing it. The `SubmitUserInput` must be
-        // applied — and thus durably recorded — BEFORE the prompt leaves the queue.
-        // Removing first (the F4 bug) and then crashing before `commands.apply`
-        // recorded the command loses the prompt entirely: startup would see neither
-        // a queued prompt nor a `SubmitUserInput`. Applying first guarantees that
-        // after any crash the prompt is either STILL queued (apply not yet
-        // committed) or ALREADY a recorded command (apply committed) — never
-        // neither. The `prompt-queue:{id}` idempotency key makes a re-apply after
-        // such a crash return the SAME run instead of starting a second one, and
-        // the removal below is idempotent (it no-ops if a prior drain removed it).
-        let front = snapshot_pool(pool, session_id).await?.into_iter().next();
-        if let Some(front) = front {
-            let prompt_id = front.id;
-            let text = front.text.clone();
-            let mode = front.mode;
-
-            let cmd_body = CommandBody::SubmitUserInput {
-                session_id,
-                text: text.clone(),
-                mode,
-                model: None,
-                envelope: None,
-            };
-            let cmd = Command {
-                command_id: CommandId::new(),
-                idempotency_key: format!("prompt-queue:{prompt_id}"),
-                expected_revision: None,
-                body: cmd_body.clone(),
-            };
-            let ctx = ApplyContext {
-                client_id: ClientId::new(),
-                role: ClientRole::Contributor,
-                principal: PeerPrincipal::from_uid(daemon_uid),
-            };
-
-            match commands.apply(pool, ctx, cmd).await {
-                Ok(outcome) => {
-                    // The command is durably recorded. NOW remove the prompt and
-                    // emit `PendingPromptsChanged`. A crash before this leaves the
-                    // prompt queued; the next drain re-applies idempotently (same
-                    // run) and completes the removal.
-                    let mut tx = pool.begin().await?;
-                    if let Some(remaining) = delete(&mut tx, session_id, prompt_id).await? {
-                        let seq = crate::commands::next_sequence(&mut *tx, session_id).await?;
-                        let actor = Actor::System;
-                        let body = EventBody::PendingPromptsChanged { prompts: remaining };
-                        crate::commands::append_event(
-                            &mut tx,
-                            session_id,
-                            seq,
-                            &actor,
-                            &body,
-                            &Utc::now().to_rfc3339(),
-                            None,
-                        )
-                        .await?;
-                        tx.commit().await?;
-                        subscriptions.publish(
-                            session_id,
-                            SessionEvent {
-                                sequence: u64::try_from(seq)?,
-                                occurred_at: Utc::now(),
-                                causation_id: None,
-                                correlation_id: None,
-                                actor,
-                                body,
-                            },
-                        );
-                    } else {
-                        // A concurrent drain already removed it — nothing to emit.
-                        tx.rollback().await?;
-                    }
-
-                    if let (true, Some(run_id), Some(exec)) =
-                        (outcome.newly_applied, outcome.created_run, executor)
-                    {
-                        let provenance = crate::commands::session_run_provenance(pool, session_id)
-                            .await
-                            .unwrap_or_default();
-                        exec.spawn_run(RunLaunch {
-                            session_id,
-                            run_id,
-                            objective: text,
-                            mode,
-                            repository: resolve_run_repository(provenance.repository.as_deref()),
-                            model: provenance.model,
-                            prior: Vec::new(),
-                        });
-                    }
-                }
-                Err(err) => {
-                    // The prompt was never removed, so it stays queued for the next
-                    // drain — no data loss, nothing to requeue. Surfaced as a drain
-                    // FAILURE rather than swallowed: the caller's retry timer is
-                    // what makes "the next drain" actually happen, and swallowing
-                    // it left the prompt queued with nothing scheduled to try
-                    // again (the drainer parks on its subscription, and no event
-                    // is coming for a session with no live run).
-                    tracing::error!(error = ?err, "failed to apply queued prompt as SubmitUserInput; leaving it queued for retry");
-                    return Err(anyhow::anyhow!(
-                        "could not apply queued prompt as SubmitUserInput: {err:?}"
-                    ));
-                }
-            }
-        }
+        tx.rollback().await?;
     }
 
+    if let (true, Some(run_id), Some(exec)) = (outcome.newly_applied, outcome.created_run, executor)
+    {
+        exec.spawn_run(RunLaunch {
+            session_id,
+            run_id,
+            objective: front.text,
+            mode: front.mode,
+            repository: resolve_run_repository(provenance.repository.as_deref()),
+            model: provenance.model,
+            prior: Vec::new(),
+        });
+    }
+    Ok(())
+}
+
+async fn queued_run(
+    pool: &SqlitePool,
+    front: &QueueEntry,
+) -> anyhow::Result<(Command, crate::commands::SessionRunProvenance)> {
+    let session_id = front.session_id;
+    let mut provenance = crate::commands::session_run_provenance(pool, session_id).await?;
+    let body = match &front.model {
+        None => CommandBody::SubmitUserInput {
+            session_id,
+            text: front.text.clone(),
+            mode: front.mode,
+            model: None,
+            envelope: None,
+        },
+        Some(selection) => {
+            provenance.model = match selection {
+                QueuedModel::Pinned(id) => Some(id.clone()),
+                QueuedModel::Automatic => None,
+            };
+            // StartRun can clear a prior pin. SubmitUserInput with no model inherits it.
+            CommandBody::StartRun {
+                session_id,
+                objective: front.text.clone(),
+                mode: front.mode,
+                repository: provenance.repository.clone(),
+                model: provenance.model.clone(),
+            }
+        }
+    };
+    let cmd = Command {
+        command_id: CommandId::new(),
+        idempotency_key: format!("prompt-queue:{}", front.id),
+        expected_revision: None,
+        body,
+    };
+    Ok((cmd, provenance))
+}
+
+/// The loop invokes this at a safe point. Dequeue and append the authoritative
+/// transcript record together. A crash can leave either a pending prompt or a
+/// replayable user turn, never just an unacknowledged in-memory channel send.
+pub async fn apply_steering(
+    pool: &SqlitePool,
+    session_id: SessionId,
+    run_id: codypendent_protocol::RunId,
+) -> anyhow::Result<Vec<SessionEvent>> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !matches!(
+        projections::load_run_state(&mut *tx, run_id).await?,
+        Some(RunState::Running)
+    ) {
+        return Ok(vec![]);
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id,text FROM pending_prompts WHERE session_id=? AND delivery='steer'
+         AND (target_run IS NULL OR target_run=?) AND EXISTS (
+             SELECT 1 FROM runs WHERE id=? AND session_id=pending_prompts.session_id
+         ) ORDER BY position, id",
+    )
+    .bind(session_id.to_string())
+    .bind(run_id.to_string())
+    .bind(run_id.to_string())
+    .fetch_all(&mut *tx)
+    .await?;
+    if rows.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut bodies = Vec::new();
+    for (id, text) in rows {
+        sqlx::query("DELETE FROM pending_prompts WHERE id=?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        bodies.push(EventBody::SteeringApplied {
+            run_id,
+            prompt_id: Some(id.parse()?),
+            text: Some(text),
+        });
+    }
+    bodies.push(EventBody::PendingPromptsChanged {
+        prompts: snapshot(&mut tx, session_id).await?,
+    });
+    let mut events = Vec::new();
+    for body in bodies {
+        let seq = crate::commands::next_sequence(&mut *tx, session_id).await?;
+        let occurred_at = Utc::now();
+        crate::commands::append_event(
+            &mut tx,
+            session_id,
+            seq,
+            &Actor::System,
+            &body,
+            &occurred_at.to_rfc3339(),
+            None,
+        )
+        .await?;
+        events.push(SessionEvent {
+            sequence: seq.try_into()?,
+            occurred_at,
+            causation_id: None,
+            correlation_id: None,
+            actor: Actor::System,
+            body,
+        });
+    }
+    tx.commit().await?;
+    Ok(events)
+}
+
+async fn publish_queue_event(
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    subscriptions: &SubscriptionHub,
+    session_id: SessionId,
+    body: EventBody,
+) -> anyhow::Result<()> {
+    let seq = crate::commands::next_sequence(&mut *tx, session_id).await?;
+    let occurred_at = Utc::now();
+    let actor = Actor::System;
+    crate::commands::append_event(
+        &mut tx,
+        session_id,
+        seq,
+        &actor,
+        &body,
+        &occurred_at.to_rfc3339(),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    subscriptions.publish(
+        session_id,
+        SessionEvent {
+            sequence: u64::try_from(seq)?,
+            occurred_at,
+            causation_id: None,
+            correlation_id: None,
+            actor,
+            body,
+        },
+    );
     Ok(())
 }
 
@@ -985,7 +924,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enqueue_dedupes_by_text_and_steer_goes_front() {
+    async fn enqueue_preserves_deliberate_repeats_and_steer_goes_front() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = test_pool(tmp.path()).await;
         let session_id = SessionId::new();
@@ -1040,7 +979,7 @@ mod tests {
         assert_eq!(s3[1].text, "Prompt A");
         assert_eq!(s3[2].text, "Prompt B");
 
-        // Re-queue B with Steer -> dedupes B and moves to front
+        // Re-queue B with Steer. The original stays at the back.
         let s4 = enqueue(
             &mut tx,
             session_id,
@@ -1050,7 +989,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(s4.len(), 3);
+        assert_eq!(s4.len(), 4);
+        assert_ne!(s4[0].id, s4[3].id);
+        assert_eq!(s4[3], s2[1]);
         assert_eq!(s4[0].text, "Prompt B");
         assert_eq!(s4[0].delivery, PromptDelivery::Steer);
         assert_eq!(s4[1].text, "Prompt C");
@@ -1140,11 +1081,12 @@ mod tests {
 
         let mut tx = pool.begin().await.unwrap();
 
-        enqueue(
+        enqueue_with_model(
             &mut tx,
             session_id,
             "Queue 1",
             AgentMode::Build,
+            Some(QueuedModel::Automatic),
             PromptDelivery::Queue,
         )
         .await
@@ -1189,6 +1131,11 @@ mod tests {
         assert_eq!(after_requeue.len(), 2);
         assert_eq!(after_requeue[0].text, "Queue 1");
         assert_eq!(after_requeue[1].text, "Queue 3");
+        let front = peek_front(&mut tx, session_id, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(front.model, Some(QueuedModel::Automatic));
 
         // clear empties queue
         let cleared = clear(&mut tx, session_id).await.unwrap();
@@ -1200,17 +1147,119 @@ mod tests {
 
     /// A `RunExecutor` that records every `steer_run` call and returns a fixed
     /// result, so a test can assert delivery happened at-most-once.
+    #[derive(Default)]
     struct RecordingExecutor {
+        launches: std::sync::Mutex<Vec<RunLaunch>>,
         steers: std::sync::Mutex<Vec<(codypendent_protocol::RunId, String)>>,
         steer_returns: bool,
     }
 
     impl RunExecutor for RecordingExecutor {
-        fn spawn_run(&self, _launch: RunLaunch) {}
+        fn spawn_run(&self, launch: RunLaunch) {
+            self.launches.lock().unwrap().push(launch);
+        }
         fn steer_run(&self, run_id: codypendent_protocol::RunId, text: String) -> bool {
             self.steers.lock().unwrap().push((run_id, text));
             self.steer_returns
         }
+    }
+
+    #[tokio::test]
+    async fn queued_model_survives_reopen_and_matches_the_run_ledger() {
+        use codypendent_protocol::ModelId;
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let session_id = SessionId::new();
+        crate::ledger::create_session(&pool, session_id, "queue")
+            .await
+            .unwrap();
+        let commands = CommandProcessor::default();
+        let ctx = ApplyContext {
+            client_id: ClientId::new(),
+            role: ClientRole::Contributor,
+            principal: PeerPrincipal::from_uid(1000),
+        };
+        let command = |body| Command {
+            command_id: CommandId::new(),
+            idempotency_key: CommandId::new().to_string(),
+            expected_revision: None,
+            body,
+        };
+        let hosted = ModelId(codypendent_protocol::HOSTED_AUTO_MODEL_ID.into());
+        let critique = ModelId(codypendent_protocol::HOSTED_CRITIQUE_MODEL_ID.into());
+        let local = ModelId("local".into());
+        let repo = tmp.path().to_string_lossy().into_owned();
+        let start = command(CommandBody::StartRun {
+            session_id,
+            objective: "first".into(),
+            mode: AgentMode::Build,
+            repository: Some(repo.clone()),
+            model: Some(hosted.clone()),
+        });
+        commands.apply(&pool, ctx.clone(), start).await.unwrap();
+        for (text, model) in [
+            ("legacy", None),
+            ("switch", Some(QueuedModel::Pinned(hosted.clone()))),
+            ("switch", Some(QueuedModel::Pinned(local.clone()))),
+            ("critique", Some(QueuedModel::Pinned(critique.clone()))),
+            ("automatic", Some(QueuedModel::Automatic)),
+        ] {
+            let next = command(CommandBody::QueuePrompt {
+                session_id,
+                text: text.into(),
+                mode: AgentMode::Ask,
+                model,
+                delivery: PromptDelivery::Queue,
+            });
+            commands.apply(&pool, ctx.clone(), next).await.unwrap();
+        }
+        pool.close().await;
+        let pool = test_pool(tmp.path()).await;
+        let recorder = Arc::new(RecordingExecutor::default());
+        let exec: Arc<dyn RunExecutor> = recorder.clone();
+        for (text, expected) in [
+            ("legacy", Some(hosted.clone())),
+            ("switch", Some(hosted)),
+            ("switch", Some(local)),
+            ("critique", Some(critique)),
+            ("automatic", None),
+        ] {
+            sqlx::query("UPDATE runs SET state = 'Completed'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            drain_prompt_queue_once(
+                &pool,
+                &commands,
+                commands.subscriptions(),
+                Some(&exec),
+                1000,
+                session_id,
+            )
+            .await
+            .unwrap();
+            let launch = recorder.launches.lock().unwrap().pop().unwrap();
+            assert_eq!(launch.objective, text);
+            assert_eq!(launch.mode, AgentMode::Ask);
+            assert_eq!(launch.model, expected);
+            assert_eq!(launch.repository, tmp.path());
+            let origin = crate::commands::run_launch_provenance(&pool, launch.run_id, session_id)
+                .await
+                .unwrap();
+            assert_eq!(origin.model, expected);
+            assert_eq!(origin.repository.as_ref(), Some(&repo));
+            sqlx::query("UPDATE runs SET state = 'Failed' WHERE id = ?")
+                .bind(launch.run_id.to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
+            let retry =
+                crate::commands::run_retry_defaults(&pool, launch.run_id, session_id, &repo)
+                    .await
+                    .unwrap();
+            assert_eq!(retry, (AgentMode::Ask, expected));
+        }
+        assert!(snapshot_pool(&pool, session_id).await.unwrap().is_empty());
     }
 
     async fn seed_running_run(
@@ -1231,11 +1280,8 @@ mod tests {
         run_id
     }
 
-    /// F3: steering consumption is durable BEFORE external delivery, so a failure
-    /// after delivery cannot re-deliver. After one drain the steer is gone from
-    /// the queue, and a second drain (modelling recovery) delivers nothing again.
     #[tokio::test]
-    async fn steer_is_consumed_before_delivery_and_never_redelivered() {
+    async fn steering_waits_for_loop_ack_and_replays_once() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = test_pool(tmp.path()).await;
         let session_id = SessionId::new();
@@ -1259,8 +1305,8 @@ mod tests {
         let commands = CommandProcessor::default();
         let subs = commands.subscriptions().clone();
         let recorder = Arc::new(RecordingExecutor {
-            steers: std::sync::Mutex::new(Vec::new()),
             steer_returns: true,
+            ..Default::default()
         });
         let exec: Arc<dyn RunExecutor> = recorder.clone();
 
@@ -1268,23 +1314,17 @@ mod tests {
             .await
             .unwrap();
 
-        // Delivered exactly once, and the queue is now empty (consumption durable).
-        {
-            let steers = recorder.steers.lock().unwrap();
-            assert_eq!(steers.len(), 1);
-            assert_eq!(steers[0].0, run_id);
-        }
-        assert!(snapshot_pool(&pool, session_id).await.unwrap().is_empty());
-
-        // A second drain (recovery re-run) must NOT re-deliver the same steer.
-        drain_prompt_queue_once(&pool, &commands, &subs, Some(&exec), 1000, session_id)
-            .await
-            .unwrap();
-        assert_eq!(
-            recorder.steers.lock().unwrap().len(),
-            1,
-            "steer must not be re-delivered on recovery"
+        assert_eq!(snapshot_pool(&pool, session_id).await.unwrap().len(), 1);
+        assert!(recorder.steers.lock().unwrap().is_empty());
+        let events = apply_steering(&pool, session_id, run_id).await.unwrap();
+        assert!(
+            matches!(&events[0].body, EventBody::SteeringApplied {text:Some(text),prompt_id:Some(_),..} if text=="steer this")
         );
+        assert!(snapshot_pool(&pool, session_id).await.unwrap().is_empty());
+        assert!(apply_steering(&pool, session_id, run_id)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     /// F4: the queued prompt is applied as a `SubmitUserInput` (and durably

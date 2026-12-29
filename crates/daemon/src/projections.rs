@@ -238,7 +238,7 @@ pub async fn set_run_state_if_legal(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!("UPDATE runs SET state = ? WHERE id = ? AND state IN ({placeholders})");
-    let mut query = sqlx::query(&sql)
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(run_state_to_db(state))
         .bind(run_id.to_string());
     for from in legal_from {

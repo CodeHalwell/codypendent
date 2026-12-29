@@ -1,5 +1,5 @@
 import { PageSection, PageShell } from "./PageShell.js";
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { useLoadOnMount } from "../useLoadOnMount.js";
 import type { RepositorySelection } from "../localConfig.js";
 
@@ -25,25 +25,22 @@ import type { RepositorySelection } from "../localConfig.js";
  *
  * Changing the selection needs a reconnect, because the repository is bound
  * into the connection's `CreateSession`/`AttachSession`/`StartRun` commands.
- * That is stated rather than done silently.
+ * The app waits for this binding before publishing a new selection.
  */
 export interface RepoPickerProps {
   /** Read the current selection. Rejecting means we do not know — not "none". */
   onLoad: () => Promise<RepositorySelection | null>;
   /** Open the native folder picker. Resolves `null` when dismissed. */
   onPick: () => Promise<RepositorySelection | null>;
+  /** Create a fresh checkout and detach from the previous chat. */
+  onScratch?: () => Promise<RepositorySelection>;
+  onScratchReady?: () => void;
   /** Select a typed path, through the same gate. */
   onSetPath?: (path: string) => Promise<RepositorySelection>;
   /** Forget the selection. */
   onClear?: () => Promise<void>;
-  /**
-   * Re-establish the daemon connection so the new repository is bound into it.
-   * Omitted when the client is not connected, in which case the view says the
-   * selection applies on the next connection.
-   */
-  onReconnect?: () => Promise<void>;
-  /** Whether a daemon connection is currently held. */
-  connected?: boolean;
+  activeProject?: RepositorySelection | null;
+  baseline?: (path: string, value?: "head" | "working-copy") => Promise<string>;
 }
 
 type Status =
@@ -63,17 +60,29 @@ const panel: React.CSSProperties = {
 export const RepoPicker: React.FC<RepoPickerProps> = ({
   onLoad,
   onPick,
+  onScratch,
+  onScratchReady,
   onSetPath,
   onClear,
-  onReconnect,
-  connected = false,
+  activeProject,
+  baseline,
 }) => {
   const [status, setStatus] = useState<Status>({ kind: "loading" });
   const [refusal, setRefusal] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [typedPath, setTypedPath] = useState("");
-  const [pendingReconnect, setPendingReconnect] = useState(false);
+  const [startTree, setStartTree] = useState<string | null>(null);
+  const root = activeProject?.path;
+  useEffect(() => {
+    if (activeProject !== undefined) setStatus({ kind: "loaded", selection: activeProject });
+    setStartTree(null);
+    if (!root || !baseline) return;
+    let live = true;
+    void baseline(root).then(value => { if (live) setStartTree(value); })
+      .catch(error => { if (live) setRefusal(describe(error)); });
+    return () => { live = false; };
+  }, [activeProject, root, baseline]);
 
   const load = useCallback(async () => {
     setStatus({ kind: "loading" });
@@ -95,15 +104,19 @@ export const RepoPicker: React.FC<RepoPickerProps> = ({
     setStatus({ kind: "loaded", selection });
     setRefusal(null);
     setNote(null);
-    setPendingReconnect(true);
   };
 
-  const pick = async () => {
+  const pick = async (scratch=false) => {
     setBusy(true);
     setRefusal(null);
     setNote(null);
     try {
-      adopt(await onPick(), "No folder chosen — the repository is unchanged.");
+      if (scratch && onScratch) {
+        adopt(await onScratch(), "");
+        onScratchReady?.();
+      } else {
+        adopt(await onPick(), "No folder chosen — the repository is unchanged.");
+      }
     } catch (error) {
       setRefusal(describe(error));
     } finally {
@@ -112,7 +125,7 @@ export const RepoPicker: React.FC<RepoPickerProps> = ({
   };
 
   const submitTyped = async () => {
-    if (!onSetPath || typedPath.trim().length === 0) {
+    if (busy || !onSetPath || typedPath.trim().length === 0) {
       return;
     }
     setBusy(true);
@@ -137,23 +150,6 @@ export const RepoPicker: React.FC<RepoPickerProps> = ({
     try {
       await onClear();
       setStatus({ kind: "loaded", selection: null });
-      setPendingReconnect(true);
-    } catch (error) {
-      setRefusal(describe(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const reconnect = async () => {
-    if (!onReconnect) {
-      return;
-    }
-    setBusy(true);
-    try {
-      await onReconnect();
-      setPendingReconnect(false);
-      setNote("Reconnected — new sessions will use this repository.");
     } catch (error) {
       setRefusal(describe(error));
     } finally {
@@ -239,31 +235,23 @@ export const RepoPicker: React.FC<RepoPickerProps> = ({
         </div>
       )}
 
-      {pendingReconnect && (
-        <div
-          data-testid="repo-reconnect"
-          role="status"
-          style={{
-            ...panel,
-            marginTop: 12,
-            background: "var(--cody-warning-bg)",
-            borderColor: "var(--cody-warning-border)",
-            color: "var(--cody-warning)",
-            fontSize: 13,
-          }}
-        >
-          Reconnect to apply this project to new chats and runs.
-          {connected && onReconnect ? (
-            <button onClick={() => void reconnect()} disabled={busy} style={buttonStyle} data-testid="repo-reconnect-now">
-              Reconnect now
-            </button>
-          ) : (
-            <span> It will apply on the next connection.</span>
-          )}
-        </div>
+      {root && baseline && startTree && (
+        <PageSection title="Starting tree for new Builds" description="Continuations still use the previous run’s snapshot.">
+          <select aria-label="Starting tree" value={startTree} disabled={busy}
+            onChange={event => {
+              const value = event.target.value === "working-copy" ? "working-copy" : "head";
+              setBusy(true);
+              setRefusal(null);
+              void baseline(root, value).then(setStartTree).catch(error => setRefusal(describe(error))).finally(() => setBusy(false));
+            }}>
+            <option value="head">Latest commit (HEAD)</option>
+            <option value="working-copy">Working copy including saved changes</option>
+          </select>
+        </PageSection>
       )}
 
       <div style={{ display: "flex", gap: 8, marginTop: 16, flexWrap: "wrap" }}>
+        {onScratch && <button type="button" onClick={()=>void pick(true)} disabled={busy} style={buttonStyle}>Scratch chat · new empty project</button>}
         <button onClick={() => void pick()} disabled={busy} style={primaryButtonStyle} data-testid="repo-pick">
           Choose folder…
         </button>

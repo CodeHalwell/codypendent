@@ -22,7 +22,7 @@ use codypendent_protocol::{
     TextEdit, ToolId, TriggerSource, UserId, WorkflowCatalog, WorkflowId, WorkspaceEdit,
     WorkspaceId,
 };
-use schemars::gen::SchemaSettings;
+use schemars::generate::SchemaSettings;
 use schemars::JsonSchema;
 use serde_json::Value;
 

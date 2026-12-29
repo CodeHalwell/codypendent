@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{ensure, Result};
 use codypendent_daemon::policy::{PathScope, ScopeVerdict};
 use codypendent_knowledge::codegraph::python_test_fingerprints;
+use sha2::{Digest, Sha256};
 
 use crate::tools::secure_fs::open_read;
 
-const MAX_TEST_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_TEST_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ISSUES: usize = 16;
 
@@ -24,23 +25,24 @@ enum SuppliedFile {
 }
 
 impl SuppliedTests {
-    pub(crate) fn capture(worktree: &Path, objective: &str, scope: &PathScope) -> Result<Self> {
+    #[cfg(test)]
+    fn capture(worktree: &Path, objective: &str, scope: &PathScope) -> Result<Self> {
+        Self::capture_with_inherited(worktree, objective, scope, &BTreeMap::new())
+    }
+
+    pub(crate) fn capture_with_inherited(
+        worktree: &Path,
+        objective: &str,
+        scope: &PathScope,
+        inherited: &BTreeMap<PathBuf, [u8; 32]>,
+    ) -> Result<Self> {
         let mut snapshot = Self::default();
         if supplied_test_edits_requested(objective) {
             return Ok(snapshot);
         }
         let root = worktree.canonicalize()?;
-        let denied = scope.deny.clone();
         let mut total_bytes = 0;
-        for entry in ignore::WalkBuilder::new(&root)
-            .git_global(false)
-            .follow_links(false)
-            .filter_entry(move |entry| {
-                retain_source_directory(entry)
-                    && !denied.iter().any(|path| entry.path().starts_with(path))
-            })
-            .build()
-        {
+        for entry in source_walk(&root, scope).build() {
             let entry = entry?;
             let relative = entry.path().strip_prefix(&root)?;
             if !entry.file_type().is_some_and(|kind| kind.is_file())
@@ -55,6 +57,13 @@ impl SuppliedTests {
                 total_bytes <= MAX_TOTAL_BYTES,
                 "supplied test sources exceed verification size limit"
             );
+            // Only a byte-for-byte match for an earlier daemon-reviewed
+            // addition belongs to this session. A user change restores protection.
+            if inherited.get(relative).is_some_and(|digest| {
+                *digest == <[u8; 32]>::from(Sha256::digest(source.as_bytes()))
+            }) {
+                continue;
+            }
             snapshot
                 .files
                 .insert(relative.to_owned(), baseline(relative, source));
@@ -168,16 +177,88 @@ fn supplied_test_edits_requested(objective: &str) -> bool {
     permits_change
 }
 
+fn source_walk(root: &Path, scope: &PathScope) -> ignore::WalkBuilder {
+    let denied = scope.deny.clone();
+    let mut walk = ignore::WalkBuilder::new(root);
+    walk.git_global(false)
+        .follow_links(false)
+        .filter_entry(move |entry| {
+            retain_source_directory(entry)
+                && !denied.iter().any(|path| entry.path().starts_with(path))
+        });
+    walk
+}
+
+pub(crate) fn workspace_digest(root: &Path, scope: &PathScope) -> Result<String> {
+    let root = root.canonicalize()?;
+    let paths = workspace_files(&root, scope)?;
+    digest_files(&root, scope, &paths)
+}
+
+// ACP reports the command as it starts. Freeze membership before opening
+// and hashing potentially hundreds of MB, so a test that creates fixtures
+// during that work cannot retroactively add them to the starting snapshot.
+// The completion and final snapshots each enumerate the workspace afresh.
+fn workspace_files(root: &Path, scope: &PathScope) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let entries = source_walk(root, scope)
+        .hidden(false)
+        .parents(false)
+        .require_git(false)
+        .sort_by_file_path(Path::cmp)
+        .build();
+    for (index, entry) in entries.enumerate() {
+        ensure!(
+            index < 100_000,
+            "workspace exceeds verification entry limit"
+        );
+        let entry = entry?;
+        if entry.file_type().is_some_and(|kind| kind.is_file()) {
+            paths.push(entry.into_path());
+        }
+    }
+    Ok(paths)
+}
+
+fn digest_files(root: &Path, scope: &PathScope, paths: &[PathBuf]) -> Result<String> {
+    let mut digest = Sha256::new();
+    let mut remaining = 512 * 1024 * 1024u64;
+    let mut buffer = [0u8; 8192];
+    for path in paths {
+        if !scope.allows(path) {
+            continue;
+        }
+        let mut file = open_read(path, scope)?.file.take(remaining + 1);
+        let mut contents = Sha256::new();
+        loop {
+            let bytes = file.read(&mut buffer)?;
+            if bytes == 0 {
+                break;
+            }
+            ensure!(
+                bytes as u64 <= remaining,
+                "workspace exceeds verification byte limit"
+            );
+            contents.update(&buffer[..bytes]);
+            remaining -= bytes as u64;
+        }
+        digest.update(path.strip_prefix(root)?.as_os_str().as_encoded_bytes());
+        digest.update([0]);
+        digest.update(contents.finalize());
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
 fn retain_source_directory(entry: &ignore::DirEntry) -> bool {
     entry.depth() == 0
         || !entry.file_type().is_some_and(|kind| kind.is_dir())
         || !matches!(
             entry.file_name().to_str(),
-            Some("node_modules" | "__pycache__" | ".git" | ".venv" | "target")
+            Some("node_modules" | "__pycache__" | ".pytest_cache" | ".git" | ".venv" | "target")
         )
 }
 
-fn is_test_source(relative: &Path) -> bool {
+pub(crate) fn is_test_source(relative: &Path) -> bool {
     let Some(stem) = relative.file_stem().and_then(|name| name.to_str()) else {
         return false;
     };
@@ -245,6 +326,28 @@ mod tests {
 
     fn scope(root: &Path) -> Result<PathScope> {
         Ok(PathScope::new(vec![root.canonicalize()?], Vec::new()))
+    }
+
+    #[test]
+    fn verification_freezes_paths_before_hashing_and_rechecks_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let scope = scope(&root)?;
+        let source = root.join("source.py");
+        std::fs::write(&source, "original")?;
+        let before = workspace_digest(&root, &scope)?;
+        let paths = workspace_files(&root, &scope)?;
+        let fixture = tempfile::tempdir_in(&root)?;
+        std::fs::write(fixture.path().join("report.json"), "{}")?;
+        assert_eq!(digest_files(&root, &scope, &paths)?, before);
+        assert_ne!(workspace_digest(&root, &scope)?, before);
+        fixture.close()?;
+        assert_eq!(workspace_digest(&root, &scope)?, before);
+        std::fs::write(&source, "changed")?;
+        assert_ne!(digest_files(&root, &scope, &paths)?, before);
+        std::fs::remove_file(source)?;
+        assert!(digest_files(&root, &scope, &paths).is_err());
+        Ok(())
     }
 
     #[test]

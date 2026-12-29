@@ -5,8 +5,7 @@
       "description": "Add member to team request.",
       "properties": {
         "user_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/UserId"
         }
       },
       "required": [
@@ -21,12 +20,12 @@
           "type": "string"
         },
         "slug": {
-          "type": "string"
+          "$ref": "#/definitions/TeamSlug"
         }
       },
       "required": [
-        "display_name",
-        "slug"
+        "slug",
+        "display_name"
       ],
       "type": "object"
     },
@@ -42,13 +41,16 @@
           "type": "string"
         },
         {
+          "const": "unknown",
           "description": "Unrecognized or newer state. Never treated as active membership.",
-          "enum": [
-            "unknown"
-          ],
           "type": "string"
         }
       ]
+    },
+    "OrganizationId": {
+      "description": "Stable identity of an organization.",
+      "format": "uuid",
+      "type": "string"
     },
     "OrganizationMembership": {
       "description": "Organization membership binding a user to an organization.",
@@ -65,22 +67,20 @@
           ]
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "state": {
           "$ref": "#/definitions/MembershipState"
         },
         "user_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/UserId"
         }
       },
       "required": [
-        "created_at",
         "organization_id",
+        "user_id",
         "state",
-        "user_id"
+        "created_at"
       ],
       "type": "object"
     },
@@ -95,25 +95,28 @@
           "type": "string"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/TeamId"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "slug": {
-          "type": "string"
+          "$ref": "#/definitions/TeamSlug"
         }
       },
       "required": [
-        "created_at",
-        "display_name",
         "id",
         "organization_id",
-        "slug"
+        "slug",
+        "display_name",
+        "created_at"
       ],
       "type": "object"
+    },
+    "TeamId": {
+      "description": "Stable identity of a team (or workspace) within an organization.",
+      "format": "uuid",
+      "type": "string"
     },
     "TeamMember": {
       "description": "Team member association.",
@@ -123,20 +126,22 @@
           "type": "string"
         },
         "team_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/TeamId"
         },
         "user_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/UserId"
         }
       },
       "required": [
-        "joined_at",
         "team_id",
-        "user_id"
+        "user_id",
+        "joined_at"
       ],
       "type": "object"
+    },
+    "TeamSlug": {
+      "description": "A validated URL-safe slug for teams and workspaces.",
+      "type": "string"
     },
     "UpdateTeamRequest": {
       "description": "Request to update an existing team or workspace.",
@@ -150,6 +155,11 @@
       },
       "type": "object"
     },
+    "UserId": {
+      "description": "Stable identity of a human user in the control plane.",
+      "format": "uuid",
+      "type": "string"
+    },
     "Workspace": {
       "description": "Workspace projection (representing team / workspace environment).",
       "properties": {
@@ -161,25 +171,28 @@
           "type": "string"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/WorkspaceId"
         },
         "organization_id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/OrganizationId"
         },
         "slug": {
-          "type": "string"
+          "$ref": "#/definitions/TeamSlug"
         }
       },
       "required": [
-        "created_at",
-        "display_name",
         "id",
         "organization_id",
-        "slug"
+        "slug",
+        "display_name",
+        "created_at"
       ],
       "type": "object"
+    },
+    "WorkspaceId": {
+      "description": "Stable identity of a workspace within an organization (alias/equivalent to TeamId).",
+      "format": "uuid",
+      "type": "string"
     }
   },
   "properties": {
@@ -209,13 +222,13 @@
     }
   },
   "required": [
-    "add_member",
-    "create_team",
-    "membership",
-    "membership_state",
     "team",
+    "membership_state",
     "team_member",
+    "membership",
+    "create_team",
     "update_team",
+    "add_member",
     "workspace"
   ],
   "title": "WorkspaceCatalog",

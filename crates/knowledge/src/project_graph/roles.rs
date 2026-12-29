@@ -66,6 +66,7 @@ fn test_path(name: &str, parts: &[&str]) -> bool {
     parts
         .iter()
         .any(|v| matches!(*v, "tests" | "test" | "__tests__" | "spec"))
+        || matches!(name, "tests.rs" | "tests.py" | "test.rs" | "test.py")
         || name.starts_with("test_")
         || ["_test.", ".test.", ".spec."]
             .iter()

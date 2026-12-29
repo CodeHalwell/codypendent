@@ -111,7 +111,7 @@ impl<'a> Transfer<'a> {
         self.digest.update(&bytes);
         self.offset = length;
         if eof {
-            let actual = format!("{:x}", self.digest.clone().finalize());
+            let actual = hex::encode(self.digest.clone().finalize());
             if actual != self.artifact.sha256 {
                 bail!("artifact digest mismatch: the contents did not match the digest on its reference");
             }
@@ -216,7 +216,7 @@ mod tests {
             id: ArtifactId::new(),
             media_type: "application/octet-stream".into(),
             byte_length: bytes.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: hex::encode(Sha256::digest(bytes)),
             sensitivity: DataClassification::Confidential,
         }
     }
@@ -469,7 +469,7 @@ mod tests {
             digest.update(&block);
         }
         let mut reference = artifact(b"");
-        reference.sha256 = format!("{:x}", digest.finalize());
+        reference.sha256 = hex::encode(digest.finalize());
         reference.byte_length = 65 * u64::from(ARTIFACT_CHUNK_BYTES);
         let mut peer = Repeated {
             reference: reference.clone(),

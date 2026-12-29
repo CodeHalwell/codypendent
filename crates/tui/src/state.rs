@@ -5,6 +5,8 @@
 //! derived deterministically from the ordered [`SessionEvent`] stream plus local
 //! navigation, so replaying the same events yields the same state.
 
+pub(crate) mod activity;
+
 use std::cell::{Cell, RefCell, RefMut};
 
 use chrono::{DateTime, Utc};
@@ -588,6 +590,11 @@ pub enum Overlay {
         query: String,
         selected: usize,
     },
+    /// The `/layout` picker. The cursor indexes the currently filtered choices.
+    RunLayoutPicker {
+        query: String,
+        selected: usize,
+    },
     /// The theme picker, opened from the command palette's `/theme` entry: the
     /// seven built-in variants plus any data-only packs the CLI loaded at boot
     /// ([`AppState::themes`]). The same filter/selection shape as
@@ -1088,7 +1095,11 @@ impl TranscriptEntry {
             | TranscriptEntry::Patch(_)
             | TranscriptEntry::Backstage { .. }
             | TranscriptEntry::Reasoning { .. } => true,
-            TranscriptEntry::Note { text, .. } => text.lines().count() > NOTE_INLINE_LINE_THRESHOLD,
+            TranscriptEntry::Note { text, .. } => {
+                text.lines().count() > NOTE_INLINE_LINE_THRESHOLD
+                    || activity::recovery_note(text).is_some()
+                    || activity::subscription_receipt(text).is_some()
+            }
             TranscriptEntry::Completed { disposition, .. } => {
                 matches!(disposition, RunDisposition::Failed { .. })
             }
@@ -1098,6 +1109,28 @@ impl TranscriptEntry {
 }
 
 pub use crate::failure::sanitize_failure_text;
+
+/// Verification happens after the provider has responded. Classify it before
+/// guessing an ACP phase or interpreting "timed out" as a network error.
+pub(crate) fn verification_failure(
+    reason: &str,
+    error: Option<&codypendent_protocol::CodypendentError>,
+) -> Option<String> {
+    const HEADING: &str = "Build verification failed";
+    let is_verification = match error {
+        Some(error) => error.code == "run.verification-failed",
+        None => reason.starts_with(HEADING),
+    };
+    if !is_verification {
+        return None;
+    }
+    let safe = sanitize_failure_text(reason);
+    if safe.starts_with(HEADING) {
+        Some(safe)
+    } else {
+        Some(format!("{HEADING}. {safe}"))
+    }
+}
 
 /// Provider/model/phase metadata projected from an ACP model id plus its
 /// sanitized error chain. Kept in state so graphical, cooked, and clipboard
@@ -1365,6 +1398,7 @@ pub struct RunView {
     pub entry_times: Vec<DateTime<Utc>>,
     /// Selected transcript entry (for expand / detail).
     pub transcript_selected: usize,
+    pub(crate) groups: activity::Groups,
     /// Transcript scroll offset in rows (used only when not following).
     /// `u32`, not `u16`: one run holds up to `MAX_TRANSCRIPT_ENTRIES` (2000)
     /// entries and a single model entry may be `MAX_MODEL_ENTRY_BYTES`
@@ -1403,6 +1437,7 @@ impl RunView {
             transcript: Vec::new(),
             entry_times: Vec::new(),
             transcript_selected: 0,
+            groups: activity::Groups::default(),
             scroll: 0,
             follow: true,
         }
@@ -1886,6 +1921,24 @@ pub struct ModelContextEdit {
 }
 
 impl ModelCard {
+    /// Picker labels only. A bare supplier opens its catalogue. The concrete
+    /// Fusion profile keeps its #auto wire ID for selection and attribution.
+    pub(crate) fn picker_alias(&self) -> Option<&'static str> {
+        if self.provider != "acp" {
+            return None;
+        }
+        let coordinate = self.id.0.strip_prefix("acp/")?;
+        let (agent, model) = coordinate
+            .split_once('#')
+            .map_or((coordinate, None), |(agent, model)| (agent, Some(model)));
+        let agent = agent.split_once('@').map_or(agent, |(id, _)| id);
+        match (agent, model) {
+            ("copilot" | "github-copilot-cli", Some("auto")) => Some("GitHub Copilot · Fusion"),
+            ("copilot" | "github-copilot-cli", None) => Some("GitHub Copilot · Fusion default"),
+            _ => None,
+        }
+    }
+
     /// The ACP supplier represented by an unpinned `acp/<agent>` profile.
     ///
     /// Bare ACP profiles are launchable defaults, but in the model picker they
@@ -1904,7 +1957,7 @@ impl ModelCard {
     }
 }
 
-/// The indices into `models` whose id or provider case-insensitively contains
+/// The indices into `models` whose id, picker alias or provider contains
 /// `query` — the model picker's substring filter, in list order (mirrors
 /// [`crate::palette::filtered`]'s shape, adapted to instance data rather than
 /// a static table). An empty query matches every model. A free function
@@ -1921,6 +1974,9 @@ pub(crate) fn filter_models(models: &[ModelCard], query: &str) -> Vec<usize> {
             needle.is_empty()
                 || card.id.0.to_lowercase().contains(&needle)
                 || card.provider.to_lowercase().contains(&needle)
+                || card
+                    .picker_alias()
+                    .is_some_and(|label| label.to_lowercase().contains(&needle))
         })
         .map(|(idx, _)| idx)
         .collect()
@@ -2976,6 +3032,8 @@ pub struct AppState {
     /// text lands here; Enter sends it (starting a run, or steering the active
     /// one). Empty by default.
     pub composer: String,
+    /// One per-session draft, including any paste and reference markers.
+    pub saved_prompt: Option<(String, usize, Vec<PasteBlock>)>,
     /// The insertion point in [`AppState::composer`], as a **byte** offset that
     /// is always on a `char` boundary and never past `composer.len()`. Every
     /// composer mutation goes through the splice helpers in [`crate::reduce`],
@@ -3037,6 +3095,8 @@ pub struct AppState {
     /// (the `--theme` flag, `CODYPENDENT_THEME`, a persisted preference, or
     /// terminal detection) — see [`AppState::effective_theme`].
     pub theme_selected: Option<usize>,
+    /// Presentation of the running conversation, changed locally via `/layout`.
+    pub run_layout: crate::RunLayout,
     /// Which base layout is rendered (chat single-column vs. workspace panes).
     /// Toggled with `F2`; defaults to [`LayoutMode::Chat`].
     pub layout: LayoutMode,
@@ -3239,12 +3299,14 @@ impl AppState {
             cleared_draft: None,
             composer_history: Vec::new(),
             history_cursor: None,
+            saved_prompt: None,
             composer_stash: None,
             transcript_browse: false,
             transcript_focus_run: 0,
             palette_from_onboard: false,
             themes: builtin_theme_choices(),
             theme_selected: None,
+            run_layout: crate::RunLayout::default(),
             layout: LayoutMode::Chat,
             transcript_max_scroll: Cell::new(0),
             transcript_width: Cell::new(0),
@@ -3378,6 +3440,7 @@ impl AppState {
             | Overlay::ProviderPicker { .. }
             | Overlay::ModePicker { .. }
             | Overlay::ThemePicker { .. }
+            | Overlay::RunLayoutPicker { .. }
             | Overlay::ApiKeys { .. }
             // A fixed three-row list, arrow-navigable with `Enter` to choose —
             // the `/keys` shape. It carries no query (there is nothing to
@@ -3780,6 +3843,8 @@ impl AppState {
         self.pending_document_selection = None;
         self.composer.clear();
         self.composer_stash = None;
+        self.saved_prompt = None;
+        self.pasted_blocks.clear();
         self.history_cursor = None;
         self.doc_edit = None;
         self.overlay = Overlay::None;
@@ -3929,6 +3994,7 @@ impl AppState {
         run.entry_times.push(at);
         while run.transcript.len() > MAX_TRANSCRIPT_ENTRIES {
             run.transcript.remove(0);
+            run.groups.evict_first();
             run.entry_times.remove(0);
             run.transcript_selected = run.transcript_selected.saturating_sub(1);
             run.scroll = run.scroll.saturating_sub(1);

@@ -38,7 +38,11 @@
 .cody-nav-all kbd { margin-left: auto; font-size: 14px; }
 .cody-nav-empty { margin: 8px 10px; color: var(--cody-text-faint); font-size: 12px; line-height: 1.6; }
 .cody-nav-session { display: block; width: 100%; padding: 8px 10px; border: 0; border-radius: 7px; margin-bottom: 2px; background: transparent; color: var(--cody-text-secondary); text-align: left; cursor: pointer; }
-.cody-nav-session[aria-current="true"] { background: var(--cody-panel-hover); color: var(--cody-text); }
+.cody-nav-session[aria-current="true"] {
+  background: var(--cody-panel-hover);
+  color: var(--cody-text);
+  box-shadow: inset 2px 0 var(--brand-orange);
+}
 .cody-nav-session:disabled { color: var(--cody-text-muted); cursor: not-allowed; }
 .cody-nav-session-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 450; line-height: 1.5; }
 .cody-nav-session[aria-current="true"] .cody-nav-session-title { font-weight: 600; }

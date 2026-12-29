@@ -40,7 +40,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, SessionUpdate, TextContent, ToolCall, ToolCallStatus,
     ToolCallUpdate, ToolCallUpdateFields,
 };
@@ -316,8 +316,8 @@ pub fn tool_call_completed(
         codypendent_protocol::ToolOutcome::Succeeded => fields.status(ToolCallStatus::Completed),
         codypendent_protocol::ToolOutcome::Failed { message } => {
             fields.status(ToolCallStatus::Failed).content(vec![
-                agent_client_protocol::schema::v1::ToolCallContent::Content(
-                    agent_client_protocol::schema::v1::Content::new(message.clone()),
+                agent_client_protocol::v1::schema::ToolCallContent::Content(
+                    agent_client_protocol::v1::schema::Content::new(message.clone()),
                 ),
             ])
         }
@@ -832,7 +832,7 @@ mod tests {
     #[test]
     fn update_builders_round_trip_through_the_schema() {
         // The real proof they are spec-shaped: the SDK's own types parse them.
-        use agent_client_protocol::schema::v1::{SessionUpdate, ToolCallUpdate};
+        use agent_client_protocol::v1::schema::{SessionUpdate, ToolCallUpdate};
 
         let chunk: SessionUpdate =
             serde_json::from_value(agent_message_chunk("hello")).expect("agent_message_chunk");

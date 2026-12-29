@@ -1,0 +1,1 @@
+Before finishing, compare the result with each explicit acceptance criterion. Revisit any missed requirement. Distinguish verified results from open questions and keep the reply focused on what the user asked for.

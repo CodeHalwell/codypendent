@@ -1,11 +1,19 @@
 {
   "id": "033-refactor-ast-visitor",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Optimize tree-sitter AST visitor traversal loop",
+  "repository_revision": "79b61bb5bd292b8b727cff472fd38f34caea37661f2531c87b286d3970e6d3b1",
+  "prompt": "Optimize tree-sitter AST visitor traversal loop. Visit each node once in preorder without recursive calls on deep trees.",
   "policy": "coding-balanced",
   "expected": [
     {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
+    {
       "assert": "tests-pass"
+    },
+    {
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

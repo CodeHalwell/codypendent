@@ -1,15 +1,19 @@
 {
   "id": "024-fix-utf8-slicing",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Prevent panic when slicing text on multi-byte boundaries",
+  "repository_revision": "441129fd6d922c2398612340e0c78b6e48ce940b8422692ff01e8c1f49a7ad66",
+  "prompt": "Prevent panic when slicing text on multi-byte boundaries. Take the longest complete UTF-8 prefix fitting a nonnegative byte limit.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
-      "assert": "file-changed",
-      "path": "src/lib.rs"
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

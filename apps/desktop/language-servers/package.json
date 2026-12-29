@@ -1,0 +1,17 @@
+{
+  "name": "@codypendent/language-servers",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Offline editor services for the Codypendent desktop app",
+  "dependencies": {
+    "@tailwindcss/language-server": "0.16.0",
+    "bash-language-server": "5.8.1",
+    "dockerfile-language-server-nodejs": "0.15.0",
+    "graphql-language-service-cli": "5.0.0",
+    "pyright": "1.1.414",
+    "typescript": "6.0.3",
+    "typescript-language-server": "6.1.0",
+    "vscode-langservers-extracted": "4.10.0",
+    "yaml-language-server": "2.0.0"
+  }
+}

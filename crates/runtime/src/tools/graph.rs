@@ -140,18 +140,62 @@ pub fn render_graph_answer(answer: &codypendent_knowledge::GraphAnswer) -> Strin
     let Some((end, _)) = rendered.char_indices().nth(MAX_CHARS) else {
         return rendered;
     };
-    let prefix = rendered[..end]
-        .rsplit_once('\n')
-        .map_or(&rendered[..end], |(head, _)| head);
-    let mut output = format!(
-        "{prefix}\n[Graph output truncated. Narrow the symbol/path or request a smaller limit.]"
+    let Some(page) = &answer.traversal else {
+        return format!(
+            "{}\n[Graph output truncated. Narrow the symbol/path.]",
+            &rendered[..end]
+        );
+    };
+    // The database cursor counts fetched rows. It must not skip a fetched
+    // row omitted by the model's output budget. Give IDs and source locations
+    // priority over potentially enormous names and edge descriptions.
+    use std::fmt::Write;
+    let mut out = format!(
+        "[Graph output truncated. {} matches, offset {}. Query a node ID for details.]\n",
+        answer.total, page.offset
     );
-    if let Some(page) = &answer.traversal {
-        if let Some(next) = page.next_offset {
-            output.push_str(&format!("\nnext_offset: {next}"));
+    let mut used = out.chars().count();
+    let mut delivered = 0;
+    for hit in &answer.hits {
+        let mut row = format!("node_id: {} ", hit.id);
+        let path = hit
+            .location
+            .as_ref()
+            .map_or(hit.source_path.as_str(), |loc| loc.source_path.as_str());
+        row.extend(path.chars().take(4096));
+        if path.chars().nth(4096).is_some() {
+            row.push('…');
+        }
+        if let Some(loc) = &hit.location {
+            let _ = write!(row, ":{}:{}", loc.line, loc.column);
+        }
+        row.push(' ');
+        row.extend(hit.qualified_name.chars().take(512));
+        if hit.qualified_name.chars().nth(512).is_some() {
+            row.push('…');
+        }
+        row.push('\n');
+        let cost = row.chars().count();
+        if used + cost + 128 > MAX_CHARS {
+            break;
+        }
+        out.push_str(&row);
+        delivered += 1;
+        used += cost;
+    }
+    let next = if delivered < answer.hits.len() {
+        Some(page.offset.saturating_add(delivered))
+    } else {
+        page.next_offset
+    };
+    if let Some(next) = next {
+        if next <= codypendent_knowledge::codegraph::TRAVERSAL_MAX_OFFSET {
+            let _ = writeln!(out, "next_offset: {next}");
+        } else {
+            out.push_str("Traversal offset limit reached. Narrow the symbol/path.\n");
         }
     }
-    output
+    out
 }
 
 // --------------------------------------------------------------------------

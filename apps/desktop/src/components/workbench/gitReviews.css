@@ -1,0 +1,16 @@
+.git-reviews, .git-review-list { display: grid; gap: 8px; grid-template-columns: minmax(0,1fr); overflow-wrap: anywhere; }
+.git-reviews .branch-picker { margin: 0; }
+.git-reviews small { color: var(--cody-text-muted); }
+.git-reviews summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
+.git-reviews article { padding: 8px; border-inline-start: 2px solid var(--cody-border-strong); }
+.git-reviews article p { margin: 4px 0; white-space: pre-wrap; }
+.git-reviews .git-review-list button { display: grid; gap: 3px; padding: 8px; text-align: start; background: var(--cody-canvas); border: 1px solid var(--cody-border); }
+.git-reviews .git-review-list button:hover { border-color: var(--cody-accent); }
+.git-check { display: flex; justify-content: space-between; gap: 8px; padding: 5px 8px; border-bottom: 1px solid var(--cody-border); }
+.git-check strong { color: var(--cody-text-muted); }
+.git-check strong:is([data-state=success],[data-state=passed]) { color: var(--cody-success-text); }
+.git-check strong:is([data-state=failure],[data-state=failed],[data-state=error]) { color: var(--cody-danger-text); }
+@container (max-width: 420px) {
+  .wb-files:has(.wb-review-toggle) > .wb-bar { flex-wrap: wrap; padding-block: 5px; gap: 4px; }
+  .wb-files:has(.wb-review-toggle) > .wb-bar > .wb-title { flex-basis: calc(100% - 28px); }
+}

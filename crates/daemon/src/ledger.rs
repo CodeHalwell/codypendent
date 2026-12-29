@@ -769,15 +769,14 @@ pub async fn append_run_usage(
     };
 
     if let Some(owner_uid) = owner_uid {
-        sqlx::query(
-            "INSERT INTO execution_observations (
+        const USAGE_UPSERT:&str="INSERT INTO execution_observations (
             owner_uid, run_id, attempt, node_id, session_id,
             repository_id, task_class, model_id, endpoint,
-            input_tokens, output_tokens, cost_micros, observed_at
+            input_tokens, output_tokens, cost_micros, usage_coverage, observed_at
          ) VALUES (
             ?, ?, 0, '', ?,
             ?, ?, ?, ?,
-            ?, ?, ?, ?
+            ?, ?, ?, ?, ?
          )
          ON CONFLICT (run_id, attempt, node_id) DO UPDATE SET
             owner_uid = excluded.owner_uid,
@@ -786,29 +785,32 @@ pub async fn append_run_usage(
             task_class = COALESCE(excluded.task_class, execution_observations.task_class),
             model_id = COALESCE(excluded.model_id, execution_observations.model_id),
             endpoint = COALESCE(excluded.endpoint, execution_observations.endpoint),
+            usage_coverage = COALESCE(excluded.usage_coverage, execution_observations.usage_coverage),
             input_tokens = COALESCE(excluded.input_tokens, execution_observations.input_tokens),
             output_tokens = COALESCE(excluded.output_tokens, execution_observations.output_tokens),
             cost_micros = COALESCE(excluded.cost_micros, execution_observations.cost_micros),
-            observed_at = excluded.observed_at",
-        )
-        .bind(owner_uid)
-        .bind(run_id.to_string())
-        .bind(session_id.to_string())
-        .bind(repo_id_db)
-        .bind(task_class_db)
-        .bind(model_id_db)
-        .bind(endpoint_db)
-        .bind(prompt_tokens_db)
-        .bind(completion_tokens_db)
-        .bind(cost_micros_db)
-        .bind(
-            coverage
-                .map(|value| serde_json::to_string(&value))
-                .transpose()?,
-        )
-        .bind(occurred_at.to_rfc3339())
-        .execute(&mut *tx)
-        .await?;
+            observed_at = excluded.observed_at";
+        let query = sqlx::query(USAGE_UPSERT)
+            .bind(owner_uid)
+            .bind(run_id.to_string())
+            .bind(session_id.to_string())
+            .bind(repo_id_db)
+            .bind(task_class_db)
+            .bind(model_id_db)
+            .bind(endpoint_db)
+            .bind(prompt_tokens_db)
+            .bind(completion_tokens_db)
+            .bind(cost_micros_db)
+            .bind(
+                coverage
+                    .map(|value| serde_json::to_string(&value))
+                    .transpose()?,
+            )
+            .bind(occurred_at.to_rfc3339());
+        // The SQLite driver accepts surplus positional arguments. Keep this
+        // check next to the projection, so future schema changes fail tests.
+        debug_assert_eq!(USAGE_UPSERT.matches('?').count(), 12);
+        query.execute(&mut *tx).await?;
     }
 
     crate::control_plane_sync::outbox::enqueue_run_snapshot(&mut tx, &run_id.to_string()).await?;
@@ -1056,7 +1058,13 @@ fn remap_body(body: &EventBody, map: &HashMap<RunId, RunId>) -> EventBody {
         SteeringQueued { run_id } => SteeringQueued {
             run_id: remap(*run_id, map),
         },
-        SteeringApplied { run_id } => SteeringApplied {
+        SteeringApplied {
+            run_id,
+            text,
+            prompt_id,
+        } => SteeringApplied {
+            text: text.clone(),
+            prompt_id: *prompt_id,
             run_id: remap(*run_id, map),
         },
         BudgetWarning {
@@ -1150,15 +1158,19 @@ pub async fn run_started_sequence(
     session_id: SessionId,
     run_id: RunId,
 ) -> anyhow::Result<Option<u64>> {
-    let events = load_events(pool, session_id).await?;
-    for event in events {
-        if let EventBody::RunStarted { run_id: r_id, .. } = &event.body {
-            if *r_id == run_id {
-                return Ok(Some(event.sequence));
-            }
-        }
-    }
-    Ok(None)
+    // ORDER BY sequence otherwise steers SQLite to the session's primary
+    // key, re-reading every delta even when only two tail rows are needed.
+    let start = sqlx::query_scalar::<_, i64>(
+        "SELECT sequence FROM events INDEXED BY idx_events_run_started
+         WHERE session_id=? AND json_valid(body)
+         AND json_extract(body,'$.type')='RunStarted' AND json_extract(body,'$.run_id')=?
+         ORDER BY sequence LIMIT 1",
+    )
+    .bind(session_id.to_string())
+    .bind(run_id.to_string())
+    .fetch_optional(pool)
+    .await?;
+    Ok(start.map(|sequence| sequence as u64))
 }
 
 #[cfg(test)]

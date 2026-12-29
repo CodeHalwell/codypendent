@@ -93,17 +93,16 @@ impl DaemonClient {
     pub(super) async fn ensure_selected_document(
         &self,
         document: DocumentId,
-    ) -> anyhow::Result<()> {
-        if !self
-            .read_knowledge(KnowledgeSection::Documents)
-            .await?
+    ) -> anyhow::Result<Option<String>> {
+        let page = self.read_knowledge(KnowledgeSection::Documents).await?;
+        if !page
             .documents
             .iter()
             .any(|item| item.document_id == document)
         {
             bail!("The document is not visible in the selected session; refresh documents");
         }
-        Ok(())
+        Ok(page.repository)
     }
 
     pub async fn mutate_learning(

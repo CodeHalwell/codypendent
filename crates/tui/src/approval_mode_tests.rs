@@ -61,7 +61,7 @@ fn accessible_palette_can_choose_ask_and_announces_effective_new_run_mode() {
         .iter()
         .map(|cell| cell.symbol())
         .collect::<String>();
-    assert!(rendered.contains("new approvals:Ask"));
+    assert!(rendered.contains("Ask approvals"));
 }
 
 #[test]

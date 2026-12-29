@@ -20,6 +20,8 @@ name = "codypendent_codypendentd"
 path = "src/lib.rs"
 
 [dependencies]
+agent-framework-router = { workspace = true }
+agent-framework-learning = { workspace = true }
 codypendent-daemon = { workspace = true }
 codypendent-runtime = { workspace = true }
 # The provider catalog layered with the user's `providers.toml`, so a run
@@ -68,7 +70,7 @@ codypendent-control-plane = { workspace = true }
 codypendent-control-plane-protocol = { workspace = true }
 tempfile = { workspace = true }
 criterion = { workspace = true }
-axum = "0.7"
+axum = "0.8"
 
 # The run prelude: the two `git` subprocesses `spawn_run` pays before it decides
 # whether there is any work to do. `harness = false` gives criterion `main` and

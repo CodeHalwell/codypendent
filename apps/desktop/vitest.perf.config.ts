@@ -1,6 +1,4 @@
-// Perf harness, deliberately OUTSIDE the gate: it measures rather than asserts,
-// and a timing assertion in CI is a flake generator. Run it by hand with
-// `npm run perf` before and after a change to the streaming path.
+// Isolate timings from unrelated tests and allow for cold CI workers.
 import { defineConfig } from "vitest/config";
 import { fileURLToPath } from "node:url";
 
@@ -18,6 +16,8 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
+    fileParallelism:false,
+    testTimeout:20000,
     include: ["perf/**/*.bench.tsx"],
     setupFiles: ["./test/setup.ts"],
   },

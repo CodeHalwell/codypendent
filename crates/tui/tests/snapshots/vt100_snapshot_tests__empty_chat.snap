@@ -1,29 +1,27 @@
 ---
 source: crates/tui/tests/vt100_snapshot_tests.rs
-assertion_line: 134
 expression: terminal.backend().to_string()
 ---
   ✦ codypendent                                                          Build  
                                                                                 
                                                                                 
                                                                                 
+      █▄        ▄█                                                              
+     ▄███▄    ▄███▄     ▄▄▄         ▄                        ▄            ▄     
+     ██▀▀██████████    █     ▄▄   ▄▄█ ▄  ▄ ▄▄▄   ▄▄  ▄▄▄   ▄▄█  ▄▄  ▄▄▄  ▄█▄▄   
+    ▄███▄ ▀████████▄   █    █  █ █  █ █  █ █  █ █▄▄█ █  █ █  █ █▄▄█ █  █  █     
+    ███▀ ▄██▀▀▀▀▀███   ▀▄▄▄ ▀▄▄▀ ▀▄▄█ ▀▄▄█ █▄▄▀ ▀▄▄▄ █  █ ▀▄▄█ ▀▄▄▄ █  █  ▀▄▄   
+    ▀██████████████▀                  ▄▄▄▀ █                                    
+      ▀▀████████▀▀                                                              
                                                                                 
-   ✦  Connect a runnable model                                                  
+                            Connect a runnable model                            
                                                                                 
-   No model is configured yet. Codypendent needs one verified model to start    
-   a run.                                                                       
-   Press Enter with an empty message to open guided setup.                      
-                                                                                
-                                                                                
-                                                                                
-                                                                                
-                                                                                
-                                                                                
-                                                                                
-                                                                                
-   MESSAGE · Enter sends ─────────────────────────────────────────────────────  
-  ❯ Ask Codypendent to build, fix, explain, or explore…                         
+                               Enter guided setup                               
                                                                                 
                                                                                 
-  ● Ready                          Enter send · Alt+Enter newline · / commands  
-  model none · Build · ctx ────── — · agents 0+0 · via — · perm:full access
+                                                                                
+                                                                                
+                                                                                
+  ❯ Start setup…                                                                
+                                                                                
+  ● Ready                                                           / commands

@@ -13,13 +13,16 @@
           "type": "string"
         },
         {
-          "description": "Unrecognized or newer purpose. Purpose binding fails closed: a credential whose purpose does not parse authorizes nothing.",
-          "enum": [
-            "unknown"
-          ],
+          "const": "unknown",
+          "description": "Unrecognized or newer purpose. Purpose binding fails closed: a credential whose\npurpose does not parse authorizes nothing.",
           "type": "string"
         }
       ]
+    },
+    "DaemonId": {
+      "description": "Stable identity of a paired daemon instance.",
+      "format": "uuid",
+      "type": "string"
     },
     "ServiceAccountToken": {
       "description": "Service account or workload authentication token representation.",
@@ -39,10 +42,10 @@
         }
       },
       "required": [
-        "expires_at",
-        "purpose",
         "token",
-        "token_type"
+        "token_type",
+        "purpose",
+        "expires_at"
       ],
       "type": "object"
     },
@@ -53,10 +56,13 @@
           "type": "string"
         },
         "daemon_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DaemonId"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "expires_at": {
@@ -64,8 +70,7 @@
           "type": "string"
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/WorkloadCredentialId"
         },
         "issued_at": {
           "format": "date-time",
@@ -83,13 +88,18 @@
         }
       },
       "required": [
-        "audience",
-        "expires_at",
         "id",
+        "audience",
+        "purpose",
         "issued_at",
-        "purpose"
+        "expires_at"
       ],
       "type": "object"
+    },
+    "WorkloadCredentialId": {
+      "description": "Stable identity of a workload credential.",
+      "format": "uuid",
+      "type": "string"
     }
   },
   "properties": {

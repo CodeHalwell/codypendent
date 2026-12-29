@@ -1,9 +1,13 @@
 {
   "id": "039-diagnose-memory-leak",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Locate unbounded channel sender leak in worker",
+  "repository_revision": "1dc450b9809fd8996fe562134bf886a78ee9962069d412be8a2b4aaf224b9c73",
+  "prompt": "Locate unbounded channel sender leak in worker. Describe the queue limit and when the backlog can grow. Give a read-only answer. Cite each decisive line as path:line. Explain the cause or rule.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "citation-correct",
+      "claim": "039-diagnose-memory-leak"
+    },
     {
       "assert": "patch-scope-limit",
       "max_files": 0

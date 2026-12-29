@@ -4,14 +4,42 @@
  */
 
 /**
+ * A 64-character lowercase hexadecimal SHA-256 digest.
+ */
+type Sha256Digest = string;
+/**
  * Actor kind responsible for an audited action.
  */
 type AuditActorKind = ("user" | "daemon" | "system") | "unknown";
+/**
+ * Distributed correlation identity for tracing actions across daemons and control plane.
+ */
+type CorrelationId = string;
+/**
+ * Stable identity of an immutable audit record.
+ */
+type AuditRecordId = string;
+/**
+ * Stable identity of an organization.
+ */
+type OrganizationId = string;
+/**
+ * An opaque, stable keyset pagination cursor.
+ */
+type PageCursor = string;
+/**
+ * Stable identity of a paired daemon instance.
+ */
+type DaemonId = string;
 /**
  * Publication class hierarchy. Defines how far data may be synchronized or shared.
  */
 type PublicationClass =
   "private-local" | "metadata-shared" | "content-shared" | "organization-knowledge" | "public-marketplace" | "unknown";
+/**
+ * Stable identity of a human user in the control plane.
+ */
+type UserId = string;
 /**
  * Lifecycle state of a paired daemon instance.
  */
@@ -21,24 +49,58 @@ type DaemonState = ("pending" | "active" | "revoked" | "expired") | "unknown";
  */
 type MembershipState = ("invited" | "active" | "suspended") | "unknown";
 /**
+ * A validated URL-safe slug for organizations.
+ */
+type OrganizationSlug = string;
+/**
  * Encryption mode for stored objects.
  */
 type ObjectEncryption = ("none" | "envelope") | "unknown";
+/**
+ * Stable identity of an object in published object storage.
+ */
+type PublishedObjectId = string;
+/**
+ * Stable identity of a registered repository in the control plane.
+ */
+type RepositoryId = string;
 /**
  * Lifecycle state of a published object in object storage.
  */
 type ObjectState = "uploading" | "available" | "tombstoned" | "unknown";
 /**
+ * A 64-character lowercase hexadecimal SHA-256 digest representing a repository's
+ * cross-machine identity. The control plane never sees local paths.
+ */
+type FederatedRepositoryId = string;
+/**
  * Data sensitivity classification hierarchy.
  */
 type DataClassification = "public" | "internal" | "confidential" | "secret" | "unknown";
 /**
+ * Stable identity of an RBAC role grant.
+ */
+type GrantId = string;
+/**
  * Standard control-plane roles.
  *
- * Ordering is by privilege, ascending, with `Unknown` lowest — but it is implemented via [`ControlPlaneRole::privilege_rank`] rather than derived. `#[serde(other)]` must sit on the **last** variant, while the fail-closed invariant needs `Unknown` to rank **below** every named role; a derived `Ord` cannot satisfy both, and deriving it after moving `Unknown` last would silently invert the ranking into "unknown outranks everything".
+ * Ordering is by privilege, ascending, with `Unknown` lowest — but it is
+ * implemented via [`ControlPlaneRole::privilege_rank`] rather than derived.
+ * `#[serde(other)]` must sit on the **last** variant, while the fail-closed
+ * invariant needs `Unknown` to rank **below** every named role; a derived `Ord`
+ * cannot satisfy both, and deriving it after moving `Unknown` last would
+ * silently invert the ranking into "unknown outranks everything".
  */
 type ControlPlaneRole =
   "observer" | "contributor" | "approver" | "maintainer" | "organization-admin" | "unknown";
+/**
+ * Stable identity of a team (or workspace) within an organization.
+ */
+type TeamId = string;
+/**
+ * Stable identity of a projected shared session.
+ */
+type SharedSessionId = string;
 /**
  * Lifecycle state of a shared session projection.
  */
@@ -47,51 +109,31 @@ type SharedSessionState = ("running" | "completed" | "failed" | "pending-approva
  * Structured payload for stream events.
  */
 type StreamEventPayload =
-  | {
-      body: string;
-      category: string;
-      id: string;
-      read: boolean;
-      title: string;
+  | (NotificationEvent & {
       type: "notification";
-    }
-  | {
-      action_digest: string;
-      approval_id: string;
-      repository_id: string;
-      requested_action: string;
-      risk_level: string;
+    })
+  | (ApprovalRequestEvent & {
       type: "approval-request";
-    }
-  | {
-      schedule_id: string;
-      scheduled_time: string;
-      target: string;
+    })
+  | (ScheduleTriggerEvent & {
       type: "schedule-trigger";
-    }
-  | {
-      attempt: number;
-      details?: string | null;
-      job_id: string;
-      status: string;
+    })
+  | (RunnerStatusEvent & {
       type: "runner-status";
-    }
-  | {
-      max_classification: DataClassification;
-      max_publication_class: PublicationClass;
-      policy_version: number;
+    })
+  | (PolicyUpdateEvent & {
       type: "policy-update";
-    }
-  | {
-      class: PublicationClass;
-      delta_kind: SyncDeltaKind;
-      payload: JsonValue;
-      subject_id: string;
+    })
+  | (SyncDeltaEvent & {
       type: "sync-delta";
-    }
+    })
   | {
       type: "unknown";
     };
+/**
+ * Stable identity of a remote runner job.
+ */
+type RunnerJobId = string;
 /**
  * Kind of delta payload contained in an outbound synchronization batch.
  */
@@ -113,6 +155,18 @@ type SyncDeltaKind =
 type StreamKind =
   ("notifications" | "approvals" | "schedules" | "runner-events" | "policy") | "sessions" | "sync" | "unknown";
 /**
+ * Stable identity of a synchronization delta receipt.
+ */
+type SyncReceiptId = string;
+/**
+ * A validated URL-safe slug for teams and workspaces.
+ */
+type TeamSlug = string;
+/**
+ * Stable identity of a tombstone record.
+ */
+type TombstoneId = string;
+/**
  * Reason for a durable tombstone.
  */
 type TombstoneReason = ("deleted" | "narrowed" | "revoked") | "unknown";
@@ -122,11 +176,13 @@ type TombstoneReason = ("deleted" | "narrowed" | "revoked") | "unknown";
 type UserState = ("active" | "suspended" | "deleted") | "unknown";
 
 /**
- * Every paginated response the control plane returns. `Page<T>` is generic, so it is unreachable from any other catalog: each list endpoint must be named here explicitly or a client has no type for the envelope it actually receives.
+ * Every paginated response the control plane returns. `Page<T>` is generic, so it is
+ * unreachable from any other catalog: each list endpoint must be named here explicitly or
+ * a client has no type for the envelope it actually receives.
  */
 export interface PageCatalog {
   audit_record_page: AuditRecordPage;
-  cursor: string;
+  cursor: PageCursor;
   daemon_page: DaemonPage;
   membership_page: OrganizationMembershipPage;
   organization_page: OrganizationSummaryPage;
@@ -145,12 +201,14 @@ export interface PageCatalog {
 /**
  * Standard paginated response envelope.
  *
- * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.
+ * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default
+ * `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the
+ * generated TypeScript — a name no client author would type.
  */
 export interface AuditRecordPage {
   has_more: boolean;
   items: AuditRecord[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
   /**
    * Bounded count computed strictly inside the authorized set.
    */
@@ -161,28 +219,30 @@ export interface AuditRecordPage {
  */
 interface AuditRecord {
   action: string;
-  action_digest: string;
+  action_digest: Sha256Digest;
   actor_id?: string | null;
   actor_kind: AuditActorKind;
-  correlation_id?: string | null;
+  correlation_id?: CorrelationId | null;
   detail?: JsonValue;
-  id: string;
+  id: AuditRecordId;
   occurred_at: string;
-  organization_id: string;
-  prev_hash?: string | null;
-  record_hash: string;
+  organization_id: OrganizationId;
+  prev_hash?: Sha256Digest | null;
+  record_hash: Sha256Digest;
   target_id: string;
   target_kind: string;
 }
 /**
  * Standard paginated response envelope.
  *
- * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.
+ * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default
+ * `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the
+ * generated TypeScript — a name no client author would type.
  */
 export interface DaemonPage {
   has_more: boolean;
   items: Daemon[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
   /**
    * Bounded count computed strictly inside the authorized set.
    */
@@ -194,27 +254,29 @@ export interface DaemonPage {
 interface Daemon {
   accepts_remote_approvals: boolean;
   accepts_runner_dispatch: boolean;
-  consent_manifest_hash: string;
+  consent_manifest_hash: Sha256Digest;
   created_at: string;
   display_name: string;
-  id: string;
+  id: DaemonId;
   last_seen_at?: string | null;
   max_publication_class: PublicationClass;
-  organization_id: string;
+  organization_id: OrganizationId;
   paired_at?: string | null;
-  paired_by: string;
+  paired_by: UserId;
   revoked_at?: string | null;
   state: DaemonState;
 }
 /**
  * Standard paginated response envelope.
  *
- * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.
+ * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default
+ * `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the
+ * generated TypeScript — a name no client author would type.
  */
 export interface OrganizationMembershipPage {
   has_more: boolean;
   items: OrganizationMembership[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
   /**
    * Bounded count computed strictly inside the authorized set.
    */
@@ -226,19 +288,21 @@ export interface OrganizationMembershipPage {
 interface OrganizationMembership {
   created_at: string;
   joined_at?: string | null;
-  organization_id: string;
+  organization_id: OrganizationId;
   state: MembershipState;
-  user_id: string;
+  user_id: UserId;
 }
 /**
  * Standard paginated response envelope.
  *
- * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.
+ * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default
+ * `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the
+ * generated TypeScript — a name no client author would type.
  */
 export interface OrganizationSummaryPage {
   has_more: boolean;
   items: OrganizationSummary[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
   /**
    * Bounded count computed strictly inside the authorized set.
    */
@@ -250,21 +314,23 @@ export interface OrganizationSummaryPage {
 interface OrganizationSummary {
   created_at: string;
   display_name: string;
-  id: string;
+  id: OrganizationId;
   max_publication_class: PublicationClass;
   member_count: number;
   repository_count: number;
-  slug: string;
+  slug: OrganizationSlug;
 }
 /**
  * Standard paginated response envelope.
  *
- * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.
+ * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default
+ * `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the
+ * generated TypeScript — a name no client author would type.
  */
 export interface PublishedObjectPage {
   has_more: boolean;
   items: PublishedObject[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
   /**
    * Bounded count computed strictly inside the authorized set.
    */
@@ -279,25 +345,27 @@ interface PublishedObject {
   /**
    * Content address (SHA-256 digest of object bytes).
    */
-  content_hash: string;
+  content_hash: Sha256Digest;
   created_at: string;
   encryption: ObjectEncryption;
-  id: string;
+  id: PublishedObjectId;
   media_type: string;
-  organization_id: string;
-  repository_id?: string | null;
+  organization_id: OrganizationId;
+  repository_id?: RepositoryId | null;
   state: ObjectState;
-  uploaded_by_daemon?: string | null;
+  uploaded_by_daemon?: DaemonId | null;
 }
 /**
  * Standard paginated response envelope.
  *
- * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.
+ * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default
+ * `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the
+ * generated TypeScript — a name no client author would type.
  */
 export interface RepositorySummaryPage {
   has_more: boolean;
   items: RepositorySummary[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
   /**
    * Bounded count computed strictly inside the authorized set.
    */
@@ -309,11 +377,11 @@ export interface RepositorySummaryPage {
 interface RepositorySummary {
   created_at: string;
   display_name: string;
-  federated_id: string;
-  id: string;
+  federated_id: FederatedRepositoryId;
+  id: RepositoryId;
   max_classification: DataClassification;
   max_publication_class: PublicationClass;
-  organization_id: string;
+  organization_id: OrganizationId;
   published_object_count: number;
   shared_session_count: number;
 }
@@ -321,18 +389,20 @@ interface RepositorySummary {
  * Standard page query request.
  */
 export interface PageRequest {
-  cursor?: string | null;
+  cursor?: PageCursor | null;
   limit?: number | null;
 }
 /**
  * Standard paginated response envelope.
  *
- * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.
+ * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default
+ * `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the
+ * generated TypeScript — a name no client author would type.
  */
 export interface RoleGrantPage {
   has_more: boolean;
   items: RoleGrant[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
   /**
    * Bounded count computed strictly inside the authorized set.
    */
@@ -348,20 +418,20 @@ interface RoleGrant {
   action_scope?: ActionScope | null;
   expires_at?: string | null;
   granted_at: string;
-  granted_by: string;
-  id: string;
-  organization_id: string;
+  granted_by: UserId;
+  id: GrantId;
+  organization_id: OrganizationId;
   /**
    * Optional repository scope (None = organization-wide).
    */
-  repository_id?: string | null;
+  repository_id?: RepositoryId | null;
   revoked_at?: string | null;
   role: ControlPlaneRole;
-  team_id?: string | null;
+  team_id?: TeamId | null;
   /**
    * Exactly one of user_id or team_id must be set.
    */
-  user_id?: string | null;
+  user_id?: UserId | null;
 }
 /**
  * Explicit scope constraints for scoped grants (e.g. Approver role).
@@ -378,17 +448,19 @@ interface ActionScope {
   /**
    * Repositories to which this approval grant is restricted.
    */
-  repositories?: string[] | null;
+  repositories?: RepositoryId[] | null;
 }
 /**
  * Standard paginated response envelope.
  *
- * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.
+ * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default
+ * `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the
+ * generated TypeScript — a name no client author would type.
  */
 export interface SharedSessionPage {
   has_more: boolean;
   items: SharedSession[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
   /**
    * Bounded count computed strictly inside the authorized set.
    */
@@ -399,12 +471,12 @@ export interface SharedSessionPage {
  */
 interface SharedSession {
   class: PublicationClass;
-  daemon_id: string;
-  id: string;
+  daemon_id: DaemonId;
+  id: SharedSessionId;
   last_activity_at?: string | null;
-  organization_id: string;
+  organization_id: OrganizationId;
   remote_session_key: string;
-  repository_id: string;
+  repository_id: RepositoryId;
   started_at: string;
   state: SharedSessionState;
   /**
@@ -417,12 +489,14 @@ interface SharedSession {
 /**
  * Standard paginated response envelope.
  *
- * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.
+ * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default
+ * `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the
+ * generated TypeScript — a name no client author would type.
  */
 export interface StreamEventPage {
   has_more: boolean;
   items: StreamEvent[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
   /**
    * Bounded count computed strictly inside the authorized set.
    */
@@ -437,20 +511,76 @@ interface StreamEvent {
    * Monotonic log sequence ID serving as resume cursor.
    */
   id: number;
-  organization_id: string;
+  organization_id: OrganizationId;
   payload: StreamEventPayload;
-  repository_id?: string | null;
+  repository_id?: RepositoryId | null;
   stream: StreamKind;
+}
+/**
+ * Notification event.
+ */
+interface NotificationEvent {
+  body: string;
+  category: string;
+  id: string;
+  read: boolean;
+  title: string;
+}
+/**
+ * Remote approval request delivery event.
+ */
+interface ApprovalRequestEvent {
+  action_digest: Sha256Digest;
+  approval_id: string;
+  repository_id: RepositoryId;
+  requested_action: string;
+  risk_level: string;
+}
+/**
+ * Schedule trigger event.
+ */
+interface ScheduleTriggerEvent {
+  schedule_id: string;
+  scheduled_time: string;
+  target: string;
+}
+/**
+ * Runner execution status event.
+ */
+interface RunnerStatusEvent {
+  attempt: number;
+  details?: string | null;
+  job_id: RunnerJobId;
+  status: string;
+}
+/**
+ * Organization policy update event.
+ */
+interface PolicyUpdateEvent {
+  max_classification: DataClassification;
+  max_publication_class: PublicationClass;
+  policy_version: number;
+}
+/**
+ * Redacted synchronization payload replayed to an authorized daemon.
+ */
+interface SyncDeltaEvent {
+  class: PublicationClass;
+  delta_kind: SyncDeltaKind;
+  payload: JsonValue;
+  subject_id: string;
 }
 /**
  * Standard paginated response envelope.
  *
- * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.
+ * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default
+ * `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the
+ * generated TypeScript — a name no client author would type.
  */
 export interface SyncReceiptPage {
   has_more: boolean;
   items: SyncReceipt[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
   /**
    * Bounded count computed strictly inside the authorized set.
    */
@@ -462,28 +592,31 @@ export interface SyncReceiptPage {
 interface SyncReceipt {
   accepted_at: string;
   /**
-   * The class the control plane actually stored, after intersecting the requested class with the daemon's pairing ceiling. May be narrower than the class the daemon sent.
+   * The class the control plane actually stored, after intersecting the requested class
+   * with the daemon's pairing ceiling. May be narrower than the class the daemon sent.
    */
   class: PublicationClass;
-  daemon_id: string;
+  daemon_id: DaemonId;
   daemon_sequence: number;
   delta_kind: SyncDeltaKind;
   /**
    * True when this sequence had already been durably accepted and the delta was replayed.
    */
   duplicate?: boolean;
-  id: string;
-  payload_hash: string;
+  id: SyncReceiptId;
+  payload_hash: Sha256Digest;
 }
 /**
  * Standard paginated response envelope.
  *
- * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.
+ * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default
+ * `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the
+ * generated TypeScript — a name no client author would type.
  */
 export interface TeamMemberPage {
   has_more: boolean;
   items: TeamMember[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
   /**
    * Bounded count computed strictly inside the authorized set.
    */
@@ -494,18 +627,20 @@ export interface TeamMemberPage {
  */
 interface TeamMember {
   joined_at: string;
-  team_id: string;
-  user_id: string;
+  team_id: TeamId;
+  user_id: UserId;
 }
 /**
  * Standard paginated response envelope.
  *
- * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.
+ * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default
+ * `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the
+ * generated TypeScript — a name no client author would type.
  */
 export interface TeamPage {
   has_more: boolean;
   items: Team[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
   /**
    * Bounded count computed strictly inside the authorized set.
    */
@@ -517,19 +652,21 @@ export interface TeamPage {
 interface Team {
   created_at: string;
   display_name: string;
-  id: string;
-  organization_id: string;
-  slug: string;
+  id: TeamId;
+  organization_id: OrganizationId;
+  slug: TeamSlug;
 }
 /**
  * Standard paginated response envelope.
  *
- * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.
+ * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default
+ * `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the
+ * generated TypeScript — a name no client author would type.
  */
 export interface TombstonePage {
   has_more: boolean;
   items: Tombstone[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
   /**
    * Bounded count computed strictly inside the authorized set.
    */
@@ -541,8 +678,8 @@ export interface TombstonePage {
 interface Tombstone {
   applied_at?: string | null;
   created_at: string;
-  id: string;
-  organization_id: string;
+  id: TombstoneId;
+  organization_id: OrganizationId;
   reason: TombstoneReason;
   subject_key: string;
   subject_kind: string;
@@ -550,12 +687,14 @@ interface Tombstone {
 /**
  * Standard paginated response envelope.
  *
- * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the generated TypeScript — a name no client author would type.
+ * The schema name is `<T>Page` (e.g. `AuditRecordPage`) rather than schemars' default
+ * `Page_for_AuditRecord`, because that default becomes `PageFor_AuditRecord` in the
+ * generated TypeScript — a name no client author would type.
  */
 export interface UserSummaryPage {
   has_more: boolean;
   items: UserSummary[];
-  next_cursor?: string | null;
+  next_cursor?: PageCursor | null;
   /**
    * Bounded count computed strictly inside the authorized set.
    */
@@ -566,7 +705,7 @@ export interface UserSummaryPage {
  */
 interface UserSummary {
   display_name: string;
-  id: string;
+  id: UserId;
   primary_email?: string | null;
   state: UserState;
 }

@@ -1,15 +1,19 @@
 {
   "id": "003-refactor-config-parser",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Refactor configuration parser into structured types",
+  "repository_revision": "37041850ed0d8b1d4d78ce25055d5ad285f25fd8f22728cf8485ad1365301aa2",
+  "prompt": "Refactor configuration parser into structured types. Return Config(host, port) as a dataclass. Split on the last colon and parse port as int.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
       "assert": "patch-scope-limit",
-      "max_files": 2
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

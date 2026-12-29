@@ -15,7 +15,7 @@ const describe = (error: unknown) => sanitizeFailureText(error instanceof Error 
 const pendingFeedback = { phase: "pending" } as const;
 
 type SaveProps = { artifact: ArtifactRef; onSave?: SaveArtifact };
-type PatchProps = { preview?: string; files?: string[]; runId?: string; artifact?: ArtifactRef; onRead?: ReadArtifact; onSave?: SaveArtifact; onOpenFile?: OpenReviewFile };
+type PatchProps = { location?: { path: string; line?: number }; preview?: string; files?: string[]; runId?: string; artifact?: ArtifactRef; onRead?: ReadArtifact; onSave?: SaveArtifact; onOpenFile?: OpenReviewFile };
 
 /** A replaced reference or source owns a new set of loaded bytes and notices. */
 function useArtifactScope(artifact: ArtifactRef | undefined, source: ReadArtifact | SaveArtifact | undefined) {
@@ -85,7 +85,7 @@ export function PatchContent(props: PatchProps) {
   return <PatchPreview key={scope} {...props} />;
 }
 
-function PatchPreview({ preview, files, runId, artifact, onRead, onSave, onOpenFile }: PatchProps) {
+function PatchPreview({ location, preview, files, runId, artifact, onRead, onSave, onOpenFile }: PatchProps) {
   const live = useLiveRequest();
   const [loaded, setLoaded] = useState<{ text: string; truncated: boolean } | null>(null);
   const [loading, setLoading] = useState(false);
@@ -120,7 +120,7 @@ function PatchPreview({ preview, files, runId, artifact, onRead, onSave, onOpenF
     <div style={{ fontSize: 12, color: "var(--cody-text-muted)" }}>
       {loaded ? (loaded.truncated ? "Large patch: showing the first 1 MB. Save the file for the complete patch." : "Full patch") : "Patch preview"}
     </div>
-    <PatchReview source={loaded?.text ?? preview} files={files} runId={runId} label={loaded ? "Loaded patch" : "Patch preview"} onOpenFile={onOpenFile} />
+    <PatchReview location={location} source={loaded?.text ?? preview} files={files} runId={runId} label={loaded ? "Loaded patch" : "Patch preview"} onOpenFile={onOpenFile} />
     {artifact && <>
       <button style={button} disabled={!onRead || loading} onClick={() => void read()}>
         {loading ? "Loading patch…" : loaded ? "Reload patch" : "Load full patch"}

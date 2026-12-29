@@ -93,7 +93,11 @@ fn details(action: &ProposedAction) -> Option<Vec<String>> {
             summary,
             args,
         } => vec![
-            format!("mcp tool: {server}.{tool}"),
+            if server == "browser" && tool == "browser.inspect" {
+                format!("tool: {tool}")
+            } else {
+                format!("mcp tool: {server}.{tool}")
+            },
             format!("summary: {summary}"),
             format!("args: {args}"),
         ],

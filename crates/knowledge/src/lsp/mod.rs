@@ -199,10 +199,10 @@ impl LspManager {
             return None;
         }
 
-        let init = if spec.id == "pyright" {
-            servers::pyright_initialization(&canon_root)
-        } else {
-            serde_json::json!({})
+        let init = match spec.id {
+            "pyright" => servers::pyright_initialization(&canon_root),
+            "rust-analyzer" => servers::rust_initialization(),
+            _ => serde_json::json!({}),
         };
 
         let args: Vec<String> = servers::spawn_args(spec)

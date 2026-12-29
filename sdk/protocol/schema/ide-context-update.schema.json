@@ -2,11 +2,11 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
     "DirtyBufferDigest": {
-      "description": "A content digest for one unsaved (\"dirty\") editor buffer. The filesystem is not always the user's current truth; the IDE sends digests so the daemon can detect divergence and request the full contents only when required and authorized (Chapter 10, \"Unsaved buffers\").",
+      "description": "A content digest for one unsaved (\"dirty\") editor buffer. The filesystem is\nnot always the user's current truth; the IDE sends digests so the daemon can\ndetect divergence and request the full contents only when required and\nauthorized (Chapter 10, \"Unsaved buffers\").",
       "properties": {
         "byte_length": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "path": {
@@ -18,9 +18,9 @@
         }
       },
       "required": [
-        "byte_length",
         "path",
-        "sha256"
+        "sha256",
+        "byte_length"
       ],
       "type": "object"
     },
@@ -45,18 +45,18 @@
       "properties": {
         "character": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "line": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "character",
-        "line"
+        "line",
+        "character"
       ],
       "type": "object"
     },
@@ -71,13 +71,13 @@
         }
       },
       "required": [
-        "end",
-        "start"
+        "start",
+        "end"
       ],
       "type": "object"
     }
   },
-  "description": "A debounced snapshot of the IDE's context, pushed client→daemon. Clients debounce these (≥ 300 ms) so a burst of keystrokes collapses to one update.",
+  "description": "A debounced snapshot of the IDE's context, pushed client→daemon. Clients\ndebounce these (≥ 300 ms) so a burst of keystrokes collapses to one update.",
   "properties": {
     "active_file": {
       "description": "The file the user is focused on, if any.",
@@ -88,9 +88,9 @@
     },
     "diagnostics_revision": {
       "default": 0,
-      "description": "A monotonically increasing revision for the diagnostics set, so the daemon can tell whether it holds the latest without transferring them.",
+      "description": "A monotonically increasing revision for the diagnostics set, so the\ndaemon can tell whether it holds the latest without transferring them.",
       "format": "uint64",
-      "minimum": 0.0,
+      "minimum": 0,
       "type": "integer"
     },
     "dirty_buffers": {

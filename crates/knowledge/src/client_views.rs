@@ -58,9 +58,10 @@ pub async fn skills_in(
         .list(pool)
         .await
         .context("listing registry items")?;
+    let scopes = memory_scopes(identity);
     Ok(items
         .iter()
-        .filter(|item| memory_scopes(identity).contains(&item.scope))
+        .filter(|item| scopes.contains(&item.scope))
         .map(skill_card)
         .collect())
 }

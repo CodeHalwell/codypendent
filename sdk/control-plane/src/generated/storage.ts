@@ -4,6 +4,14 @@
  */
 
 /**
+ * A 64-character lowercase hexadecimal SHA-256 digest.
+ */
+type Sha256Digest = string;
+/**
+ * Stable identity of an object in published object storage.
+ */
+type PublishedObjectId = string;
+/**
  * Encryption mode for stored objects.
  */
 export type ObjectEncryption = ("none" | "envelope") | "unknown";
@@ -13,9 +21,21 @@ export type ObjectEncryption = ("none" | "envelope") | "unknown";
 type PublicationClass =
   "private-local" | "metadata-shared" | "content-shared" | "organization-knowledge" | "public-marketplace" | "unknown";
 /**
+ * Stable identity of an organization.
+ */
+type OrganizationId = string;
+/**
+ * Stable identity of a registered repository in the control plane.
+ */
+type RepositoryId = string;
+/**
  * Lifecycle state of a published object in object storage.
  */
 export type ObjectState = "uploading" | "available" | "tombstoned" | "unknown";
+/**
+ * Stable identity of a paired daemon instance.
+ */
+type DaemonId = string;
 
 export interface ObjectStorageCatalog {
   complete_upload_request: CompleteUploadRequest;
@@ -32,8 +52,8 @@ export interface ObjectStorageCatalog {
  */
 export interface CompleteUploadRequest {
   actual_byte_length: number;
-  content_hash: string;
-  object_id: string;
+  content_hash: Sha256Digest;
+  object_id: PublishedObjectId;
 }
 /**
  * Published object metadata record.
@@ -44,28 +64,28 @@ export interface PublishedObject {
   /**
    * Content address (SHA-256 digest of object bytes).
    */
-  content_hash: string;
+  content_hash: Sha256Digest;
   created_at: string;
   encryption: ObjectEncryption;
-  id: string;
+  id: PublishedObjectId;
   media_type: string;
-  organization_id: string;
-  repository_id?: string | null;
+  organization_id: OrganizationId;
+  repository_id?: RepositoryId | null;
   state: ObjectState;
-  uploaded_by_daemon?: string | null;
+  uploaded_by_daemon?: DaemonId | null;
 }
 /**
  * Request for a presigned download URL.
  */
 export interface PresignedDownloadRequest {
-  object_id: string;
+  object_id: PublishedObjectId;
 }
 /**
  * Response containing a presigned download URL.
  */
 export interface PresignedDownloadResponse {
   byte_length: number;
-  content_hash: string;
+  content_hash: Sha256Digest;
   download_url: string;
   expires_at: string;
   headers?: {
@@ -79,10 +99,10 @@ export interface PresignedDownloadResponse {
 export interface PresignedUploadRequest {
   byte_length: number;
   class: PublicationClass;
-  content_hash: string;
+  content_hash: Sha256Digest;
   encryption?: ObjectEncryption & string;
   media_type: string;
-  repository_id?: string | null;
+  repository_id?: RepositoryId | null;
 }
 /**
  * Response containing a presigned direct upload URL and required headers.
@@ -92,6 +112,6 @@ export interface PresignedUploadResponse {
   headers?: {
     [k: string]: string | undefined;
   };
-  object_id: string;
+  object_id: PublishedObjectId;
   upload_url: string;
 }

@@ -417,6 +417,7 @@ fn command_vectors() -> Vec<Vector> {
         vec_of(
             "CommandBody_PublishDocument",
             CommandBody::PublishDocument {
+                repository: None,
                 document_id: document_id(),
                 target: PublishTarget::RepositoryFile {
                     path: "docs/architecture.md".to_string(),
@@ -1057,7 +1058,11 @@ fn events_vectors() -> Vec<Vector> {
         ),
         vec_of(
             "EventBody_SteeringApplied",
-            event_with(EventBody::SteeringApplied { run_id: run_id() }),
+            event_with(EventBody::SteeringApplied {
+                run_id: run_id(),
+                text: None,
+                prompt_id: None,
+            }),
         ),
         vec_of(
             "EventBody_BudgetWarning",

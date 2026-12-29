@@ -6,6 +6,8 @@
 
 ---
 
+See [portable workflows](portable-workflows.md) for quoting, draft shortcuts, handoffs and companion access.
+
 ## 1. Overview & Quickstart
 
 **Codypendent** operates on a client-daemon architecture. Intelligence, state management, git worktree isolation, and session history live within the background daemon process (`codypendentd`), while the user interacts via the **CLI**, the interactive **Ratatui TUI**, or integrated IDE extensions (VS Code, Cursor, Zed).
@@ -44,6 +46,13 @@ codypendent workflow validate path/to/workflow.yaml
 Release archives contain `codypendent`, the mandatory UI worker launcher, the
 sealed Node runtime used by Remote UI, and (when built) the optional standalone
 daemon. The unified `codypendent` binary can run its daemon itself.
+
+On macOS, `codypendent install desktop` also puts a copy of the verified
+Remote UI launcher in `~/Library/Application Support/codypendent/launchers/`,
+under its SHA-256 digest. When macOS allows group writes to `/Applications`,
+the daemon uses that protected copy. It checks the launcher against the
+bundled executable and rechecks the copy before starting a plug-in. Reinstall
+the same release through the CLI if the matching launcher is missing.
 
 ```bash
 # Check without changing the installation.
@@ -103,6 +112,17 @@ codypendent daemon stop          # Gracefully shut down the daemon
 ---
 
 ## 3. Interactive TUI Reference (`codypendent`)
+
+Use `/layout` to switch views. Workbench is the default. Studio (`/layout 7`)
+adds a pinned diff while work is underway. After a longer run completes, both
+views keep the answer visible and group the preceding steps under **Work log**.
+Click that row to inspect failed attempts and retries. Choose **Review diff**
+to see the patch. You can also browse with `Alt-↑` or `Alt-↓` and toggle the
+selected row with `Alt-Enter`.
+
+The Checks panel counts command attempts. A failed command and its successful
+retry count separately. **Unknown** means the tool did not report a result.
+**Recent** limits the counts to the last 96 transcript entries.
 
 Running `codypendent` with no subcommands opens the interactive Ratatui terminal user interface attached to the current directory's repository session. Startup finishes on a welcome screen so you can read any diagnostics and confirm the workspace; press `Enter` to proceed or `Esc` to quit.
 
@@ -244,7 +264,7 @@ equivalent and the key is the only way in.
 | | `PgUp` / `PgDn` | Scroll the conversation a page; page Normal-mode browsers and long question cards too | Scroll wheel (3 lines per notch) |
 | | `Home` / `End` | Jump to the first / last row of the focused list or browser | - |
 | | `Ctrl-↑` / `Ctrl-↓` | Switch to previous / next active run | - |
-| | `Alt-↑` / `Alt-↓` | Browse transcript folds (tool cards, diffs, long notes) | Click a fold line |
+| | `Alt-↑` / `Alt-↓` | Browse transcript folds (work log, tool cards, diffs, long notes) | Click a fold line |
 | | `Alt-Enter` | Expand / collapse the browsed fold, else insert a line break | Click a fold line |
 | | `Alt-N` / `Alt-P` | Next / previous hunk in the browsed patch preview | - |
 | | `Alt-Shift-N` / `Alt-Shift-P` | Next / previous changed file | - |
@@ -355,9 +375,18 @@ permissions keep their existing behavior in both settings.
 
 A new in-run instruction, question answer or human rejection makes further
 classifier candidates in that run require manual review. This does not revoke
-standing user permissions. External ACP agent permission requests remain
-manual, and unavailable or unsupported reviewers fall back to a visible
-approval request with the reason.
+standing user permissions. Unavailable or unsupported reviewers fall back to
+a visible approval request with the reason.
+
+In **Auto**, Codex and Copilot can use Codypendent’s built-in file reads,
+directory listing, workspace search, project graph and skill search without
+a second prompt from the adapter. The app checks the tool name issued to
+this run, the request details and the current policy. It answers only the
+single request. The native tool still checks its scope and records its result.
+
+**Ask** keeps the adapter prompt. Requests for shell commands, edits and
+other servers still use the normal approval flow. If the policy or your
+instructions change during a run, the shortcut stops applying.
 
 The authoritative preference is in `<config_dir>/policy.toml`:
 
@@ -761,25 +790,22 @@ entries usable without weakening the checksum rule for downloaded archives.
 The older official `kimi` registry entry remains separately addressable as
 `kimi-cli`.
 
-Google Antigravity does not currently ship a native ACP server. Codypendent can
-use the third-party `antigravity-acp` bridge, but never downloads it merely
-because the provider catalog was opened. Selecting it in `/provider` presents a
-host-owned confirmation explaining that the bridge is not provided or endorsed
-by Google and that its maintainer warns third-party Antigravity OAuth use may
-violate Google's Terms of Service and risk account suspension. Only `y`/Enter
-continues. Codypendent then downloads the pinned v1.0.0 platform binary from the
-bridge's GitHub release, verifies its published SHA-256, installs it privately,
-and opens the normal live ACP model selector. An explicitly installed
-`agy-acp`/`antigravity-acp` on `PATH` still takes precedence and is never
-replaced. The equivalent non-interactive command requires the warning-specific
-acknowledgement:
+For a Gemini subscription, sign in to Google Antigravity with `agy` and
+connect the official Antigravity adapter. The probe sends one short live
+prompt with tools denied. The connection lists the exact model IDs available
+on your account.
 
 ```bash
-codypendent acp connect antigravity --accept-community-risk
+codypendent acp probe antigravity
+codypendent acp connect antigravity
 ```
 
-Review Google's terms and the bridge source before opting in. Codypendent does
-not read or store Antigravity credentials.
+With Antigravity installed, the bare `gemini` shortcut uses it for new
+connections. Use `gemini-cli` to request the legacy client explicitly. Saved
+Google profiles only migrate between adapters when the cached accounts
+match. Explicit version selections stay pinned. The optional
+`antigravity-community` bridge is a separate third-party adapter and requires
+explicit consent. Hosted Auto excludes that bridge.
 
 Discovery tracks the latest catalogue, but connecting snapshots an immutable
 `agent-id@version` coordinate into the model profile. A daily registry refresh
@@ -800,6 +826,15 @@ Codypendent write authority. The process remains a trusted local vendor
 executable with the normal OS authority of your user account. ACP permission
 requests are therefore resolved through the same host-owned approval queue as
 native tools, but that cooperative protocol boundary is not an OS sandbox.
+
+When an ACP run finishes or is cancelled, Codypendent asks adapters that
+support `session/close` to release that session and its tools. It then closes
+the connection and waits for the adapter to exit. If the adapter stalls,
+Codypendent stops its own process group. On macOS it also tracks detached
+helper groups started directly by the run’s Codex server. Hooks get time
+to finish. Before stopping a stranded helper, Codypendent checks the
+process identity and confirms that its group leader lost its parent.
+Other running sessions keep their connections.
 
 ### 4.6.1 Multi-provider agent councils
 
@@ -928,6 +963,62 @@ worktree independently.
 
 ### 4.9 Exploring a project with an agent
 
+To find an implementation from the keyboard, press **Shift** twice in the
+desktop app, choose **Code**, describe the behaviour and press **Enter**.
+To focus on one part of a large checkout, type a relative path such as
+`apps/desktop` in **Folder or file**. A trace can follow only calls inside
+that scope. Paths on the results stay relative to the checkout. Open a
+definition, follow a caller or test, or use **Trace calls from here** to supply
+a destination. **Add evidence to chat** appends the selected locations to a
+draft. Review the draft before sending it.
+
+The same queries work in the terminal on Unix. For example, from the root of
+the Codypendent checkout, try these commands.
+
+```sh
+codypendent graph find "How are unsaved drafts recovered?" --path apps/desktop
+codypendent graph find "workspace_discover -> local_model" --path apps/desktop
+codypendent graph find "apps/desktop/src/components/workbench/StudioSettings.tsx#readProfile" --json
+```
+
+A trace follows directed calls for up to eight steps. For ambiguous names, use
+`path#qualified_name` for either endpoint. Paths are relative to the checkout.
+Use `--limit` and `--offset` to page through matches. For automated consumers,
+start again if `scan.snapshot` in the JSON changes between pages. Search reads
+saved files and does not rebuild the persistent graph or start a chat model.
+
+Discovery ranks identifiers, paths, source terms and related concepts. In
+the desktop app, press Shift twice and choose **Code**. **Local semantic
+search** uses the bundled embedding model on saved declarations and file
+previews in scope before paging. It combines up to 128 positive semantic
+matches with keyword results, keeping exact symbols first. Traces and
+qualified lookups bypass the model. If the model is unavailable the app
+shows a warning and the original search order.
+
+**Keep index on this Mac** is optional per checkout. The private cache
+contains declaration names, import bindings, call relationships and any
+generated document vectors. Source summaries are rebuilt from current
+files. The app checks access and content before reusing each entry.
+Turning the setting off leaves prior entries on disk. **Clear index**
+removes this checkout's index. The CLI and agent do their own scoped reads.
+
+Rust, Python, JavaScript, TypeScript and TSX support syntax-based calls
+across files with resolvable imports. Go, Java, C, C++, C#, Ruby and PHP
+support declarations and simple same-file calls. File previews use the
+path and first 4 KiB. Discovery stops at 16,384 files, 128 MiB of source,
+150,000 entries or 60 seconds of indexing, with a 512 KiB per-file limit.
+File inventory and agent permissions can restrict coverage further. Use a
+narrower path for partial scans. **Impact map** shows inferred callers,
+callees and possible tests. Follow a definition to explore another level.
+Run the tests to establish coverage.
+
+**Include unsaved edits** temporarily substitutes open files after the
+desktop has verified the saved originals. The limit is 32 files and 2 MiB
+in total. Hidden and sensitive drafts are excluded. This mode disables disk
+caching, embedding and handoff to chat. Approved agent reads can include
+a compact list of relevant definitions, callers and test locations from
+the source already read. A graph hint grants no additional file access.
+
 On Unix, local models, hosted models and ACP agents connected to the tool bridge
 can call `graph.project`. The desktop app and TUI use the same runtime. An empty
 request returns a paged overview of the agent's readable worktree. It includes
@@ -939,6 +1030,8 @@ entries and whether the scan was complete.
 | What the agent needs | Tool and example arguments |
 | --- | --- |
 | Project layout | `graph.project {}` |
+| Implementation, callers and likely tests | `graph.project {"view":"discover","query":"retry login"}` |
+| Shortest inferred call chain | `graph.project {"view":"discover","query":"start -> finish"}` |
 | Tests under a subtree | `graph.project {"view":"files","path":"crates/runtime","role":"test","limit":10}` |
 | Declarations and imports in a file | `graph.project {"view":"relationships","path":"src/main.rs"}` |
 | Dependencies declared by a manifest | `graph.project {"view":"relationships","path":"Cargo.toml"}` |
@@ -1017,6 +1110,66 @@ Each setting works independently. Omitted settings use the model's defaults.
 External ACP agents manage their own prompts, tools and usage.
 
 ### Hosted Auto
+
+#### Using signed-in coding subscriptions
+
+Use the exact ACP IDs shown by `codypendent models list`. Check the provider
+session with `codypendent acp probe codex`, `codypendent acp probe claude-acp`
+`codypendent acp probe copilot` or `codypendent acp probe antigravity`. Each probe sends a short live request.
+The agent uses its own login and account limits.
+
+For a subscription-only default, set the following in `<data_dir>/routing.toml`,
+use your actual data classification, and restart the daemon. Keep the separate
+benchmark router (`enabled`) off when making this the default.
+
+```toml
+data_classification = { type = "Confidential" }
+
+[hosted_auto]
+subscriptions = true
+primary = ["acp/claude-acp#sonnet", "acp/codex-acp#gpt-6.2-sol", "acp/codex-acp#gpt-6.1-sol", "acp/antigravity-acp#gemini-4-neon"]
+stronger = ["acp/codex-acp#gpt-6.2-sol", "acp/codex-acp#gpt-6.1-sol", "acp/copilot#gpt-6.2-sol", "acp/antigravity-acp#gemini-4-neon"]
+```
+
+When both Codex Sol versions are in a tier, Hosted Auto prefers 6.2 and keeps
+6.1 for adapters that only offer the older model. An explicit selection stays
+pinned. Otherwise Hosted Auto ranks the named
+agents within the task's tier. A missing or unlaunchable agent is skipped.
+An expired sign-in can still fail when the provider receives a request.
+The subscription route never retries a prompt through a local model or
+an API-key profile. If no eligible agent remains it reports the problem.
+
+Rate the last completed ACP answer with **Helpful** or **Not helpful** in
+the desktop transcript, or send `feedback: good` or `feedback: bad` as a
+message on its own in the same session. Ratings are handled locally. The
+answer can count only once. A rating changes the score for the original
+task type by two points. A recognised test result after an edit changes
+it by one point. Scores range from −4 to +4. For example, a successful
+multi-file repair leaves the same model's score for a bounded edit alone.
+
+Hosted Auto uses the agent’s existing test result. Scoring cannot launch
+another test or request approval. The agent’s own commands still follow
+normal permissions. For the clearest result, request the project suite
+explicitly, for example `Run cargo test.` Codypendent compares the source
+files at test time with the final patch. Reading a file leaves that result
+intact. A change to the tested sources or command invalidates it. A
+successful pipe alone earns no credit. For recognised combined Claude
+unittest calls, scoring requires an actual test summary.
+
+Ties follow list order. On selection 3 and every sixth selection after
+that, Hosted Auto can try a less-used model with a non-negative score
+when the leader has had at least two turns. The count is separate for
+each task type, tier and set of eligible models. The route note identifies
+these trials and shows the selected model, tier and score.
+
+Codypendent keeps bounded history per agent, model and task type under
+`<data_dir>/model-skills/`. Existing histories without a task type stay
+on disk and do not influence these scores. Repeated problems activate short, predefined
+instructions for that model. Two consecutive clean signals retire the
+corresponding instruction. This changes the guidance sent on future
+turns and leaves the model weights unchanged.
+
+#### Using native hosted endpoints
 
 Choose **Hosted Auto** in the desktop model picker or the TUI's `/model`
 picker. In `<data_dir>/routing.toml`, declare the data classification and

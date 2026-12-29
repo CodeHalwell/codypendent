@@ -39,7 +39,6 @@ use std::path::Path;
 
 use crate::models::{load_models, ModelConfig};
 use anyhow::{anyhow, bail, Context};
-use fs4::FileExt;
 
 /// Replace the `[[model]]` array in `path` with `configs`, preserving every
 /// other table, and install it atomically at mode 0600.
@@ -70,7 +69,8 @@ pub fn update_model_entries<R>(
     };
     let result = edit(&mut configs)?;
     write_model_entries_locked(path, &configs)?;
-    FileExt::unlock(&lock).with_context(|| format!("unlocking {}", path.display()))?;
+    lock.unlock()
+        .with_context(|| format!("unlocking {}", path.display()))?;
     Ok(result)
 }
 
@@ -85,7 +85,8 @@ pub(crate) fn update_model_document<R>(
     let mut document = read_model_document(path)?;
     let result = edit(&mut document, &configs)?;
     write_model_document_locked(path, &document)?;
-    FileExt::unlock(&lock).with_context(|| format!("unlocking {}", path.display()))?;
+    lock.unlock()
+        .with_context(|| format!("unlocking {}", path.display()))?;
     Ok(result)
 }
 
@@ -108,7 +109,7 @@ fn hold_models_file(path: &Path) -> anyhow::Result<File> {
         std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("securing {}", lock_path.display()))?;
     }
-    lock.lock_exclusive()
+    lock.lock()
         .with_context(|| format!("locking {}", lock_path.display()))?;
 
     Ok(lock)
@@ -313,7 +314,7 @@ pub fn remove_model(data_dir: &Path, model_id: &str) -> anyhow::Result<()> {
         std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("securing {}", lock_path.display()))?;
     }
-    fs4::FileExt::lock_exclusive(&lock)
+    lock.lock()
         .with_context(|| format!("locking {}", lock_path.display()))?;
 
     let raw = std::fs::read_to_string(&models_path)
@@ -418,7 +419,7 @@ pub fn remove_model(data_dir: &Path, model_id: &str) -> anyhow::Result<()> {
         }
         return Err(error).with_context(|| format!("replacing {}", models_path.display()));
     }
-    let _ = fs4::FileExt::unlock(&lock);
+    let _ = lock.unlock();
 
     Ok(())
 }

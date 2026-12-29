@@ -1,11 +1,13 @@
 import { boundedJson } from "./sandbox.js";
 import type { DesktopContext, DesktopTool, HostCall, Json } from "./types.js";
-import { DESKTOP_VIEW_TOKENS, featureCatalog } from "./featureCatalog.js";
+import { DESKTOP_VIEW_TOKENS, featureCatalog, NAVIGABLE_PANES } from "./featureCatalog.js";
 
 type Schema = Record<string, unknown>;
+export type NavigablePane = typeof NAVIGABLE_PANES[number];
 export type HostBindings = {
   context: () => DesktopContext;
-  navigate: (view: string) => void;
+  terminal?: (request: import("../components/workbench/sharedTerminal.js").TerminalRequest, signal?: AbortSignal) => Promise<unknown>;
+  navigate: (view: string, pane?: NavigablePane) => void;
   focusComposer: () => void;
   draft: () => string;
   setDraft: (text: string, expected: string) => void;
@@ -20,10 +22,38 @@ export type HostBindings = {
 };
 
 const string = (maxLength = 4096): Schema => ({ type: "string", maxLength });
-const commands: Record<string, { description: string; properties?: Record<string, Schema>; required?: string[]; execute: (host: HostBindings, args: Record<string, Json>) => unknown }> = {
+const commands: Record<string, { description: string; properties?: Record<string, Schema>; required?: string[]; execute: (host: HostBindings, args: Record<string, Json>, signal?: AbortSignal) => unknown }> = {
   getWorkspace: { description: "Read the current desktop view, repository, model and run context. No credentials or draft contents.", execute: (host) => host.context() },
   listFeatures: { description: "Discover every Codypendent workspace page, its exact navigation token, available feature families and tool recipes. Distinguishes agent tools from controls the user must operate. Tool names in this map are usable only when offered for the current run.", execute: () => featureCatalog() },
-  navigate: { description: "Open a Codypendent workspace page using a listed view token. Use desktop.listFeatures to discover pages and which actions have tools; navigation itself does not execute page controls.", properties: { view: { ...string(40), enum: DESKTOP_VIEW_TOKENS } }, required: ["view"], execute: (host, args) => { host.navigate(String(args.view)); return { opened: args.view }; } },
+  navigate: {
+    description: "Open a listed workspace page. For view 'sessions', optionally show the files, changes or browser pane beside chat. Navigation does not execute page controls.",
+    properties: {
+      view: { ...string(40), enum: DESKTOP_VIEW_TOKENS },
+      pane: { ...string(16), enum: NAVIGABLE_PANES },
+    },
+    required: ["view"],
+    execute: (host, { view, pane }) => {
+      if (pane === undefined) {
+        host.navigate(String(view));
+        return { opened: view };
+      }
+      if (view !== "sessions") throw new Error("A workbench pane can only be opened in sessions.");
+      host.navigate(view, pane as NavigablePane);
+      return { opened: view, pane };
+    },
+  },
+  terminal: {
+    description: "Use the user-shared terminal for this repository. Read bounded recent output, submit one line with run, or interrupt. The user confirms each run or interrupt. Read again after running to observe the result.",
+    properties: { action: { ...string(12), enum: ["read", "run", "interrupt"] }, command: string() },
+    required: ["action"],
+    execute: (host, { action, command }, signal) => {
+      if (!host.terminal) throw new Error("Shared terminal is unavailable.");
+      if (action !== "run" && action !== "read" && action !== "interrupt") throw new Error("Unknown terminal action.");
+      if (action === "run" ? typeof command !== "string" || !command.trim() : command !== undefined)
+        throw new Error("Provide a command only for the run action.");
+      return host.terminal({ action, command: command as string | undefined }, signal);
+    },
+  },
   focusComposer: { description: "Return to the chat and focus its composer without sending a message.", execute: (host) => { host.focusComposer(); return { focused: true }; } },
   readDraft: { description: "Read the unsent composer draft when the user asks for help preparing a message.", execute: (host) => ({ draft: host.draft() }) },
   setDraft: { description: "Prepare an unsent message. Supply the exact expected current draft so concurrent user typing is preserved. This never sends a message.", properties: { text: string(65536), expectedDraft: string(65536) }, required: ["text", "expectedDraft"], execute: (host, args) => { host.setDraft(String(args.text), String(args.expectedDraft)); return { prepared: true }; } },
@@ -53,12 +83,12 @@ function validateArguments(command: typeof commands[string], args: Record<string
   }
 }
 
-export function createHostCall(bindings: () => HostBindings): HostCall {
+export function createHostCall(bindings: () => HostBindings, signal?: AbortSignal): HostCall {
   return async (name, args) => {
     const command = name.startsWith("desktop.") ? commands[name.slice(8)] : undefined;
     if (!command) throw new Error(`Unknown desktop capability: ${name}`);
     if (args === null || Array.isArray(args) || typeof args !== "object") throw new Error("Tool arguments must be an object.");
     validateArguments(command, args);
-    return boundedJson(await command.execute(bindings(), args) ?? null);
+    return boundedJson(await command.execute(bindings(), args, signal) ?? null);
   };
 }

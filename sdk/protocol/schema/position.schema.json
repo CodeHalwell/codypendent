@@ -4,18 +4,18 @@
   "properties": {
     "character": {
       "format": "uint32",
-      "minimum": 0.0,
+      "minimum": 0,
       "type": "integer"
     },
     "line": {
       "format": "uint32",
-      "minimum": 0.0,
+      "minimum": 0,
       "type": "integer"
     }
   },
   "required": [
-    "character",
-    "line"
+    "line",
+    "character"
   ],
   "title": "Position",
   "type": "object"

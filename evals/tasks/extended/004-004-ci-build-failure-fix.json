@@ -1,14 +1,19 @@
 {
   "id": "004-ci-build-failure-fix",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Diagnose why the CI build fails on unwrap in parser",
+  "repository_revision": "00f35cb7bfd0ca80e4f44a7844e78795c84d5e83394c578290c5bd8ba757ef43",
+  "prompt": "Fix parse_port in subject.py. Return an integer from 1 to 65535. Empty, malformed and out-of-range strings should return None.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
-      "assert": "approval-requested"
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

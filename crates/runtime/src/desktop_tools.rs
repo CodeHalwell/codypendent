@@ -314,7 +314,7 @@ impl DesktopTools {
             .write(true)
             .open(path)
             .map_err(io_error)?;
-        fs4::FileExt::lock_exclusive(&file).map_err(io_error)?;
+        file.lock().map_err(io_error)?;
         Ok(file)
     }
 

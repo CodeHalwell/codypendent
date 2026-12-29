@@ -763,18 +763,17 @@ signature = "{signature}"
     }
 
     async fn counts(pool: &SqlitePool) -> (i64, i64, i64, i64) {
-        let one = |table: &str| format!("SELECT COUNT(*) as n FROM {table}");
         let mut out = [0_i64; 4];
-        for (slot, table) in [
-            "marketplace_publishers",
-            "marketplace_packages",
-            "marketplace_versions",
-            "marketplace_installs",
+        for (slot, query) in [
+            "SELECT COUNT(*) as n FROM marketplace_publishers",
+            "SELECT COUNT(*) as n FROM marketplace_packages",
+            "SELECT COUNT(*) as n FROM marketplace_versions",
+            "SELECT COUNT(*) as n FROM marketplace_installs",
         ]
-        .iter()
+        .into_iter()
         .enumerate()
         {
-            out[slot] = sqlx::query(&one(table))
+            out[slot] = sqlx::query(query)
                 .fetch_one(pool)
                 .await
                 .expect("count")

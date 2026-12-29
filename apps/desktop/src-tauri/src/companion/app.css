@@ -1,0 +1,100 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: auto;
+  max-width: 50rem;
+  font: 16px/1.5 system-ui;
+  background: #101217;
+  color: #e7ebf3;
+}
+header,
+footer {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  background: #191d26;
+  position: sticky;
+  z-index: 1;
+  padding: 0.8rem;
+}
+header {
+  top: 0;
+  color: #75e0eb;
+}
+b,
+textarea {
+  flex: 1;
+}
+main {
+  padding: 1rem;
+  min-height: 70vh;
+}
+footer {
+  bottom: 0;
+}
+button,
+input,
+textarea {
+  font: inherit;
+  border: 1px solid #424c60;
+  border-radius: 0.6rem;
+  background: #222a37;
+  padding: 0.65rem;
+  color: inherit;
+  min-width: 0;
+}
+button {
+  cursor: pointer;
+}
+button:disabled {
+  opacity: 0.45;
+}
+#send,
+#controls button {
+  background: #77e3dd;
+  color: #142126;
+  font-weight: 600;
+}
+#notice {
+  color: #ffbf72;
+}
+pre,
+details,
+fieldset {
+  border: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 48vh;
+  overflow: auto;
+  background: #1b202a;
+  padding: 0.85rem;
+  border-radius: 0.7rem;
+}
+h1 {
+  font-size: 1.3rem;
+  margin: 0.2rem 0;
+}
+label {
+  display: block;
+  margin: 0.55rem 0;
+}
+summary {
+  cursor: pointer;
+}
+fieldset input[type="text"] {
+  width: 100%;
+}
+#decisions > div {
+  border-left: 3px solid #ffbf72;
+  padding: 0.6rem;
+}
+#decisions button {
+  margin: 0.3rem;
+}
+#status {
+  color: #8eead5;
+}
+pre {
+  font-size: 0.87rem;
+}

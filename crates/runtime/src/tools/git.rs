@@ -20,6 +20,8 @@ use tokio::process::Command;
 
 use super::{ArtifactSink, CapabilityKind, ToolError, IN_MEMORY_CAP};
 
+#[path = "git_inherited_tests.rs"]
+mod inherited_tests;
 #[path = "git_review.rs"]
 mod review;
 
@@ -151,8 +153,25 @@ impl GitDiff {
         Self::store_diff(stdout, sink, run_id).await
     }
 
-    /// Capture a workflow's isolated worktree, including intent-to-add entries.
-    /// The repository and command grants are checked before its index is touched.
+    /// Return the tree named by a lease commit, after checking that the
+    /// caller may inspect the complete checkout used for verification.
+    pub async fn workflow_base_tree(
+        input: &GitDiffInput,
+        worktree_scope: &PathScope,
+        read_scope: &PathScope,
+        command_scope: &CommandScope,
+        base: &str,
+    ) -> Result<String, ToolError> {
+        let root = critique_root(input, worktree_scope, read_scope, command_scope).await?;
+        let base = critique_object_id(base.as_bytes().to_vec())?;
+        let mut rev = git_in_worktree(&root);
+        rev.args(["rev-parse", "--verify", &format!("{base}^{{tree}}")]);
+        critique_object_id(capture_git(rev, 128, &[0]).await?)
+    }
+
+    /// Capture all changes since the lease was created, independent of staging
+    /// and any commits made on the worker branch. Replay the exact artifact
+    /// against a second private index before the worker is released.
     pub async fn capture_workflow(
         input: &GitDiffInput,
         worktree_scope: &PathScope,
@@ -160,18 +179,72 @@ impl GitDiff {
         command_scope: &CommandScope,
         sink: &dyn ArtifactSink,
         run_id: RunId,
-    ) -> Result<GitDiffOutcome, ToolError> {
-        let cwd = guard(&input.cwd, worktree_scope, command_scope)?;
-        let root = authorised_diff_root(&cwd, read_scope).await?;
-        if root != cwd {
-            return Err(ToolError::PartialDiffReadScope);
-        }
+        base: &str,
+    ) -> Result<(GitDiffOutcome, String), ToolError> {
+        let root = critique_root(input, worktree_scope, read_scope, command_scope).await?;
+        // A restricted write scope cannot authorize a whole-tree export.
+        authorised_diff_root(&root, worktree_scope).await?;
+        let base = critique_object_id(base.as_bytes().to_vec())?;
+        let temp = tempfile::tempdir()?;
+        let index = temp.path().join("launch");
+        let mut seed = git_in_worktree(&root);
+        seed.args(["read-tree", &base]);
+        capture_git_with_index(seed, &index, 4096).await?;
+        reject_critique_filters(&root, &index).await?;
         let mut add = git_in_worktree(&root);
-        add.args(["add", "--intent-to-add", "--", "."]);
-        capture_git(add, MAX_GIT_DIFF_BYTES, &[0]).await?;
-        Self::store_diff(render_tracked_diff(&root).await?, sink, run_id).await
+        add.args([
+            "-c",
+            &format!("core.hooksPath={}", temp.path().display()),
+            "add",
+            "-A",
+            "--",
+            ".",
+        ]);
+        capture_git_with_index(add, &index, 4096).await?;
+        let mut write = git_in_worktree(&root);
+        write.arg("write-tree");
+        let tree = critique_object_id(capture_git_with_index(write, &index, 128).await?)?;
+        let actual = codypendent_daemon::worktrees::working_review_tree(&root)
+            .await
+            .map_err(|error| ToolError::Other(error.into()))?;
+        if tree != actual {
+            return Err(ToolError::Other(anyhow::anyhow!(
+                "The worker's final tree cannot be represented safely from the launch tree"
+            )));
+        }
+        let bytes = Self::critique_patch(
+            input,
+            worktree_scope,
+            read_scope,
+            command_scope,
+            (&base, &tree),
+            MAX_GIT_DIFF_BYTES,
+        )
+        .await?;
+        if !bytes.is_empty() {
+            // The downstream apply tool accepts UTF-8 patch text. Keep the
+            // worker checkout if a non-text edit lacks a Git binary encoding.
+            std::str::from_utf8(&bytes).map_err(|error| ToolError::Other(error.into()))?;
+            let replay = temp.path().join("replay");
+            let mut seed = git_in_worktree(&root);
+            seed.args(["read-tree", &base]);
+            capture_git_with_index(seed, &replay, 4096).await?;
+            let mut apply = git_in_worktree(&root);
+            apply.args(["apply", "--cached", "--binary", "--whitespace=nowarn", "-"]);
+            capture_git_inner(apply, 4096, &[0], Some(&replay), Some(bytes.clone())).await?;
+            let mut write = git_in_worktree(&root);
+            write.arg("write-tree");
+            let restored = critique_object_id(capture_git_with_index(write, &replay, 128).await?)?;
+            if restored != tree {
+                return Err(ToolError::Other(anyhow::anyhow!(
+                    "The exported workflow patch does not reproduce the worker's tree"
+                )));
+            }
+        }
+        Ok((Self::store_diff(bytes, sink, run_id).await?, tree))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn review(
         input: &GitDiffInput,
         write_scope: &PathScope,
@@ -179,14 +252,53 @@ impl GitDiff {
         command_scope: &CommandScope,
         sink: &dyn ArtifactSink,
         run_id: RunId,
-        created: &[PathBuf],
+        touched: &[PathBuf],
+        base: Option<&str>,
     ) -> Result<(GitDiffOutcome, Vec<String>, Vec<String>), ToolError> {
         let cwd = guard(&input.cwd, write_scope, command_scope)?;
         let mut omissions = Vec::new();
-        let mut diff = match tracked_diff(&cwd, read_scope).await {
+        // The real index records staging choices, not the files present
+        // at launch. Review against a separate index seeded with that tree.
+        let mut touched = touched.to_vec();
+        let temporary = base.map(|_| tempfile::tempdir()).transpose()?;
+        let index = temporary.as_ref().map(|dir| dir.path().join("index"));
+        if let (Some(base), Some(index)) = (base, index.as_deref()) {
+            let base = critique_object_id(base.as_bytes().to_vec())?;
+            let mut seed = git_in_worktree(&cwd);
+            seed.args(["read-tree", &base]);
+            capture_git_with_index(seed, index, 4096).await?;
+            // Include files added to the real index or committed by this run.
+            // Their contents still pass through the scoped new-file reader.
+            let mut added = git_in_worktree(&cwd);
+            added.args([
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                "--diff-filter=A",
+                &base,
+                "--",
+            ]);
+            let paths = capture_git(added, MAX_GIT_DIFF_BYTES, &[0]).await?;
+            touched.extend(
+                paths
+                    .split(|b| *b == 0)
+                    .filter(|p| !p.is_empty())
+                    .filter_map(|p| std::str::from_utf8(p).ok())
+                    .map(|p| cwd.join(p)),
+            );
+        }
+        let tracked = match authorised_diff_root(&cwd, read_scope).await {
+            Ok(root) => render_tracked_diff(&root, index.as_deref()).await,
+            Err(error) => Err(error),
+        };
+        let mut diff = match tracked {
             Ok(diff) => diff,
             Err(error)
-                if created.is_empty() && !matches!(error, ToolError::PartialDiffReadScope) =>
+                if touched.is_empty() && !matches!(error, ToolError::PartialDiffReadScope) =>
             {
                 return Err(error)
             }
@@ -195,18 +307,21 @@ impl GitDiff {
                 Vec::new()
             }
         };
-        let names = match review::append_created(
+        let names = match review::append_untracked(
             &mut diff,
             &cwd,
             read_scope,
-            created,
+            &touched,
             &mut omissions,
+            index.as_deref(),
         )
         .await
         {
             Ok(names) => names,
             Err(error) => {
-                omissions.push(format!("could not enumerate created files: {error}"));
+                omissions.push(format!(
+                    "could not enumerate touched untracked files: {error}"
+                ));
                 Vec::new()
             }
         };
@@ -411,7 +526,7 @@ async fn worktree_root(cwd: &Path) -> Result<PathBuf, ToolError> {
 }
 
 async fn tracked_diff(cwd: &Path, read_scope: &PathScope) -> Result<Vec<u8>, ToolError> {
-    render_tracked_diff(&authorised_diff_root(cwd, read_scope).await?).await
+    render_tracked_diff(&authorised_diff_root(cwd, read_scope).await?, None).await
 }
 
 async fn authorised_diff_root(cwd: &Path, read_scope: &PathScope) -> Result<PathBuf, ToolError> {
@@ -443,7 +558,7 @@ fn git_in_worktree(root: &Path) -> Command {
     command
 }
 
-async fn render_tracked_diff(root: &Path) -> Result<Vec<u8>, ToolError> {
+async fn render_tracked_diff(root: &Path, index: Option<&Path>) -> Result<Vec<u8>, ToolError> {
     let mut command = git_in_worktree(root);
     command.args([
         "diff",
@@ -451,7 +566,10 @@ async fn render_tracked_diff(root: &Path) -> Result<Vec<u8>, ToolError> {
         "--no-textconv",
         "--submodule=short",
     ]);
-    capture_git(command, MAX_GIT_DIFF_BYTES, &[0]).await
+    if index.is_some() {
+        command.arg("--binary");
+    }
+    capture_git_inner(command, MAX_GIT_DIFF_BYTES, &[0], index, None).await
 }
 
 async fn capture_git(
@@ -563,8 +681,8 @@ pub struct ApplyPatchInput {
 pub struct ApplyPatchOutcome {
     /// Always `true` on success (the error path carries the refusal).
     pub applied: bool,
-    /// In-scope destination paths which were absent immediately before applying.
-    pub created_files: Vec<PathBuf>,
+    /// In-scope destinations reported by Git for the applied patch.
+    pub touched_files: Vec<PathBuf>,
 }
 
 /// The `git.apply_patch` tool.
@@ -612,7 +730,7 @@ impl ApplyPatch {
             return Err(ToolError::PatchDoesNotApply(stderr.trim().to_string()));
         }
 
-        let created_files = review::new_patch_destinations(&cwd, path_scope, &check.stdout).await;
+        let touched_files = review::patch_destinations(&cwd, path_scope, &check.stdout).await;
         // Real apply.
         let applied = run_git_apply(&cwd, &["apply"], &input.patch).await?;
         if !applied.status.success() {
@@ -622,7 +740,7 @@ impl ApplyPatch {
 
         Ok(ApplyPatchOutcome {
             applied: true,
-            created_files,
+            touched_files,
         })
     }
 }

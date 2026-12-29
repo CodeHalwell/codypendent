@@ -1,6 +1,6 @@
 [package]
 name = "codypendent-runtime"
-description = "codypendent-runtime: agent runs, tools, approvals bridge, model integration, context, and compaction. The only crate that depends on agent-framework-rs (behind provider features, ADR-009)."
+description = "codypendent-runtime: agent runs, tools, approvals bridge, model integration, context, and compaction. Owns the feature-gated agent-framework-rs model providers."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -34,6 +34,9 @@ codypendent-providers = { workspace = true }
 codypendent-sandbox = { workspace = true }
 agent-framework-core = { workspace = true }
 agent-framework-openai = { workspace = true, optional = true }
+# The framework's OpenAI SSE parser takes a reqwest 0.12 Response.
+reqwest012 = { package = "reqwest", version = "0.12", default-features = false, features = ["stream"], optional = true }
+http = { version = "1", optional = true }
 agent-framework-anthropic = { workspace = true, optional = true }
 # Drives the framework `ChatStream` (`get_streaming_response`) in the live
 # `FrameworkModelDriver`; only needed when a streaming provider is compiled in.
@@ -43,7 +46,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }
-fs4 = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -82,7 +84,7 @@ rustix = { workspace = true }
 # feature as a compatibility alias that enables that machinery, so existing
 # `--no-default-features --features provider-anthropic` consumers still build.
 default = ["provider-openai", "provider-anthropic"]
-provider-openai = ["dep:agent-framework-openai", "dep:futures"]
+provider-openai = ["dep:agent-framework-openai", "dep:reqwest012", "dep:http", "dep:futures"]
 provider-anthropic = ["provider-openai", "dep:agent-framework-anthropic"]
 
 [lints]

@@ -82,7 +82,8 @@ export function AgentToolsView({ sessionId, connected, error: connectionError, o
 
 const toolPresentation: Record<string, { title: string; description: string }> = {
   "desktop.getWorkspace": { title: "Workspace", description: "See which project, model and chat you’re working with." },
-  "desktop.navigate": { title: "Open a page", description: "Move between chats, documents, tasks and settings." },
+  "desktop.terminal": { title: "Shared terminal", description: "Read a shared session or request a command or interrupt." },
+  "desktop.navigate": { title: "Open a page", description: "Move between pages or show Files, Changes or Browser beside chat." },
   "desktop.focusComposer": { title: "Return to chat", description: "Bring the message box into focus." },
   "desktop.readDraft": { title: "Read current draft", description: "Use your unsent message as context when you ask for help." },
   "desktop.setDraft": { title: "Prepare a message", description: "Place a suggested message in the composer for you to review." },

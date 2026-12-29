@@ -1,0 +1,40 @@
+[
+  {
+    "command": "rust-analyzer",
+    "version": "2026-12-07",
+    "license": "Apache-2.0 OR MIT",
+    "source": "Homebrew arm64_tahoe",
+    "url": "https://ghcr.io/v2/homebrew/core/rust-analyzer/blobs/sha256:3e87b8fc510d439383d3931cceaa21837ebce403aeefc818e0ba73712d70509d",
+    "sha256": "3e87b8fc510d439383d3931cceaa21837ebce403aeefc818e0ba73712d70509d",
+    "executableSha256": "dc0cc09d5e6df17ab2ef9d44d1f23d255176d1e3e716df2b3e62f146cdb692ff",
+    "notices": {
+      "LICENSE-APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+      "LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+    }
+  },
+  {
+    "command": "gopls",
+    "version": "0.25.0",
+    "license": "BSD-3-Clause",
+    "source": "Homebrew arm64_tahoe",
+    "url": "https://ghcr.io/v2/homebrew/core/gopls/blobs/sha256:6da1d5986e80d9922ac514f92d2c81d5999358a00c9d825bd03491c87fddf33f",
+    "sha256": "6da1d5986e80d9922ac514f92d2c81d5999358a00c9d825bd03491c87fddf33f",
+    "executableSha256": "2e401ea86c8dc411b7cb5989425f07cef50e3d44af9e72d8ddadc233763e7a0a",
+    "notices": {
+      "LICENSE": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    }
+  },
+  {
+    "command": "marksman",
+    "version": "2026-02-08",
+    "license": "MIT",
+    "source": "universal macOS executable",
+    "url": "https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman-macos",
+    "sha256": "6a801c17b5ac0dba69787c5282b3b3bd416e66c96253fae098d311c6bbd1833b",
+    "executableSha256": "6a801c17b5ac0dba69787c5282b3b3bd416e66c96253fae098d311c6bbd1833b",
+    "notices": {
+      "LICENSE": "f48413df41ebe5a5f77f997f1f8a0cf5236f24c6878a16e0073da81642aabf04"
+    },
+    "licenseUrl": "https://raw.githubusercontent.com/artempyanykh/marksman/2026-02-08/LICENSE"
+  }
+]

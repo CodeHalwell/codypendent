@@ -79,7 +79,7 @@ where
     let sql = format!(
         "SELECT {AUDIT_SELECT_COLUMNS} FROM audit_records WHERE organization_id = $1 ORDER BY occurred_at DESC, id DESC LIMIT 1"
     );
-    let row = sqlx::query(&sql)
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(org_id)
         .fetch_optional(executor)
         .await?;
@@ -1787,7 +1787,7 @@ impl Store for PgStore {
         let sql = format!(
             "SELECT {AUDIT_SELECT_COLUMNS} FROM audit_records WHERE organization_id = $1 ORDER BY occurred_at DESC, id DESC LIMIT $2"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(org_id)
             .bind(limit as i64)
             .fetch_all(&self.pool)

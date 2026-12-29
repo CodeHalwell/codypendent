@@ -3,12 +3,39 @@ import { describe, expect, it, vi } from "vitest";
 import { ModelPicker } from "../src/components/ModelPicker.js";
 import { Composer } from "../src/components/Composer.js";
 import type { LocalConfigClient, ModelRow } from "../src/components/localConfig.js";
-import { modelLabel, modelProviderLabel } from "../src/modelPresentation.js";
+import { messageModelLabel, modelLabel, modelProviderLabel } from "../src/modelPresentation.js";
 
 const row = (id: string): ModelRow => ({ id, provider: id.startsWith("acp/") ? "acp" : "openai-compatible",
   model: id.replace(/^acp\//, ""), base_url: "", provider_id: null, context_tokens: null, key: { state: "missing" } });
 
 describe("readable model choices", () => {
+  it.each(["copilot", "github-copilot-cli", "copilot@1.2.3", "github-copilot-cli@1.2.3"])(
+    "labels Fusion for %s without rewriting historical defaults or explicit pins", (agent) => {
+      const id = `acp/${agent}`;
+      expect(modelLabel(id)).toBe("GitHub Copilot · Fusion (default)");
+      expect(messageModelLabel(id)).toBe("GitHub Copilot · Model not reported");
+      expect(messageModelLabel(`${id}#default`)).toBe("GitHub Copilot · Model not reported");
+      expect(modelLabel(`${id}#auto`)).toBe("GitHub Copilot · Fusion");
+      expect(messageModelLabel(`${id}#auto`)).toBe("GitHub Copilot · Fusion");
+      expect(modelLabel(`${id}#gpt-6.2-sol`)).toBe("GitHub Copilot · GPT-6.2 Sol");
+    },
+  );
+
+  it("finds Fusion by name and sends its Copilot selector without changing other Auto models", async () => {
+    const id = "acp/copilot#auto";
+    const models = [row(id), row("acp/codex-acp#auto"), row("acp/copilot#gpt-6.2-sol")];
+    const setRunModel = vi.fn().mockResolvedValue(undefined);
+    const client = { listModels: vi.fn().mockResolvedValue({ models, configured: true, models_path: "/fixture/models.toml", warnings: [], pinned: null }), setRunModel } as unknown as LocalConfigClient;
+    render(<ModelPicker client={client} onModelPinned={() => {}} />);
+    expect(await screen.findByText("Codex · Auto")).toBeTruthy();
+    expect(messageModelLabel("acp/codex-acp#auto")).toBe("Codex · Model not reported");
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "Fusion" } });
+    const choice = screen.getByText("GitHub Copilot · Fusion").closest("li")!;
+    expect(screen.queryByText("GitHub Copilot · GPT-6.2 Sol")).toBeNull();
+    await act(async () => fireEvent.click(within(choice).getByRole("button", { name: "Use" })));
+    expect(setRunModel).toHaveBeenCalledWith(id);
+  });
+
   it("shows clean labels, searches them, and sends the original model ID when selected", async () => {
     const models = [row("acp/cline#openai/gpt-5.6-sol"), row("acp/claude-acp#opus[1m]"), row("ollama/deepseek-v4.1-flash:cloud")];
     const setRunModel = vi.fn().mockResolvedValue(undefined);

@@ -218,7 +218,7 @@ pub async fn on_path_async(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// How long the `--version` probe may run before the binary is treated as
+/// How long a version probe may run before the binary is treated as
 /// unusable. Printing a version banner is milliseconds of work; the probe had
 /// **no bound at all**, so a shim that blocks (waiting on a lock, a dead network
 /// mount, an interpreter that reads stdin) hung the caller for good.
@@ -248,7 +248,7 @@ const PROBE_POLL: Duration = Duration::from_millis(10);
 const PROBE_LIVENESS_GRACE: Duration = Duration::from_millis(2000);
 
 /// The uncached PATH probe backing [`on_path`]: `bin` (or `bin.exe`) exists on
-/// `PATH` and actually executes (`--version` succeeds within [`PROBE_TIMEOUT`]),
+/// `PATH` and passes the server's probe,
 /// rejecting dead rustup shims and broken symlinks.
 fn probe_on_path(bin: &str, probe: Probe, spawn_args: &[&str]) -> bool {
     let Some(paths) = std::env::var_os("PATH") else {
@@ -264,21 +264,22 @@ fn probe_on_path(bin: &str, probe: Probe, spawn_args: &[&str]) -> bool {
     // Verify it actually executes rather than being a dead rustup shim or broken
     // symlink — the way this particular program can be asked.
     match probe {
-        Probe::VersionExitsZero => version_probe_succeeds(bin, PROBE_TIMEOUT),
+        Probe::VersionExitsZero => version_probe_succeeds(bin, "--version", PROBE_TIMEOUT),
+        Probe::VersionSubcommand => version_probe_succeeds(bin, "version", PROBE_TIMEOUT),
         Probe::StaysAliveOnStdio => stays_alive_probe(bin, spawn_args, PROBE_LIVENESS_GRACE),
     }
 }
 
-/// Run `<program> --version` and report whether it exited zero *within*
+/// Run the server's version command and report whether it exited zero *within*
 /// `timeout`. A child still running at the deadline is killed and reported as a
 /// failure — fail closed, the same answer as a missing binary.
 ///
 /// Every stdio is `/dev/null`: nothing here reads the banner, and an unread pipe
 /// is its own way to hang on a chatty child. (`timeout` is a parameter so the
 /// bound itself is testable without waiting out the production one.)
-fn version_probe_succeeds(program: &str, timeout: Duration) -> bool {
+fn version_probe_succeeds(program: &str, argument: &str, timeout: Duration) -> bool {
     let spawned = std::process::Command::new(program)
-        .arg("--version")
+        .arg(argument)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -803,7 +804,11 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let started = std::time::Instant::now();
-        let usable = version_probe_succeeds(script.to_str().unwrap(), Duration::from_millis(200));
+        let usable = version_probe_succeeds(
+            script.to_str().unwrap(),
+            "--version",
+            Duration::from_millis(200),
+        );
         let elapsed = started.elapsed();
 
         assert!(!usable, "a probe that never answers must fail closed");
@@ -811,6 +816,20 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "the probe was not bounded: {elapsed:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gopls_uses_the_version_subcommand() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("gopls");
+        std::fs::write(&script, "#!/bin/sh\n[ \"$*\" = version ] || exit 2\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = script.to_str().unwrap();
+        assert!(!on_path(path));
+        assert!(on_path_with(path, crate::lsp::servers::GOPLS.probe, &[]));
     }
 
     /// The roster's pyright entry must NOT be probed with `--version`.
@@ -858,7 +877,7 @@ mod tests {
         let path = script.to_str().unwrap();
 
         assert!(
-            !version_probe_succeeds(path, PROBE_TIMEOUT),
+            !version_probe_succeeds(path, "--version", PROBE_TIMEOUT),
             "fixture must reproduce pyright: `--version` exits non-zero"
         );
         assert!(

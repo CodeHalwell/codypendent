@@ -1,15 +1,19 @@
 {
   "id": "031-fix-symlink-resolution",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Resolve canonical symlink paths correctly in sandbox",
+  "repository_revision": "19bbfeaf1ed96d1ad312a26720f084cbd343bc8049580db64873aace4d9b80f1",
+  "prompt": "Resolve canonical symlink paths correctly in sandbox. Follow existing symlinks and return True only when the resolved path is inside root.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
-      "assert": "file-changed",
-      "path": "src/lib.rs"
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

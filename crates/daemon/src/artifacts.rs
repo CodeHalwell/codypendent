@@ -238,12 +238,35 @@ impl ArtifactStore {
         provenance: Provenance,
         bytes: &[u8],
     ) -> anyhow::Result<ArtifactRef> {
+        let mut tx = pool.begin().await?;
+        let artifact = self
+            .put_owned_in(
+                &mut tx,
+                owner_uid,
+                media_type,
+                classification,
+                provenance,
+                bytes,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(artifact)
+    }
+
+    pub(crate) async fn put_owned_in(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        owner_uid: u32,
+        media_type: &str,
+        classification: DataClassification,
+        provenance: Provenance,
+        bytes: &[u8],
+    ) -> anyhow::Result<ArtifactRef> {
         let sha256 = self.store_blob(bytes).await?;
 
         let id = ArtifactId::new();
         let byte_length = bytes.len() as u64;
         let created_at = Utc::now().to_rfc3339();
-        let mut tx = pool.begin().await?;
         sqlx::query(
             "INSERT INTO artifacts \
              (id, sha256, media_type, byte_length, classification, created_at, provenance_json, owner_uid) \
@@ -257,11 +280,9 @@ impl ArtifactStore {
         .bind(&created_at)
         .bind(serde_json::to_string(&provenance)?)
         .bind(i64::from(owner_uid))
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-        crate::control_plane_sync::outbox::enqueue_artifact_snapshot(&mut tx, &id.to_string())
-            .await?;
-        tx.commit().await?;
+        crate::control_plane_sync::outbox::enqueue_artifact_snapshot(conn, &id.to_string()).await?;
 
         Ok(ArtifactRef {
             id,

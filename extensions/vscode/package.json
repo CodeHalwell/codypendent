@@ -194,27 +194,28 @@
     "watch": "node esbuild.config.mjs --watch",
     "lint": "eslint \"src/**/*.{ts,tsx}\" \"test/**/*.{ts,tsx}\"",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "node node_modules/typescript-compiler/bin/tsc --noEmit",
     "vscode:prepublish": "node esbuild.config.mjs --production",
-    "package": "npx --yes @vscode/vsce@3.9.2 package --no-dependencies"
+    "package": "npx --yes @vscode/vsce@4.1.1 package --no-dependencies"
   },
   "dependencies": {
     "@codypendent/protocol": "file:../../sdk/protocol"
   },
   "devDependencies": {
     "@codypendent/ui": "file:../../sdk/ui",
-    "@types/node": "^22.5.0",
-    "@types/react": "19.3.0",
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^26.6.12",
+    "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "@types/vscode": "^1.90.0",
-    "@typescript-eslint/eslint-plugin": "^7.18.0",
-    "@typescript-eslint/parser": "^7.18.0",
+    "@typescript-eslint/eslint-plugin": "^8.75.0",
+    "@typescript-eslint/parser": "^8.75.0",
     "esbuild": "^0.28.2",
-    "eslint": "^8.57.1",
-    "jsdom": "^31.0.1",
+    "eslint": "^10.17.0",
+    "jsdom": "^31.2.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "typescript": "^5.5.4",
-    "vitest": "^5.1.1"
+    "typescript-compiler": "npm:typescript@^7.0.2",
+    "vitest": "^5.1.2"
   }
 }

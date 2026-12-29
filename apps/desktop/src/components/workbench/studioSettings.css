@@ -1,0 +1,18 @@
+.quick-open.studio-settings { width: min(570px, 100%); max-height: min(750px, 83vh); }
+.settings-scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.studio-settings section { padding: 10px 18px 14px; font-size: 13px; border-top: 1px solid var(--cody-border); }
+.studio-settings h3 { margin: 6px 0 9px; font-size: 12px; font-weight: 600; color: var(--cody-accent); }
+.studio-settings p { margin: 6px 0; color: var(--cody-text-muted); line-height: 1.5; }
+.studio-settings [role=alert],.settings-scroll > p { padding: 10px 18px; }
+.studio-settings label,.studio-settings button,.ide-zen button {
+  display: flex; align-items: center; gap: 8px; color: var(--cody-text); background: none;
+  min-height: 33px; padding: 3px 0; font: inherit; border: 0;
+}
+.studio-settings label,.studio-settings section button { width: 100%; justify-content: space-between; }
+.studio-settings :is(select,input[type=file]) { max-width: 55%; color: var(--cody-text); font: inherit; }
+.studio-settings select { padding: 3px 6px; background: var(--cody-panel); border: 1px solid var(--cody-border); border-radius: 5px; text-transform: capitalize; }
+.studio-settings input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--cody-accent); }
+.studio-settings .profile-settings button { justify-content: center; margin: 10px 0; background: var(--cody-info-bg); color: var(--cody-accent); border-radius: 6px; }
+.ide-zen { display: flex; align-items: center; justify-content: space-between; padding: 1px 15px; border-bottom: 1px solid var(--cody-border); }
+.ide-zen button { font-size: 12px; color: var(--cody-text-muted); }
+.studio-settings button:hover, .ide-zen button:hover { color: var(--cody-accent); cursor: pointer; }

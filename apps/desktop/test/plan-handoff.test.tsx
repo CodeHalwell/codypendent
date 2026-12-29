@@ -32,11 +32,16 @@ class PlanTransport extends ContinuityTransport {
   async queuePrompt() { await this.queued(); }
 }
 
+async function chooseSession(title: string) {
+  fireEvent.click(await screen.findByRole("button", { name: "Show sidebar" }));
+  const session = await screen.findByRole("button", { name: `Session ${title}` });
+  await act(async () => fireEvent.click(session));
+}
+
 async function openPlan() {
   const transport = new PlanTransport();
   render(<App makeTransport={() => transport as unknown as DesktopTransport} />);
-  await screen.findByRole("button", { name: "Session Retained plan" });
-  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Session Retained plan" })));
+  await chooseSession("Retained plan");
   await screen.findByRole("button", { name: "Implement This Plan" });
   return transport;
 }
@@ -118,7 +123,7 @@ describe("desktop Plan to Build draft handoff", () => {
     const input = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: "Keep this draft" } });
     fireEvent.click(screen.getByRole("button", { name: "Implement This Plan" }));
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Session Other work" })));
+    await chooseSession("Other work");
     await act(async () => save.resolve());
     expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("Keep this draft");
     expect(transport.starts).toEqual([]);

@@ -5,6 +5,7 @@
 
 // Phase 0
 pub mod db;
+pub mod editor_launch;
 pub mod instance;
 pub mod ledger;
 pub mod remote_ui;
@@ -25,6 +26,7 @@ pub mod automation;
 /// Public because the `codypendentd` assembly is the only place that can supply
 /// its [`automation_scheduler::AutomationEnvironment`] and `WorkflowStarter`.
 pub mod automation_scheduler;
+pub mod baseline;
 pub mod blackboard;
 pub mod bundles;
 pub mod checkpoints;

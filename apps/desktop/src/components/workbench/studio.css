@@ -1,0 +1,21 @@
+.studio-page { padding: 16px 20px; min-height:0; min-width:0; overflow:auto; font: 13px/1.5 var(--cody-font); color:var(--cody-text); }
+.studio-page h3 { margin: 18px 0 8px; font-size:14px; }
+.studio-page h3:first-child { margin-top:0; }
+.studio-page p, .studio-page small { color:var(--cody-text-muted); margin-block: 7px 12px; }
+.studio-page [role=alert] { color:light-dark(#ac3427,#ff9888); overflow-wrap:anywhere; }
+.studio-page :is(button,input,textarea,select),.studio-row :is(input,button),.context-indicator {
+  font: inherit; font-size:12px; color:inherit; border:1px solid var(--cody-border); border-radius:7px; padding:6px 9px; background:var(--cody-panel-raised); min-width:0; }
+.studio-row { display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin:10px 0; }
+.studio-row bdi { flex:1; overflow-wrap:anywhere; }
+.studio-page button,.studio-row button,.context-indicator { display:inline-flex; align-items:center; gap:6px; cursor:pointer; }
+.studio-page button:disabled { opacity:.5; cursor:default; }
+.studio-page button:is(:hover,[aria-pressed=true]):not(:disabled),.studio-row button:hover,.context-indicator:hover { border-color:var(--cody-accent);color:var(--cody-accent); }
+.studio-page button[aria-pressed=true] { background:color-mix(in srgb,var(--cody-accent) 10%,transparent); }
+.studio-page textarea,.studio-page pre { display:block; width:100%; box-sizing:border-box; background:var(--cody-inset); padding:10px; margin-block:8px; font:12px/1.55 var(--cody-mono); white-space:pre-wrap; overflow-wrap:anywhere; }
+.studio-page summary { cursor:pointer; overflow-wrap:anywhere; }
+.pin-list { overflow:auto; max-height:220px; display:flex; flex-direction:column; }
+.pin-list button { text-align:left; overflow-wrap:anywhere; border:none; background:transparent; }
+.pin-list button:hover { background:var(--cody-panel-hover); }
+.pin-card { display:flex; align-items:start; justify-content:space-between; border-bottom:1px solid var(--cody-border); padding:8px 0; gap:5px; }
+.pin-card details { min-width:0; }
+.context-indicator { margin: 4px 12px; align-self:flex-start; color:var(--cody-accent); }

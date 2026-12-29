@@ -6,11 +6,11 @@
 export type Actor =
   | {
       type: "Human";
-      user_id: string;
+      user_id: UserId;
     }
   | {
       agent_id: string;
-      model: string;
+      model: ModelId;
       run_id: string;
       type: "Agent";
     }
@@ -29,9 +29,23 @@ export type Actor =
       type: "Unknown";
     };
 /**
+ * User identifiers are strings in the personal product (OS user or configured
+ * identity), not UUIDs.
+ */
+type UserId = string;
+/**
+ * Model identifiers are provider strings such as `"claude-sonnet-5"` or
+ * `"qwen2.5-coder:32b"`, not UUIDs.
+ */
+type ModelId = string;
+/**
  * The body of a persisted event.
  *
- * Internally tagged with a `#[serde(other)] Unknown` fallback (RULE 1): an event type produced by a newer daemon deserializes to `Unknown` in an older client instead of failing the whole frame, and the client renders an "unsupported item" placeholder. Phase 0 variants are preserved so old ledger bytes parse forever.
+ * Internally tagged with a `#[serde(other)] Unknown` fallback (RULE 1): an
+ * event type produced by a newer daemon deserializes to `Unknown` in an older
+ * client instead of failing the whole frame, and the client renders an
+ * "unsupported item" placeholder. Phase 0 variants are preserved so old ledger
+ * bytes parse forever.
  */
 export type EventBody =
   | {
@@ -40,7 +54,13 @@ export type EventBody =
     }
   | {
       /**
-       * The run this note belongs to, when it is run-scoped (a run's context manifest or a curated-memory note). `None` for a session-level note (e.g. user input, an effect-reconciliation record), which a client attaches to whatever run is in focus. Without this, a run's note could land on the wrong transcript when runs interleave (issue #6 item 3). `#[serde(default)]` keeps old ledger bytes (which have no `run_id`) parsing to `None`.
+       * The run this note belongs to, when it is run-scoped (a run's context
+       * manifest or a curated-memory note). `None` for a session-level note
+       * (e.g. user input, an effect-reconciliation record), which a client
+       * attaches to whatever run is in focus. Without this, a run's note could
+       * land on the wrong transcript when runs interleave (issue #6 item 3).
+       * `#[serde(default)]` keeps old ledger bytes (which have no `run_id`)
+       * parsing to `None`.
        */
       run_id?: string | null;
       text: string;
@@ -64,7 +84,8 @@ export type EventBody =
       run_id: string;
       text: string;
       /**
-       * `true` when this chunk is reasoning, not reply. Defaults to `false` so a payload written before this field existed still parses.
+       * `true` when this chunk is reasoning, not reply. Defaults to `false`
+       * so a payload written before this field existed still parses.
        */
       thought?: boolean;
       type: "ModelStreamDelta";
@@ -101,7 +122,16 @@ export type EventBody =
        */
       args_digest: string;
       /**
-       * A short, human-readable display label for the call — e.g. the file path a `workspace.read_file` targets, or the command a `shell.run` executes — so a client can render `workspace.read_file · services/main.py` instead of the bare tool name. Derived by the emitter (`codypendent_runtime::tools::tool_label`) from the same arguments `args_digest` hashes, BEFORE they are discarded: bounded, single-line, and never the full arguments or file contents. `#[serde(default)]` keeps old ledger bytes and an older daemon's events (neither carries this field) deserializing to `None` — additive and back-compatible.
+       * A short, human-readable display label for the call — e.g. the file
+       * path a `workspace.read_file` targets, or the command a `shell.run`
+       * executes — so a client can render `workspace.read_file ·
+       * services/main.py` instead of the bare tool name. Derived by the
+       * emitter (`codypendent_runtime::tools::tool_label`) from the same
+       * arguments `args_digest` hashes, BEFORE they are discarded: bounded,
+       * single-line, and never the full arguments or file contents.
+       * `#[serde(default)]` keeps old ledger bytes and an older daemon's
+       * events (neither carries this field) deserializing to `None` —
+       * additive and back-compatible.
        */
       label?: string | null;
       run_id: string;
@@ -173,7 +203,9 @@ export type EventBody =
       type: "SteeringQueued";
     }
   | {
+      prompt_id?: string | null;
       run_id: string;
+      text?: string | null;
       type: "SteeringApplied";
     }
   | {
@@ -211,9 +243,9 @@ export type EventBody =
     }
   | {
       activated_count: number;
-      activated_ids?: string[];
+      activated_ids?: LearningId[];
       proposed_count: number;
-      proposed_ids?: string[];
+      proposed_ids?: LearningId[];
       run_id: string;
       type: "LearningsCaptured";
     }
@@ -239,7 +271,8 @@ export type EventBody =
     }
   | {
       /**
-       * The commit the run's worktree was carved from — the "state before this turn" restore/fork target for a `commit`-kind checkpoint.
+       * The commit the run's worktree was carved from — the "state before
+       * this turn" restore/fork target for a `commit`-kind checkpoint.
        */
       base_commit: string;
       checkpoint_id: string;
@@ -268,7 +301,9 @@ export type EventBody =
       type: "Unknown";
     };
 /**
- * A mode preset: a bundle of policy and interaction defaults, not merely a prompt (Chapter 20). Modes are enforced by the policy engine — an `Explore` run proposing a write is denied regardless of what the model says.
+ * A mode preset: a bundle of policy and interaction defaults, not merely a
+ * prompt (Chapter 20). Modes are enforced by the policy engine — an `Explore`
+ * run proposing a write is denied regardless of what the model says.
  */
 type AgentMode =
   | {
@@ -290,7 +325,8 @@ type AgentMode =
       type: "Unknown";
     };
 /**
- * The lifecycle state of a run (Chapter 04). Transitions are persisted before they are exposed to clients.
+ * The lifecycle state of a run (Chapter 04). Transitions are persisted before
+ * they are exposed to clients.
  */
 type RunState =
   | {
@@ -327,9 +363,13 @@ type RunState =
       type: "Unknown";
     };
 /**
- * A side-effecting action an agent proposes, pending policy evaluation and possibly approval.
+ * A side-effecting action an agent proposes, pending policy evaluation and
+ * possibly approval.
  *
- * This started as the Phase 1 minimal subset of the Chapter 14 shape; Phase 3 adds `GitHubMutation` for remote GitHub writes. Further variants (`InstallPlugin`, structured `CommandRequest` / `NetworkDestination`) arrive in later phases. Paths and destinations are carried as strings on the wire.
+ * This started as the Phase 1 minimal subset of the Chapter 14 shape; Phase 3
+ * adds `GitHubMutation` for remote GitHub writes. Further variants
+ * (`InstallPlugin`, structured `CommandRequest` / `NetworkDestination`) arrive
+ * in later phases. Paths and destinations are carried as strings on the wire.
  */
 type ProposedAction =
   | {
@@ -347,7 +387,13 @@ type ProposedAction =
        */
       cwd?: string | null;
       /**
-       * The child's *complete* environment as name/value pairs (empty means it inherits nothing). Carried on the action so the approver and the audit ledger see exactly what the command runs with: an unshown, model-controlled environment could otherwise smuggle execution-hijacking variables (`LD_PRELOAD`, `RUSTC_WRAPPER`, a shadowed `PATH`, …) past a benign-looking `run cargo test` approval. Defaulted so an older client that sends none still parses.
+       * The child's *complete* environment as name/value pairs (empty means it
+       * inherits nothing). Carried on the action so the approver and the audit
+       * ledger see exactly what the command runs with: an unshown,
+       * model-controlled environment could otherwise smuggle
+       * execution-hijacking variables (`LD_PRELOAD`, `RUSTC_WRAPPER`, a shadowed
+       * `PATH`, …) past a benign-looking `run cargo test` approval. Defaulted so
+       * an older client that sends none still parses.
        */
       environment?: [string, string][];
       program: string;
@@ -372,7 +418,8 @@ type ProposedAction =
        */
       repository: string;
       /**
-       * A short human-readable description of the write, rendered on the approval card (e.g. `create draft PR on owner/repo`).
+       * A short human-readable description of the write, rendered on the
+       * approval card (e.g. `create draft PR on owner/repo`).
        */
       summary: string;
       type: "GitHubMutation";
@@ -384,11 +431,13 @@ type ProposedAction =
       changed_files: string[];
       document_id: string;
       /**
-       * The resulting Git action (e.g. `commit docs/x.md on branch docs/publish`).
+       * The resulting Git action (e.g. `commit docs/x.md on branch
+       * docs/publish`).
        */
       git_action: string;
       /**
-       * A short human description of the target (e.g. `repository file docs/architecture.md`).
+       * A short human description of the target (e.g. `repository file
+       * docs/architecture.md`).
        */
       target: string;
       type: "PublishDocument";
@@ -400,7 +449,8 @@ type ProposedAction =
       kind: string;
       type: "BlackboardPost";
       /**
-       * The workflow run whose board is written (server-derived from the run context, never model-supplied).
+       * The workflow run whose board is written (server-derived from the run
+       * context, never model-supplied).
        */
       workflow_run_id: string;
     }
@@ -413,15 +463,18 @@ type ProposedAction =
     }
   | {
       /**
-       * The model-supplied arguments as canonical JSON text (a `String`, not a `Value`, so the enum stays `Eq` and the digest is stable).
+       * The model-supplied arguments as canonical JSON text (a `String`, not
+       * a `Value`, so the enum stays `Eq` and the digest is stable).
        */
       args: string;
       /**
-       * The server name from `mcp.toml` (server-derived from the tool name's `mcp.<server>.<tool>` prefix, never free-form model text).
+       * The server name from `mcp.toml` (server-derived from the tool name's
+       * `mcp.<server>.<tool>` prefix, never free-form model text).
        */
       server: string;
       /**
-       * A short human-readable description of the call, rendered on the approval card (e.g. `github.create_issue("…")`).
+       * A short human-readable description of the call, rendered on the
+       * approval card (e.g. `github.create_issue("…")`).
        */
       summary: string;
       /**
@@ -453,11 +506,13 @@ type ProposedAction =
     }
   | {
       /**
-       * The document the tool call targets; empty for `docs.create` (the document does not exist yet) and `docs.read` listings.
+       * The document the tool call targets; empty for `docs.create` (the
+       * document does not exist yet) and `docs.read` listings.
        */
       document_id: string;
       /**
-       * A short human description of the access (e.g. `docs.edit block p`), for the trace.
+       * A short human description of the access (e.g. `docs.edit block p`),
+       * for the trace.
        */
       summary: string;
       type: "DocumentEdit";
@@ -465,7 +520,8 @@ type ProposedAction =
   | {
       type: "WorkflowQuery";
       /**
-       * The workflow run being read, or empty when listing the repository's runs (server-derived from the run context / validated args).
+       * The workflow run being read, or empty when listing the repository's
+       * runs (server-derived from the run context / validated args).
        */
       workflow_run_id: string;
     }
@@ -476,7 +532,8 @@ type ProposedAction =
     }
   | {
       /**
-       * `named` or `inline`, so approval surfaces distinguish persistence from an ephemeral manifest without decoding tool arguments.
+       * `named` or `inline`, so approval surfaces distinguish persistence
+       * from an ephemeral manifest without decoding tool arguments.
        */
       kind: string;
       summary: string;
@@ -485,7 +542,8 @@ type ProposedAction =
     }
   | {
       /**
-       * The canonical repository whose board is written (server-derived from the run context, never model-supplied).
+       * The canonical repository whose board is written (server-derived from
+       * the run context, never model-supplied).
        */
       repository: string;
       /**
@@ -517,22 +575,26 @@ type ProposedAction =
     }
   | {
       /**
-       * The canonical repository whose graph is read (server-derived from the run context, never model-supplied).
+       * The canonical repository whose graph is read (server-derived from the
+       * run context, never model-supplied).
        */
       repository: string;
       /**
-       * A short human rendering of the question (e.g. `callers of Router::decide`), for the trace.
+       * A short human rendering of the question (e.g. `callers of
+       * Router::decide`), for the trace.
        */
       summary: string;
       type: "CodeGraphQuery";
     }
   | {
       /**
-       * The canonical repository whose graph is written (server-derived from the run context, never model-supplied).
+       * The canonical repository whose graph is written (server-derived from
+       * the run context, never model-supplied).
        */
       repository: string;
       /**
-       * A short human rendering of the assertion (e.g. `assert handle_charge calls ChargeService::run`), for the trace.
+       * A short human rendering of the assertion (e.g. `assert handle_charge
+       * calls ChargeService::run`), for the trace.
        */
       summary: string;
       type: "CodeGraphAssert";
@@ -569,18 +631,22 @@ type ProposedAction =
     }
   | {
       /**
-       * The number of stdin bytes written (the payload itself is never carried, so no echoed secret reaches the ledger).
+       * The number of stdin bytes written (the payload itself is never carried,
+       * so no echoed secret reaches the ledger).
        */
       byte_len: number;
       /**
-       * The id of the already-running process whose stdin is written (server-tracked; the model names an existing process, never spawns one here).
+       * The id of the already-running process whose stdin is written
+       * (server-tracked; the model names an existing process, never spawns one
+       * here).
        */
       process_id: number;
       type: "WriteProcessStdin";
     }
   | {
       /**
-       * The mode the accepted continuation runs in (`Plan` from `plan_enter`, `Build` from `plan_exit`).
+       * The mode the accepted continuation runs in (`Plan` from
+       * `plan_enter`, `Build` from `plan_exit`).
        */
       target: AgentMode;
       type: "PlanTransition";
@@ -595,7 +661,10 @@ type ProposedAction =
 /**
  * How sensitive an artifact's contents are.
  *
- * Ordered least to most restrictive; higher classifications gate model routing, export, and display. A wire enum, so it is internally tagged and carries an [`DataClassification::Unknown`] fallback for forward compatibility.
+ * Ordered least to most restrictive; higher classifications gate model
+ * routing, export, and display. A wire enum, so it is internally tagged and
+ * carries an [`DataClassification::Unknown`] fallback for forward
+ * compatibility.
  */
 type DataClassification =
   | {
@@ -616,7 +685,9 @@ type DataClassification =
 /**
  * The outcome of a completed tool call, carried by `ToolCompleted`.
  *
- * Chapter 03 lists tool-completed as an event category without fixing its payload; this is the minimal reasonable shape — success, or failure with a short message. Bulk output travels as an `ArtifactRef`, never here.
+ * Chapter 03 lists tool-completed as an event category without fixing its
+ * payload; this is the minimal reasonable shape — success, or failure with a
+ * short message. Bulk output travels as an `ArtifactRef`, never here.
  */
 type ToolOutcome =
   | {
@@ -662,7 +733,9 @@ type ApprovalDecision =
       type: "Unknown";
     };
 /**
- * Which budget a `BudgetWarning` is about. The unit of the reported `used`/`limit` is implied by the dimension (tokens, minor currency units, seconds, or a count of calls).
+ * Which budget a `BudgetWarning` is about. The unit of the reported
+ * `used`/`limit` is implied by the dimension (tokens, minor currency units,
+ * seconds, or a count of calls).
  */
 type BudgetDimension =
   | {
@@ -683,7 +756,9 @@ type BudgetDimension =
 /**
  * The terminal outcome of a run, carried by `RunCompleted`.
  *
- * Chapter 04 names the terminal `RunState`s but leaves the disposition detail open at Phase 1; this is the minimal reasonable shape — the terminal kind plus a short human-readable summary or reason.
+ * Chapter 04 names the terminal `RunState`s but leaves the disposition detail
+ * open at Phase 1; this is the minimal reasonable shape — the terminal kind
+ * plus a short human-readable summary or reason.
  */
 type RunDisposition =
   | {
@@ -692,7 +767,11 @@ type RunDisposition =
     }
   | {
       /**
-       * The structured half of the failure: a stable code, whether a retry could succeed, and the affordance a client should offer — derived from the typed error where one exists, never from `reason`'s text. Absent from older daemons and from failures nothing has classified; a client reads it first and falls back to `reason`.
+       * The structured half of the failure: a stable code, whether a retry
+       * could succeed, and the affordance a client should offer — derived
+       * from the typed error where one exists, never from `reason`'s
+       * text. Absent from older daemons and from failures nothing has
+       * classified; a client reads it first and falls back to `reason`.
        */
       error?: CodypendentError | null;
       reason: string;
@@ -706,7 +785,8 @@ type RunDisposition =
       type: "Unknown";
     };
 /**
- * A machine-readable hint about how the user could resolve an error, so the client can render the right affordance instead of parsing `message`.
+ * A machine-readable hint about how the user could resolve an error, so the
+ * client can render the right affordance instead of parsing `message`.
  */
 type UserAction =
   | {
@@ -731,7 +811,12 @@ type UserAction =
       type: "Unknown";
     };
 /**
- * A client's authority over a session it observes (Chapter 03). Exclusivity is attached to specific resources (leases), not to the whole session.
+ * A curated fact or reusable procedure in the governed learning ledger.
+ */
+type LearningId = string;
+/**
+ * A client's authority over a session it observes (Chapter 03). Exclusivity is
+ * attached to specific resources (leases), not to the whole session.
  */
 type ClientRole =
   | {
@@ -778,7 +863,10 @@ type CheckpointKind =
       type: "Unknown";
     };
 /**
- * How a pending prompt is delivered (Adoption 06, cline's `PendingPromptDelivery`). `Steer` feeds the live run's steering channel at its next safe point; `Queue` waits for the session to go idle and launches a continuation run.
+ * How a pending prompt is delivered (Adoption 06, cline's
+ * `PendingPromptDelivery`). `Steer` feeds the live run's steering channel at
+ * its next safe point; `Queue` waits for the session to go idle and launches
+ * a continuation run.
  */
 type PromptDelivery =
   | {
@@ -802,7 +890,10 @@ export interface SessionEvent {
 /**
  * A pointer to a stored artifact plus the metadata needed to handle it safely.
  *
- * `id` and `sha256` are deliberately independent: identical bytes dedup to one blob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with its own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks always read the ref in hand, never a row looked up by hash.
+ * `id` and `sha256` are deliberately independent: identical bytes dedup to one
+ * blob (keyed by `sha256`) but every occurrence is its own `ArtifactRef` with
+ * its own id and `sensitivity` (Chapter 14 / STEP 1.4). Classification checks
+ * always read the ref in hand, never a row looked up by hash.
  */
 interface ArtifactRef {
   byte_length: number;
@@ -818,7 +909,9 @@ interface ArtifactRef {
   sha256: string;
 }
 /**
- * A structured risk assessment attached to a proposed action or approval request. Chapter 14 leaves the exact shape open at Phase 1; this is the minimal reasonable form — a severity level plus human-readable reasons.
+ * A structured risk assessment attached to a proposed action or approval
+ * request. Chapter 14 leaves the exact shape open at Phase 1; this is the
+ * minimal reasonable form — a severity level plus human-readable reasons.
  */
 interface Risk {
   level: RiskLevel;
@@ -827,7 +920,9 @@ interface Risk {
 /**
  * A machine-readable, correlated error.
  *
- * `code` is a stable dotted identifier (for example `protocol.unsupported-payload` or `policy.write-denied`) that receivers branch on; `message` is for humans only.
+ * `code` is a stable dotted identifier (for example
+ * `protocol.unsupported-payload` or `policy.write-denied`) that receivers
+ * branch on; `message` is for humans only.
  */
 interface CodypendentError {
   /**
@@ -850,7 +945,11 @@ interface CodypendentError {
   user_action?: UserAction | null;
 }
 /**
- * Completeness of the measured subtotal. Requests count calls to the model driver, including failed/cancelled calls; each measured dimension counts the calls that reported it. Retries without their own usage leave the subtotal partial even when the final attempt reports a measurement. Absent metadata on older events means coverage is unknown.
+ * Completeness of the measured subtotal. Requests count calls to the model
+ * driver, including failed/cancelled calls; each measured dimension counts
+ * the calls that reported it. Retries without their own usage leave the
+ * subtotal partial even when the final attempt reports a measurement.
+ * Absent metadata on older events means coverage is unknown.
  */
 export interface UsageCoverage {
   completion_requests: number;
@@ -860,7 +959,9 @@ export interface UsageCoverage {
   unmeasured_retries?: number;
 }
 /**
- * One question as asked. `custom` is carried on the wire but deliberately NOT advertised in the tool schema — the model can never disable free-text answers (opencode's Prompt/Info split).
+ * One question as asked. `custom` is carried on the wire but deliberately NOT
+ * advertised in the tool schema — the model can never disable free-text
+ * answers (opencode's Prompt/Info split).
  */
 interface QuestionPrompt {
   /**

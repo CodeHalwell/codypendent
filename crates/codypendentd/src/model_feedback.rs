@@ -1,4 +1,10 @@
 //! Connect a configured provider/model/endpoint to its local procedure library.
+mod subscription;
+pub(crate) use subscription::{
+    feedback_vote, record_vote, requested_suite, Evidence, SubscriptionFeedback,
+    SubscriptionLearning,
+};
+
 use std::path::Path;
 use std::sync::Arc;
 

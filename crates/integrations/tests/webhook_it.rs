@@ -312,6 +312,48 @@ async fn per_endpoint_secrets_and_limits_over_http() {
     let small_sig = sign(b"small-secret", &body);
     let status = send_post(addr, "/webhooks/ep-small", &small_sig, "d-small", &body).await;
     assert_eq!(status, 413);
+
+    // Leave more queued bytes than the listener can buffer with the headers.
+    // The client must still see the full 413 response and a clean EOF.
+    let large = vec![b'x'; 32 * 1024];
+    let sig = sign(b"small-secret", &large);
+    let status = send_post(addr, "/webhooks/ep-small", &sig, "d-queued", &large).await;
+    assert_eq!(status, 413);
+}
+
+#[tokio::test]
+async fn rejects_oversized_upload_before_client_sends_body() {
+    let store = Arc::new(InMemoryDeliveryStore::default());
+    let ingestor = Arc::new(WebhookIngestor::new(store, None, None));
+    let listener = server::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(server::serve(listener, ingestor));
+
+    // The header itself may exceed the limit with bytes still in flight.
+    let long_id = "x".repeat(32 * 1024);
+    let status = send_post(addr, "/webhook", "unused", &long_id, b"").await;
+    assert_eq!(status, 431);
+
+    // An Expect client waits for a response before it sends any payload.
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    stream
+        .write_all(
+            b"POST /webhook HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Length: 9000000\r\nExpect: 100-continue\r\n\
+              X-GitHub-Event: push\r\nX-GitHub-Delivery: d-wait\r\n\r\n",
+        )
+        .await
+        .expect("send headers");
+    let mut response = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        stream.read_to_string(&mut response),
+    )
+    .await
+    .expect("server waited for a rejected body")
+    .expect("read response");
+    assert!(response.starts_with("HTTP/1.1 413 "));
+    assert!(response.ends_with("\r\n\r\n"));
 }
 
 /// Send a raw HTTP POST and return the numeric status code.

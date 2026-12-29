@@ -45,7 +45,7 @@ The product combines five surfaces ([Vision](01-vision-and-invariants.md)):
 4. **Integration platform** — GitHub, MCP, A2A, model providers, local models, plugins.
 5. **Learning system** — traces, evaluations, routing, skill improvement, controlled promotion.
 
-And one deliberate build-vs-buy decision anchors the whole engineering effort ([ADR-005](17-architecture-decisions.md), [Chapter 12](12-agent-framework-rs-integration.md)): **Codypendent does not build a new agent framework.** The published [`agent-framework`](https://crates.io/crates/agent-framework) Rust workspace (v0.2.0, Rust 1.88+, as pinned in `Cargo.toml` as of 2026-08-13 — a full minor version on from where this line first shipped; verify against the real `Cargo.toml` before quoting it again) already provides agents, chat clients, tools, sessions, middleware, skills, compaction, graph workflows, checkpointing, human-in-the-loop, MCP, A2A, providers, and observability. Codypendent is the **product and operating-system layer around that framework**: persistence, protocol, policy, knowledge, governance, and user experience.
+Codypendent uses selected [agent-framework-rs](https://github.com/CodeHalwell/agent-framework-rs) libraries for model contracts, agent processes, routing, learning and code queries. Codypendent owns the IDE, permissions, persistence and the source index. [Chapter 12](12-agent-framework-rs-integration.md) describes the current integration.
 
 ## 3. The cast of characters
 

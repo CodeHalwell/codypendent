@@ -45,7 +45,6 @@ export function useDesktopTools(enabled: boolean, sessionId: string | null, cont
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     const completed = new Set<string>();
-    const hostCall = createHostCall(() => current.current);
     const poll = async () => {
       try {
         const call = await invoke<DesktopToolCall | null>("desktop_tools_pending", { sessionId });
@@ -56,8 +55,10 @@ export function useDesktopTools(enabled: boolean, sessionId: string | null, cont
           let failure: string | undefined;
           try {
             if (call.expiresAt <= Date.now()) throw new Error("This tool request expired.");
-            if (call.definition.language === "python") result = await executePythonTool(call, hostCall, scope.current!.signal);
-            else if (call.definition.functionBody) result = await executeGeneratedTool(call, hostCall, scope.current!.signal);
+            const signal = AbortSignal.any([scope.current!.signal, AbortSignal.timeout(Math.max(0, call.expiresAt - Date.now()))]);
+            const hostCall = createHostCall(() => current.current, signal);
+            if (call.definition.language === "python") result = await executePythonTool(call, hostCall, signal);
+            else if (call.definition.functionBody) result = await executeGeneratedTool(call, hostCall, signal);
             else result = await hostCall(call.name, call.args);
           } catch (reason) { failure = reason instanceof Error ? reason.message : String(reason); }
           await invoke("desktop_tools_resolve", { sessionId, callId: call.callId, result: result ?? null, error: failure ?? null });

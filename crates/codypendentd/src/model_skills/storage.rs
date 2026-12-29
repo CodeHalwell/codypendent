@@ -23,13 +23,13 @@ fn child(parent: &File, name: &str, create: bool) -> io::Result<File> {
     .into())
 }
 
-pub(super) fn directory(root: &Path, key: &str, create: bool) -> io::Result<File> {
+pub(crate) fn directory(root: &Path, key: &str, create: bool) -> io::Result<File> {
     let data = File::open(root)?;
     let library = child(&data, "model-skills", create)?;
     child(&library, key, create)
 }
 
-pub(super) fn read(dir: &File, name: &str) -> io::Result<Option<String>> {
+pub(crate) fn read(dir: &File, name: &str) -> io::Result<Option<String>> {
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let file: File = match openat(dir, name, flags, Mode::empty()) {
         Ok(fd) => fd.into(),
@@ -53,7 +53,7 @@ pub(super) fn read(dir: &File, name: &str) -> io::Result<Option<String>> {
     Ok(Some(text))
 }
 
-pub(super) fn replace(dir: &File, name: &str, text: &str) -> io::Result<()> {
+pub(crate) fn replace(dir: &File, name: &str, text: &str) -> io::Result<()> {
     // The writer holds the exclusive model directory lock. A fixed scratch
     // name also recovers the previous interrupted write without an orphan scan.
     let temp = ".pending";

@@ -1,0 +1,24 @@
+.editor-raster, .editor-content, .editor-markdown {
+  flex: 1; min-width: 0; min-height: 0; overflow: auto;
+}
+.editor-raster {
+  display: flex; align-items: flex-start; padding: 14px; background: var(--ide-file-surface);
+}
+.editor-raster img { flex: none; display: block; margin: auto; box-shadow: 0 4px 20px #0002; }
+.editor-content { display: flex; container-type: inline-size; }
+.editor-content > .ide-source { min-width: 0; }
+.editor-markdown {
+  border-inline-start: 1px solid var(--cody-border); padding: 14px 18px; overflow-wrap: anywhere;
+  user-select: text; color: var(--cody-text); font: 14px/1.6 system-ui, sans-serif;
+}
+.editor-markdown > :first-child { margin-top: 0; }
+.editor-markdown pre { font-family: var(--cody-mono); }
+.ide-trail button { padding: 2px; color: inherit; }
+.ide-trail button:hover { color: var(--cody-link); text-decoration: underline; }
+@container (max-width: 620px) {
+  .editor-content > .editor-markdown { border-inline: none; border-block-start: 1px solid var(--cody-border); }
+}
+.wb-editor:has(.editor-markdown) { container-type: inline-size; }
+@container (max-width: 620px) {
+  .editor-content:has(.editor-markdown) { flex-direction: column; }
+}

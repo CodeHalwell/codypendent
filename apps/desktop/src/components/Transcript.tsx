@@ -1,5 +1,7 @@
+import { attach } from "./ContextShelf.js";
+import { schedulePaint } from "../schedulePaint.js";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowUpRight, BrainCircuit, UsersRound, Workflow } from "lucide-react";
+import { BrainCircuit, ThumbsDown, ThumbsUp, UsersRound, Workflow } from "lucide-react";
 import type { ConnectionStatus, RunActivity, TranscriptItem } from "../types.js";
 import { renderMarkdown } from "../markdown.js";
 import { describeActivity } from "../runActivity.js";
@@ -20,10 +22,13 @@ import { desktopToolName, jsonData, legacyProviderError, resultSummary, toolTitl
 import { sanitizeFailureText } from "../failure.js";
 import { activityEntries } from "./activityEntries.js";
 import { WorkActivity } from "./WorkActivity.js";
+import { BuildVerification } from "./BuildVerification.js";
 import { progressText } from "./progressText.js";
 import { messageModelLabel } from "../modelPresentation.js";
 
 interface TranscriptProps {
+  projectStart?: React.ReactNode;
+  feedback?: { itemId: string; rate: (rating: "good" | "bad") => void };
   recoveredRuns?: ReadonlySet<string>;
   focusDecision?: string | null;
   /** Changes only after a local objective is accepted; returns to its latest turn. */
@@ -45,7 +50,7 @@ interface TranscriptProps {
    * nothing can be submitted (not connected), in which case the card offers
    * no Retry rather than a button that fails.
    */
-  onRetry?: (objective: string) => void;
+  onRetry?: (objective: string, runId?: string, useSelection?: boolean) => void;
   /** Open a configuration surface a failure card points at. */
   onOpenView?: (view: DesktopView) => void;
   /** Answer or reject a parked question. Absent when nothing can be sent. */
@@ -309,12 +314,13 @@ const BACKSTAGE_BODY: React.CSSProperties = {
 };
 
 interface RowProps {
+  feedback?: TranscriptProps["feedback"];
   item: TranscriptItem;
   failedRun?: boolean;
   recoveredRun?: boolean;
   onApprove?: (approvalId: string, scope?: ApprovalGrant) => void | Promise<void>;
   onReject?: (approvalId: string) => void | Promise<void>;
-  onRetry?: (objective: string) => void;
+  onRetry?: (objective: string, runId?: string, useSelection?: boolean) => void;
   onOpenView?: (view: DesktopView) => void;
   onResolveQuestion?: (questionId: string, outcome: QuestionOutcomeView) => void | Promise<void>;
   onReadArtifact?: ReadArtifact;
@@ -351,9 +357,14 @@ function failureActions(
       <button
         key="retry"
         style={item.remedy === "retry" || item.remedy === "none" ? FAILURE_PRIMARY : FAILURE_BUTTON}
-        onClick={() => onRetry(objective)}
+        onClick={() => onRetry(objective, item.runId)}
       >
         Retry
+      </button>,
+    );
+    if (item.runId) actions.push(
+      <button key="retry-selected" style={FAILURE_BUTTON} onClick={() => onRetry(objective, item.runId, true)}>
+        Retry with selected model
       </button>,
     );
   }
@@ -446,6 +457,7 @@ function ResponseModel({ modelId }: { modelId?: string }) {
 }
 
 const TranscriptRow = React.memo(function TranscriptRow({
+  feedback,
   item,
   failedRun,
   recoveredRun,
@@ -500,8 +512,18 @@ const TranscriptRow = React.memo(function TranscriptRow({
       // as literal characters. Rendered to React elements only — never HTML —
       // so model output cannot inject into the webview.
       return <div style={ROW_ASSISTANT} className="transcript-assistant">
+        <button type="button" className="reply-ref" onMouseDown={e=>e.preventDefault()} onClick={e=>{
+          const selection=window.getSelection();
+          const selected=selection?.anchorNode && selection.focusNode && e.currentTarget.parentElement?.contains(selection.anchorNode)
+            && e.currentTarget.parentElement.contains(selection.focusNode) ? selection.toString() : "";
+          attach({kind:"Reply", source:"Response "+(item.runId??"").slice(0,8), run:item.runId??undefined, text:selected||item.text});
+        }}>+ Quote</button>
         <ResponseModel modelId={item.modelId} />
         {renderMarkdown(item.text, { onOpenSource: onOpenFile ? (file, line) => onOpenFile(file, line, item.runId) : undefined })}
+        {feedback && <div className="response-feedback" role="group" aria-label="Rate this response locally">
+          <button type="button" aria-label="Helpful" title="Helpful · Saved locally" onClick={() => feedback.rate("good")}><ThumbsUp size={14} /></button>
+          <button type="button" aria-label="Not helpful" title="Not helpful · Saved locally" onClick={() => feedback.rate("bad")}><ThumbsDown size={14} /></button>
+        </div>}
       </div>;
 
     case "thought":
@@ -620,6 +642,10 @@ const TranscriptRow = React.memo(function TranscriptRow({
     }
 
     default: {
+      if (item.verification) return <BuildVerification
+        key={item.verificationChronicle?.sha256 ?? item.id}
+        item={item} status={item.verification} read={onReadArtifact}
+      />;
       if (item.type === "system" && item.text.trim() === "context carried from the conversation") return null;
       const providerError = item.type === "system" ? legacyProviderError(item.text) : null;
       if (providerError) return <div style={ROW_FAILURE} role="alert">
@@ -671,6 +697,8 @@ const TranscriptRow = React.memo(function TranscriptRow({
 });
 
 export const Transcript: React.FC<TranscriptProps> = ({
+  feedback,
+  projectStart,
   items,
   recoveredRuns,
   connectionStatus,
@@ -692,8 +720,8 @@ export const Transcript: React.FC<TranscriptProps> = ({
   const listRef = useRef<HTMLDivElement>(null);
   /** Whether the reader is still following the bottom of the stream. */
   const pinned = useRef(true);
-  /** In-flight rAF handle, so many tokens in one frame coalesce into one scroll. */
-  const scrollFrame = useRef(0);
+  /** A burst of tokens should only schedule one follow-to-bottom update. */
+  const scrollFrame = useRef<(() => void) | null>(null);
   // Null follows the latest messages. An older page is anchored by item ID so
   // live appends and decisions resolved before it do not move the reader.
   const [page, setPage] = useState<PageAnchor | null>(null);
@@ -718,8 +746,8 @@ export const Transcript: React.FC<TranscriptProps> = ({
   useLayoutEffect(() => {
     if (previousFollowLatestRequest.current === followLatestRequest) return;
     previousFollowLatestRequest.current = followLatestRequest;
-    cancelAnimationFrame(scrollFrame.current);
-    scrollFrame.current = 0;
+    scrollFrame.current?.();
+    scrollFrame.current = null;
     pinned.current = true;
     pageScroll.current = "bottom";
     setPage(null);
@@ -741,8 +769,8 @@ export const Transcript: React.FC<TranscriptProps> = ({
   }, [items.length, page, focusDecision]);
 
   const showPage = (index: number | null) => {
-    cancelAnimationFrame(scrollFrame.current);
-    scrollFrame.current = 0;
+    scrollFrame.current?.();
+    scrollFrame.current = null;
     pinned.current = index === null;
     pageScroll.current = index === null ? "bottom" : "top";
     setPage(index === null ? null : { id: items[index].id, index });
@@ -787,8 +815,8 @@ export const Transcript: React.FC<TranscriptProps> = ({
     if (page === null && items.length > TRANSCRIPT_PAGE_SIZE) {
       setPage({ id: items[start].id, index: start });
     }
-    cancelAnimationFrame(scrollFrame.current);
-    scrollFrame.current = 0;
+    scrollFrame.current?.();
+    scrollFrame.current = null;
     card.focus({ preventScroll: true });
     card.scrollIntoView?.({ block: "center" });
   }, [focusDecision, items, start, end]);
@@ -801,11 +829,11 @@ export const Transcript: React.FC<TranscriptProps> = ({
     // abandoned an animation for every token of every reply, forcing layout
     // each time and never once completing. Setting `scrollTop` is instant, and
     // the rAF gate means at most one per frame however fast the stream runs.
-    if (!pinned.current || scrollFrame.current !== 0) {
+    if (!pinned.current || scrollFrame.current !== null) {
       return;
     }
-    scrollFrame.current = requestAnimationFrame(() => {
-      scrollFrame.current = 0;
+    scrollFrame.current = schedulePaint(() => {
+      scrollFrame.current = null;
       const el = listRef.current;
       if (el && pinned.current) {
         el.scrollTop = el.scrollHeight;
@@ -815,28 +843,51 @@ export const Transcript: React.FC<TranscriptProps> = ({
 
   useEffect(
     () => () => {
-      if (scrollFrame.current !== 0) {
-        cancelAnimationFrame(scrollFrame.current);
-      }
+      scrollFrame.current?.();
+      scrollFrame.current = null;
     },
     [],
   );
 
-  const renderItem = (item: TranscriptItem) => <TranscriptRow
-    key={item.id}
-    item={item}
-    failedRun={Boolean(item.runId && failedRuns.has(item.runId))}
-    recoveredRun={Boolean(item.runId && recoveredRuns?.has(item.runId))}
-    onApprove={onApprove}
-    onReject={onReject}
-    onRetry={onRetry}
-    onOpenView={onOpenView}
-    onResolveQuestion={onResolveQuestion}
-    onReadArtifact={onReadArtifact}
-    onSaveArtifact={onSaveArtifact}
-    onOpenFile={onOpenFile}
-    commandActions={commandActions}
-  />;
+  // React.memo skips row rendering, but recreating all 200 JSX elements for
+  // every token still allocates heavily. Rows are immutable. Reuse the element
+  // while its per-row props match, and discard the cache on page/handler changes.
+  const rowFor = React.useMemo(() => {
+    const rows = new WeakMap<TranscriptItem, React.ReactElement<RowProps>>();
+    return (item: TranscriptItem, rating: RowProps["feedback"], failed: boolean, recovered: boolean) => {
+      const previous = rows.get(item);
+      if (previous && previous.props.feedback === rating &&
+          previous.props.failedRun === failed && previous.props.recoveredRun === recovered) {
+        return previous;
+      }
+      const row = <TranscriptRow
+        key={item.id}
+        item={item}
+        feedback={rating}
+        failedRun={failed}
+        recoveredRun={recovered}
+        onApprove={onApprove}
+        onReject={onReject}
+        onRetry={onRetry}
+        onOpenView={onOpenView}
+        onResolveQuestion={onResolveQuestion}
+        onReadArtifact={onReadArtifact}
+        onSaveArtifact={onSaveArtifact}
+        onOpenFile={onOpenFile}
+        commandActions={commandActions}
+      />;
+      rows.set(item, row);
+      return row;
+    };
+  }, [start, onApprove, onReject, onRetry, onOpenView, onResolveQuestion, onReadArtifact,
+    onSaveArtifact, onOpenFile, commandActions]);
+
+  const renderItem = (item: TranscriptItem) => rowFor(
+    item,
+    feedback?.itemId === item.id ? feedback : undefined,
+    Boolean(item.runId && failedRuns.has(item.runId)),
+    Boolean(item.runId && recoveredRuns?.has(item.runId)),
+  );
 
   return (
     <>
@@ -857,21 +908,19 @@ export const Transcript: React.FC<TranscriptProps> = ({
       )}
       {items.length === 0 ? (
         <div style={EMPTY_WRAP} className="workspace-welcome">
-          <img src="/codypendent-mark.png" alt="" width="52" height="52" className="workspace-welcome-mark" />
-          <p className="workspace-welcome-eyebrow">Codypendent</p>
-          <h2>Your workspace. Your agents.</h2>
           {connectionStatus !== "connected" && <h3 className="workspace-welcome-state">{EMPTY_HEADING[connectionStatus]}</h3>}
-          <p className="workspace-welcome-body">
-            {connectionStatus === "connected"
-              ? "A place to build with your models, shared context and a little more perspective."
+          {projectStart ?? <div className="project-welcome">
+            <h2>What should we work on?</h2>
+            <p>{connectionStatus === "connected"
+              ? "Ask a question or describe a task."
               : connectionStatus === "connecting"
                 ? "Your workspace will be ready when the connection completes."
-                : "Connect using the controls above, or configure your workspace from the sidebar."}
-          </p>
-          {onOpenView && <div className="workspace-welcome-actions">
-            <button type="button" onClick={() => onOpenView("council")}><UsersRound size={18} aria-hidden="true" /><strong>Bring a council together<ArrowUpRight size={14} aria-hidden="true" /></strong><span>Put different models around the same problem.</span></button>
-            <button type="button" onClick={() => onOpenView("memory")}><BrainCircuit size={18} aria-hidden="true" /><strong>Keep the context<ArrowUpRight size={14} aria-hidden="true" /></strong><span>Explore the memory your agents work with.</span></button>
-            <button type="button" onClick={() => onOpenView("workflow")}><Workflow size={18} aria-hidden="true" /><strong>See the work unfold<ArrowUpRight size={14} aria-hidden="true" /></strong><span>Follow workflows from one agent to the next.</span></button>
+                : "Connect above or configure your workspace in the sidebar."}</p>
+            {onOpenView && <div className="welcome-actions">
+              <button type="button" onClick={() => onOpenView("council")}><UsersRound size={15} aria-hidden />Council</button>
+              <button type="button" onClick={() => onOpenView("memory")}><BrainCircuit size={15} aria-hidden />Memory</button>
+              <button type="button" onClick={() => onOpenView("workflow")}><Workflow size={15} aria-hidden />Workflows</button>
+            </div>}
           </div>}
         </div>
       ) : (

@@ -144,20 +144,34 @@ fn is_hosted_run_mode(model: &ModelId) -> bool {
     )
 }
 
+fn subscription_default() -> Option<ModelId> {
+    let path = crate::runtime_paths::resolve()
+        .ok()?
+        .data_dir
+        .join("routing.toml");
+    let config: toml::Value = toml::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    if config.get("enabled").and_then(toml::Value::as_bool) == Some(true) {
+        return None;
+    }
+    config
+        .get("hosted_auto")?
+        .get("subscriptions")?
+        .as_bool()?
+        .then(|| ModelId(HOSTED_AUTO_MODEL_ID.into()))
+}
+
 impl RunDefaults {
-    /// The defaults saved at the last launch, or the built-ins. A stored model
-    /// that is no longer in `models.toml` is dropped rather than carried into
-    /// a `StartRun` the daemon would refuse; a preferences file that cannot be
-    /// read yields the built-ins, because a launch must not fail on a
-    /// preference.
+    /// Keep subscription pins through discovery so an unavailable agent fails visibly.
     fn restored() -> Self {
         let stored = crate::repository::stored_run_defaults().unwrap_or_default();
         let model = stored.model.map(ModelId).filter(|model| {
-            is_hosted_run_mode(model) || crate::models::model_is_configured(model).unwrap_or(false)
+            model.0.starts_with("acp/")
+                || is_hosted_run_mode(model)
+                || crate::models::model_is_configured(model).unwrap_or(false)
         });
         Self {
             mode: stored.mode.unwrap_or(AgentMode::Build),
-            model,
+            model: model.or_else(subscription_default),
             model_selection_revision: 0,
         }
     }
@@ -410,6 +424,7 @@ pub struct DesktopManifest {
 #[tauri::command]
 async fn start_objective(
     bridge: State<'_, Bridge>,
+    submission: crate::daemon::Submission,
     objective: String,
     mode: Option<AgentMode>,
     model: Option<ModelId>,
@@ -420,20 +435,55 @@ async fn start_objective(
     let defaults = bridge.run_defaults.lock().await.clone();
     let mode = mode.unwrap_or(defaults.mode);
     let model = model.or(defaults.model);
+    verify_project(&client, &submission.expected_repository).await?;
+    let (mode, model) = if let Some(run) = submission.retry_run {
+        let session = session_id.ok_or("Open the original conversation before retrying.")?;
+        let pool = crate::knowledge::read_pool()
+            .await
+            .map_err(|e| e.to_string())?;
+        let defaults = codypendent_daemon::commands::run_retry_defaults(
+            &pool,
+            run,
+            session,
+            &submission.expected_repository,
+        )
+        .await;
+        pool.close().await;
+        let (original_mode, original_model) = defaults.map_err(|e| e.to_string())?;
+        // The explicit "retry with selected model" changes only the model.
+        // An Ask/Review failure must never be retried in Build by accident.
+        let model = match &submission.selection {
+            Some(selected) => selected.model.clone(),
+            None => original_model,
+        };
+        (original_mode, model)
+    } else if let Some(selection) = &submission.selection {
+        (selection.mode, selection.model.clone())
+    } else {
+        (mode, model)
+    };
     client
-        .start_objective_prepared(objective, mode, model, session_id, &sink, |session| {
-            if let Some(mut desktop) = desktop {
-                desktop
-                    .context
-                    .as_object_mut()
-                    .ok_or_else(|| anyhow::anyhow!("Desktop context must be an object"))?
-                    .insert("sessionId".into(), serde_json::json!(session.to_string()));
-                crate::runtime_paths::desktop_tools()
-                    .and_then(|tools| tools.publish(session, desktop.context, desktop.tools))
-                    .map_err(anyhow::Error::msg)?;
-            }
-            Ok(())
-        })
+        .start_identified(
+            objective,
+            mode,
+            model,
+            session_id,
+            &sink,
+            Some(&submission),
+            |session| {
+                if let Some(mut desktop) = desktop {
+                    desktop
+                        .context
+                        .as_object_mut()
+                        .ok_or_else(|| anyhow::anyhow!("Desktop context must be an object"))?
+                        .insert("sessionId".into(), serde_json::json!(session.to_string()));
+                    crate::runtime_paths::desktop_tools()
+                        .and_then(|tools| tools.publish(session, desktop.context, desktop.tools))
+                        .map_err(anyhow::Error::msg)?;
+                }
+                Ok(())
+            },
+        )
         .await
         .map_err(|error| format!("{error:#}"))
 }
@@ -1073,7 +1123,8 @@ async fn model_readiness(
 /// The key travels one way. It is written to `auth.json` at mode 0600 and is
 /// not part of any reply.
 #[tauri::command]
-async fn add_model(
+async fn add_model<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     display_id: String,
     provider_id: String,
     model: String,
@@ -1087,13 +1138,19 @@ async fn add_model(
         api_key.as_ref(),
         context_tokens,
     )
-    .map_err(|error| format!("{error:#}"))
+    .map_err(|error| format!("{error:#}"))?;
+    let _ = app.emit("model-catalog-updated", ());
+    Ok(())
 }
 
 /// Remove a model from `models.toml` and drop its stored key. Comment- and
 /// formatting-preserving; all-or-nothing across the two files.
 #[tauri::command]
-async fn remove_model(bridge: State<'_, Bridge>, model_id: String) -> Result<(), String> {
+async fn remove_model<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    bridge: State<'_, Bridge>,
+    model_id: String,
+) -> Result<(), String> {
     crate::models::remove_model(&model_id).map_err(|error| format!("{error:#}"))?;
     // A pin that named the removed model would otherwise outlive it and be
     // refused by the daemon on the next run.
@@ -1101,6 +1158,8 @@ async fn remove_model(bridge: State<'_, Bridge>, model_id: String) -> Result<(),
     if defaults.model.as_ref().is_some_and(|id| id.0 == model_id) {
         defaults.select_model(None);
     }
+    drop(defaults);
+    let _ = app.emit("model-catalog-updated", ());
     Ok(())
 }
 
@@ -1123,20 +1182,23 @@ async fn refresh_agents() -> Result<ProvidersView, String> {
 }
 
 #[tauri::command]
-async fn connect_acp(
+async fn connect_acp<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     provider_id: String,
     repository: String,
     accept_community_risk: bool,
 ) -> Result<crate::models::ConnectedAcp, String> {
     let repository = crate::repository::validate_repository(std::path::Path::new(&repository))
         .map_err(|error| format!("{error:#}"))?;
-    crate::models::connect_acp(
+    let connected = crate::models::connect_acp(
         &provider_id,
         std::path::Path::new(&repository.path),
         accept_community_risk,
     )
     .await
-    .map_err(|error| format!("{error:#}"))
+    .map_err(|error| format!("{error:#}"))?;
+    let _ = app.emit("model-catalog-updated", ());
+    Ok(connected)
 }
 
 /// The curated catalog models for one provider — a real, offline pick-list.
@@ -1446,6 +1508,7 @@ async fn revoke_ui_plugin(
 /// `capabilities/default.json` grants it no `dialog:*` permission at all.
 #[tauri::command]
 async fn pick_repository<R: tauri::Runtime>(
+    terminal: State<'_, crate::terminal::TerminalState>,
     app: tauri::AppHandle<R>,
 ) -> Result<Option<crate::repository::RepositorySelection>, String> {
     use tauri_plugin_dialog::DialogExt as _;
@@ -1481,6 +1544,7 @@ async fn pick_repository<R: tauri::Runtime>(
     tokio::task::spawn_blocking(move || crate::repository::select_repository(&path))
         .await
         .map_err(|error| format!("the repository selection task failed: {error}"))?
+        .inspect(|selection| terminal.repository_changed(&selection.path))
         .map(Some)
         .map_err(|error| format!("{error:#}"))
 }
@@ -1504,19 +1568,27 @@ async fn current_repository() -> Result<Option<crate::repository::RepositorySele
 /// Select a repository by path (a typed path, or a recent one), through exactly
 /// the same gate the folder picker goes through.
 #[tauri::command]
-async fn set_repository(path: String) -> Result<crate::repository::RepositorySelection, String> {
+async fn set_repository(
+    terminal: State<'_, crate::terminal::TerminalState>,
+    path: String,
+) -> Result<crate::repository::RepositorySelection, String> {
     tokio::task::spawn_blocking(move || {
         crate::repository::select_repository(std::path::Path::new(&path))
     })
     .await
     .map_err(|error| format!("the repository selection task failed: {error}"))?
+    .inspect(|selection| terminal.repository_changed(&selection.path))
     .map_err(|error| format!("{error:#}"))
 }
 
 /// Forget the selection. The client then has no repository until one is chosen.
 #[tauri::command]
-async fn clear_repository() -> Result<(), String> {
-    crate::repository::clear_repository().map_err(|error| format!("{error:#}"))
+async fn clear_repository(
+    terminal: State<'_, crate::terminal::TerminalState>,
+) -> Result<(), String> {
+    crate::repository::clear_repository()
+        .inspect(|_| terminal.repository_changed(""))
+        .map_err(|error| format!("{error:#}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1996,17 +2068,27 @@ async fn resume_run(bridge: State<'_, Bridge>, run_id: RunId) -> Result<(), Stri
 #[tauri::command]
 async fn queue_prompt(
     bridge: State<'_, Bridge>,
+    submission: crate::daemon::Submission,
+    session_id: SessionId,
     text: String,
     delivery: PromptDelivery,
     mode: Option<AgentMode>,
 ) -> Result<(), String> {
     let client = client_of(&bridge).await?;
-    let mode = match mode {
-        Some(mode) => mode,
-        None => bridge.run_defaults.lock().await.mode,
+    let defaults = bridge.run_defaults.lock().await.clone();
+    verify_project(&client, &submission.expected_repository).await?;
+    let pool = crate::knowledge::read_pool()
+        .await
+        .map_err(|e| e.to_string())?;
+    let allowed = verify_session_project(&pool, session_id, &submission.expected_repository).await;
+    pool.close().await;
+    allowed?;
+    let (mode, model) = match &submission.selection {
+        Some(selection) => (selection.mode, selection.model.clone()),
+        None => (mode.unwrap_or(defaults.mode), defaults.model),
     };
     client
-        .queue_prompt(text, mode, delivery)
+        .queue_identified(text, mode, model, delivery, Some((&submission, session_id)))
         .await
         .map_err(|error| format!("{error:#}"))
 }
@@ -2054,7 +2136,122 @@ async fn delete_queued_prompt(
         .map_err(|error| format!("{error:#}"))
 }
 
-async fn client_of(bridge: &State<'_, Bridge>) -> Result<Arc<DaemonClient>, String> {
+/// Expose only the active session's isolated, approved browser call.
+#[tauri::command]
+async fn browser_live<R: tauri::Runtime>(
+    view: tauri::Webview<R>,
+    bridge: State<'_, Bridge>,
+    page_key: String,
+    session_id: SessionId,
+    id: Option<String>,
+    command: codypendent_runtime::tools::browser::Control,
+) -> Result<Option<serde_json::Value>, String> {
+    crate::terminal::authorize(&view, &page_key)?;
+    let client = client_of(&bridge).await?;
+    if client.attached_session_id().await != Some(session_id) {
+        return Ok(None);
+    }
+    let frame = codypendent_runtime::tools::browser::live_frame(session_id, id, command).await?;
+    crate::terminal::authorize(&view, &page_key)?;
+    if client_of(&bridge).await?.attached_session_id().await != Some(session_id) {
+        return Ok(None);
+    }
+    Ok(frame)
+}
+
+async fn verify_project(client: &DaemonClient, expected: &str) -> Result<(), String> {
+    client
+        .require_repository(expected)
+        .map_err(|e| e.to_string())?;
+    let path = expected.to_owned();
+    tokio::task::spawn_blocking(move || crate::repository::selected_for_catalog(&path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn workspace_baseline(
+    bridge: State<'_, Bridge>,
+    expected_repository: String,
+    value: Option<String>,
+) -> Result<String, String> {
+    let client = client_of(&bridge).await?;
+    verify_project(&client, &expected_repository).await?;
+    tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let paths = crate::runtime_paths::resolve()?;
+        let root = std::path::Path::new(&expected_repository);
+        if let Some(value) = value {
+            codypendent_daemon::baseline::set(&paths.data_dir, root, &value)?;
+        }
+        codypendent_daemon::baseline::get(&paths.data_dir, root)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+// An explicit session selection can belong to a different project even when
+// the picker's preference and the native connection agree.
+async fn verify_session_project(
+    pool: &sqlx::SqlitePool,
+    session_id: SessionId,
+    expected: &str,
+) -> Result<(), String> {
+    let origin = codypendent_daemon::commands::session_run_provenance(pool, session_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let root = origin
+        .repository
+        .ok_or("The conversation has no project.")?;
+    let canonical = tokio::fs::canonicalize(root)
+        .await
+        .map_err(|e| e.to_string())?;
+    if canonical != std::path::Path::new(expected) {
+        return Err("Open this conversation’s project before sending.".to_owned());
+    }
+    Ok(())
+}
+
+/// A reconnect can recover an accepted submission without launching another run.
+#[tauri::command]
+async fn submission_receipt(
+    bridge: State<'_, Bridge>,
+    submission: crate::daemon::Submission,
+    queued: bool,
+) -> Result<Option<crate::daemon::RunHandle>, String> {
+    let client = client_of(&bridge).await?;
+    verify_project(&client, &submission.expected_repository).await?;
+    let pool = crate::knowledge::read_pool()
+        .await
+        .map_err(|e| e.to_string())?;
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT session_id, json_extract(result_json, '$.created_run') FROM commands
+         WHERE idempotency_key = ? AND status = 'applied'",
+    )
+    .bind(submission.key(if queued { "queue" } else { "start" }))
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((session, run)) = row else {
+        pool.close().await;
+        return Ok(None);
+    };
+    let session_id = session.parse().map_err(|_| "Invalid session receipt")?;
+    let allowed = verify_session_project(&pool, session_id, &submission.expected_repository).await;
+    pool.close().await;
+    allowed?;
+    Ok(Some(crate::daemon::RunHandle {
+        session_id,
+        run_id: run
+            .map(|id| id.parse())
+            .transpose()
+            .map_err(|_| "Invalid run receipt")?,
+    }))
+}
+
+pub(crate) async fn client_of(bridge: &State<'_, Bridge>) -> Result<Arc<DaemonClient>, String> {
     Ok(connected(bridge).await?.0)
 }
 
@@ -2126,6 +2323,16 @@ async fn workspace_open(
 /// Register the bridge state and command handlers on a Tauri builder.
 pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder
+        .setup(|app| {
+            use tauri::Manager as _;
+            #[cfg(target_os = "macos")]
+            crate::app_icon::AppIcon::Midnight.apply()?;
+            crate::studio::releases::remember_running_build();
+            if let Ok(dir) = app.path().resource_dir() {
+                crate::language_servers::set_resource_dir(dir);
+            }
+            Ok(())
+        })
         .register_uri_scheme_protocol("cody-sandbox", |_context, request| {
             crate::sandbox::response(request)
         })
@@ -2143,10 +2350,83 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         // `dialog:*` permission appears in `capabilities/default.json`.
         .plugin(tauri_plugin_dialog::init())
         .manage(Bridge::load())
+        .manage(crate::agents::AgentState::default())
+        .manage(crate::terminal::TerminalState::default())
+        .manage(crate::studio::panels::Panels::default())
+        .on_page_load(crate::terminal::page_load)
+        .on_window_event(|window, event| {
+            crate::terminal::window_event(window, event);
+            crate::studio::panels::window_event(window, event);
+        })
         .invoke_handler(tauri::generate_handler![
+            crate::agents::agents_start,
+            crate::agents::agents_list,
+            crate::agents::agents_cancel,
+            crate::agents::agents_approve,
+            crate::agents::agents_answer,
+            crate::agents::agents_patch,
+            crate::app_icon::set_app_icon,
             crate::approval_settings::approval_settings,
             crate::approval_settings::set_approval_mode,
             crate::model_context::set_model_context,
+            browser_live,
+            crate::studio::browser::browser_preview,
+            crate::studio::capture_preview,
+            crate::studio::baseline::attach_baseline,
+            crate::studio::panels::detach_panel,
+            crate::studio::releases::update_status,
+            crate::studio::releases::check_updates,
+            crate::studio::releases::apply_update,
+            crate::terminal::tui_session,
+            crate::terminal::developer_tools::dev_start,
+            crate::terminal::developer_tools::dev_control,
+            crate::terminal::developer_tools::discover_tests,
+            crate::terminal::developer_tools::discover_project_tools,
+            crate::editor_ai::editor_models,
+            crate::editor_ai::editor_suggest,
+            crate::database::database_query,
+            crate::rest::rest_send,
+            crate::resources::inspect_resources,
+            crate::notebook::run_notebook,
+            crate::git_reviews::git_reviews,
+            crate::workspace_files::roots::workspace_folders,
+            crate::workspace_files::everywhere::workspace_definitions,
+            crate::workspace_files::discovery::workspace_discover,
+            crate::workspace_files::discovery::workspace_cancel_index,
+            crate::workspace_files::discovery::workspace_forget_index,
+            crate::workspace_files::media::workspace_media,
+            crate::workspace_files::chronicle::workspace_blame,
+            crate::workspace_files::chronicle::workspace_history,
+            crate::workspace_files::chronicle::workspace_recovery,
+            crate::terminal::workspace_editor_dirty,
+            crate::terminal::terminal_open,
+            crate::terminal::terminal_write,
+            crate::terminal::terminal_resize,
+            crate::terminal::terminal_close,
+            crate::terminal::terminal_ack,
+            crate::lsp::lsp_catalog,
+            crate::lsp::lsp_open,
+            crate::lsp::lsp_change,
+            crate::lsp::lsp_request,
+            crate::lsp::lsp_close,
+            crate::workspace_files::workspace_list_files,
+            crate::workspace_files::workspace_read_file,
+            crate::workspace_files::workspace_save_file,
+            crate::workspace_files::workspace_git_action,
+            crate::workspace_files::workspace_save_batch,
+            crate::workspace_files::search::workspace_file_index,
+            crate::workspace_files::search::workspace_search,
+            crate::workspace_files::tree::workspace_branches,
+            crate::workspace_files::tree::workspace_hunk,
+            crate::workspace_files::merge::workspace_merge,
+            crate::workspace_files::workspace_changes,
+            crate::workspace_files::workspace_diff,
+            crate::companion::window_capture,
+            crate::companion::scratch_checkout,
+            crate::companion::companion_control,
+            crate::companion::subscription_dashboard,
+            crate::workspace_files::workspace_compare,
+            crate::workspace_files::workspace_recipe,
             daemon_socket,
             daemon_launch_status,
             daemon_start,
@@ -2154,6 +2434,8 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
             daemon_disconnect,
             list_sessions,
             start_objective,
+            submission_receipt,
+            workspace_baseline,
             attach_session,
             read_session_event_range,
             cancel_run,

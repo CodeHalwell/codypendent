@@ -354,33 +354,30 @@ async fn an_empty_speech_response_is_an_error_not_a_silent_clip() {
 
 #[tokio::test]
 async fn playback_pipes_the_clip_to_the_configured_commands_stdin() {
-    // The fake "player" is `sh -c 'cat > out.bin'` — no audio device is
-    // involved (this container has none). What is proven is that the exact
-    // synthesized bytes reach the command's stdin and that the call returns
-    // without waiting for the player to exit.
+    // Record the exact stdin bytes without involving a shell or audio device.
+    // Pass the path as an argument so temp directories with spaces also work.
     let dir = tempfile::tempdir().expect("tempdir");
-    let out = dir.path().join("played.bin");
-    let player = AudioPlayer::new(vec![
-        "sh".to_string(),
-        "-c".to_string(),
-        format!("cat > {}", out.display()),
-    ]);
+    let out = dir.path().join("played clip.bin");
+    let player = AudioPlayer::new(vec!["tee".into(), out.to_string_lossy().into_owned()]);
     assert!(player.is_configured());
 
     let clip = b"ID3-fake-mp3-payload".to_vec();
     player.play(&clip).await.expect("playback starts");
 
-    // The player is detached, so poll briefly for it to finish writing.
-    for _ in 0..100 {
-        if std::fs::read(&out).map(|got| got == clip).unwrap_or(false) {
-            return;
+    // Playback returns before the detached child necessarily starts reading.
+    let written = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Ok(bytes) = tokio::fs::read(&out).await {
+                if bytes.len() >= clip.len() {
+                    return bytes;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!(
-        "the player never received the clip; got {:?}",
-        std::fs::read(&out).ok()
-    );
+    })
+    .await
+    .expect("the player never received the full clip");
+    assert_eq!(written, clip);
 }
 
 #[tokio::test]

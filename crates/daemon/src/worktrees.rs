@@ -404,11 +404,6 @@ impl WorktreeManager {
                 }
             }
         }
-        sqlx::query("DELETE FROM workspace_leases WHERE worktree_path = ? AND state != 'active'")
-            .bind(worktree_path.to_string_lossy().as_ref())
-            .execute(pool)
-            .await?;
-
         // Record the base commit, then create branch + worktree atomically. Using
         // `add -b <branch> <path> <base>` creates the branch at HEAD (== base) and
         // checks it out into the new worktree in one step, leaving no dangling
@@ -866,25 +861,7 @@ fn ensure_outside_repository(repo: &Path, worktree: &Path) -> Result<(), Worktre
 /// Spawn `git` with an explicit argument vector (never a shell string) in `dir`,
 /// returning stdout on success or a [`WorktreeError::Git`] on a non-zero exit.
 async fn run_git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<String, WorktreeError> {
-    let mut command = Command::new("git");
-    command.kill_on_drop(true);
-    command.current_dir(dir);
-    for arg in args {
-        command.arg(arg);
-    }
-    let output = command.output().await?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        let printable: Vec<String> = args
-            .iter()
-            .map(|a| a.as_ref().to_string_lossy().into_owned())
-            .collect();
-        Err(WorktreeError::Git {
-            command: format!("git {}", printable.join(" ")),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
-    }
+    run_git_env(dir, &[], args).await
 }
 
 /// Like [`run_git`], with environment overrides scoped to this Git command.
@@ -896,6 +873,17 @@ async fn run_git_env<S: AsRef<OsStr>>(
     let mut command = Command::new("git");
     command.kill_on_drop(true);
     command.current_dir(dir);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        command.env_remove(key);
+    }
+    command.args(["-c", "core.fsmonitor=false"]);
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -998,9 +986,34 @@ async fn active_lease_exists(pool: &SqlitePool, worktree: &Path) -> Result<bool,
 }
 
 async fn insert_lease(pool: &SqlitePool, lease: &WorkspaceLease) -> Result<(), WorktreeError> {
-    sqlx::query(&format!(
-        "INSERT INTO workspace_leases ({LEASE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    ))
+    // Replacing a released row and claiming the path must be one operation.
+    // Do not queue a separate DELETE behind a busy code graph scan for every
+    // fresh path. Retry only SQLite BUSY, never conflicts or other failures.
+    for delay in [Some(40), Some(120), None] {
+        match claim_lease(pool, lease).await {
+            Err(WorktreeError::Database(sqlx::Error::Database(ref error)))
+                if delay.is_some() && error.code().as_deref() == Some("5") =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(delay.unwrap_or_default()))
+                    .await;
+            }
+            result => return result,
+        }
+    }
+    unreachable!("the final attempt always returns")
+}
+
+async fn claim_lease(pool: &SqlitePool, lease: &WorkspaceLease) -> Result<(), WorktreeError> {
+    let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO workspace_leases ({LEASE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(worktree_path) DO UPDATE SET
+            id = excluded.id, repository_path = excluded.repository_path,
+            branch = excluded.branch, base_commit = excluded.base_commit,
+            owner_run_id = excluded.owner_run_id, mode = excluded.mode, state = excluded.state,
+            created_at = excluded.created_at, expires_at = excluded.expires_at,
+            released_at = excluded.released_at, branch_deleted_at = excluded.branch_deleted_at
+         WHERE workspace_leases.state IN ('released', 'orphaned')"
+    )))
     .bind(lease.id.to_string())
     .bind(lease.repository_path.to_string_lossy().as_ref())
     .bind(lease.worktree_path.to_string_lossy().as_ref())
@@ -1015,6 +1028,11 @@ async fn insert_lease(pool: &SqlitePool, lease: &WorkspaceLease) -> Result<(), W
     .bind(lease.branch_deleted_at.map(|t| t.to_rfc3339()))
     .execute(pool)
     .await?;
+    if result.rows_affected() == 0 {
+        return Err(WorktreeError::LeaseConflict {
+            worktree_path: lease.worktree_path.clone(),
+        });
+    }
     Ok(())
 }
 
@@ -1022,9 +1040,9 @@ async fn fetch_lease(
     pool: &SqlitePool,
     lease_id: Uuid,
 ) -> Result<Option<WorkspaceLease>, WorktreeError> {
-    let row: Option<LeaseRow> = sqlx::query_as(&format!(
+    let row: Option<LeaseRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {LEASE_COLUMNS} FROM workspace_leases WHERE id = ?"
-    ))
+    )))
     .bind(lease_id.to_string())
     .fetch_optional(pool)
     .await?;
@@ -1032,10 +1050,11 @@ async fn fetch_lease(
 }
 
 async fn all_leases(pool: &SqlitePool) -> Result<Vec<WorkspaceLease>, WorktreeError> {
-    let rows: Vec<LeaseRow> =
-        sqlx::query_as(&format!("SELECT {LEASE_COLUMNS} FROM workspace_leases"))
-            .fetch_all(pool)
-            .await?;
+    let rows: Vec<LeaseRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {LEASE_COLUMNS} FROM workspace_leases"
+    )))
+    .fetch_all(pool)
+    .await?;
     rows.into_iter().map(lease_from_row).collect()
 }
 
@@ -1204,11 +1223,222 @@ async fn create_checkpoint(
 // representation to readers alongside historical terminal and turn checkpoints.
 const WORKSPACE_INDEX_SUBJECT: &str = "codypendent workspace index v1";
 
-async fn workspace_snapshot_commit(
+async fn checkpoint_git(worktree: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+    // These are daemon-owned checkpoint objects, so they need a Git identity
+    // even on a fresh clone without user.name or user.email.
+    let name = OsStr::new("Codypendent");
+    let email = OsStr::new("codypendent@localhost");
+    let identity = [
+        ("GIT_AUTHOR_NAME", name),
+        ("GIT_AUTHOR_EMAIL", email),
+        ("GIT_COMMITTER_NAME", name),
+        ("GIT_COMMITTER_EMAIL", email),
+    ];
+    run_git_env(worktree, &identity, args).await
+}
+
+async fn has_ignored_files(worktree: &Path) -> Result<bool, WorktreeError> {
+    let ignored = run_git(
+        worktree,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ],
+    )
+    .await?;
+    Ok(!ignored.is_empty())
+}
+
+/// Let normal, non-forced Git cleanup reclaim a read-only copy of a dirty
+/// workspace. Only adjust this checkout's HEAD and index, never its files.
+/// Any mismatch leaves the checkout for the usual protective release.
+pub async fn prepare_replay_release(
+    pool: &SqlitePool,
+    lease_id: Uuid,
+    inherited: &str,
+    ordinal: u32,
+) -> Result<(), WorktreeError> {
+    let lease = fetch_lease(pool, lease_id)
+        .await?
+        .ok_or(WorktreeError::LeaseNotFound { lease_id })?;
+    let path = &lease.worktree_path;
+    let Some(saved) = fetch_run_checkpoint(pool, lease.owner_run_id, ordinal).await? else {
+        return Ok(());
+    };
+    if lease.state != LeaseState::Active
+        || saved.kind != CheckpointKind::Stash
+        || saved.worktree_path != *path
+        || saved.base_commit != lease.base_commit
+        || !worktree_is_registered(&lease.repository_path, path).await?
+        || run_git(path, &["branch", "--show-current"]).await?.trim() != lease.branch
+        || has_ignored_files(path).await?
+        || !run_git(path, &["ls-files", "--unmerged"]).await?.is_empty()
+        || !matches_replay(path, inherited, &saved).await?
+    {
+        return Ok(());
+    }
+
+    // Detach without moving the branch. Two-tree index merging preserves
+    // concurrent staging or refuses the merge. Neither command writes files,
+    // so a late edit still blocks ordinary worktree removal.
+    run_git(
+        path,
+        &[
+            "update-ref",
+            "--no-deref",
+            "HEAD",
+            &saved.commit_sha,
+            &lease.base_commit,
+        ],
+    )
+    .await?;
+    let index_parent = format!("{}^2", saved.commit_sha);
+    run_git(
+        path,
+        &["read-tree", "-i", "-m", &index_parent, &saved.commit_sha],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The input, pinned terminal snapshot and live checkout must agree on
+/// the base commit and both trees, including files present only in the index.
+async fn matches_replay(
+    path: &Path,
+    inherited: &str,
+    saved: &RunCheckpoint,
+) -> Result<bool, WorktreeError> {
+    let pinned = checkpoint_ref(saved.run_id, saved.ordinal);
+    let (staged, working) = workspace_trees(path).await?;
+    for (rev, sha) in [
+        (inherited, inherited),
+        (pinned.as_str(), saved.commit_sha.as_str()),
+    ] {
+        let objects = run_git(
+            path,
+            &[
+                "rev-parse",
+                rev,
+                &format!("{rev}^1"),
+                &format!("{rev}^2^{{tree}}"),
+                &format!("{rev}^{{tree}}"),
+            ],
+        )
+        .await?;
+        if !objects.lines().eq([
+            sha,
+            saved.base_commit.as_str(),
+            staged.trim(),
+            working.trim(),
+        ]) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The files visible when this run began, including the untracked parent
+/// of a launch stash. Reconstruct it from the durable checkpoint so reattaching
+/// a run cannot move the review baseline past edits it already made.
+pub async fn launch_review_tree(
+    pool: &SqlitePool,
+    run: RunId,
     worktree: &Path,
-    base: &str,
-    message: &str,
-) -> Result<(String, CheckpointKind), WorktreeError> {
+) -> Result<String, WorktreeError> {
+    let launch = launch_checkpoint(pool, run)
+        .await?
+        .ok_or_else(|| WorktreeError::Corrupt(format!("missing launch checkpoint for {run}")))?;
+    let sha = launch.commit_sha;
+    if launch.kind == CheckpointKind::Commit {
+        return Ok(sha);
+    }
+    let parents = run_git(worktree, &["show", "-s", "--format=%P", &sha]).await?;
+    let Some(untracked) = parents.split_whitespace().nth(2) else {
+        return Ok(sha);
+    };
+    // Turn checkpoints store untracked files separately. Merge the two
+    // disjoint trees in a disposable index without checking anything out.
+    let temporary = tempfile::tempdir()?;
+    let index = temporary.path().join("index");
+    let env = [("GIT_INDEX_FILE", index.as_os_str())];
+    run_git_env(worktree, &env, &["read-tree", &sha]).await?;
+    run_git_env(worktree, &env, &["read-tree", "-i", "--prefix=", untracked]).await?;
+    let tree = run_git_env(worktree, &env, &["write-tree"]).await?;
+    Ok(tree.trim().to_owned())
+}
+
+/// The initial isolated Build pins HEAD before allocating its lease. When
+/// requested, capture staged and working files in a private index so the
+/// source checkout is never stashed or staged, even if allocation fails.
+pub struct BuildBaseline {
+    pub head: String,
+    pub snapshot: Option<String>,
+    pub dirty: bool,
+}
+
+pub async fn build_baseline(
+    repository: &Path,
+    include_edits: bool,
+    scope: &crate::policy::PathScope,
+) -> anyhow::Result<BuildBaseline> {
+    let root = repository.canonicalize()?;
+    if run_git(&root, &["rev-parse", "--is-inside-work-tree"])
+        .await
+        .is_err()
+    {
+        return Err(WorktreeError::NotAGitRepository { path: root }.into());
+    }
+    let head = run_git(&root, &["rev-parse", "--verify", "HEAD^{commit}"]).await
+        .map_err(|_| anyhow::anyhow!("Build requires a Git commit. Create an initial commit in {} first, or use Ask to inspect the files.", root.display()))?
+        .trim().to_owned();
+    if !include_edits {
+        let status = run_git(
+            &root,
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+            ],
+        )
+        .await?;
+        return Ok(BuildBaseline {
+            head,
+            snapshot: None,
+            dirty: !status.is_empty(),
+        });
+    }
+    let git = root.join(".git");
+    anyhow::ensure!(scope.allows(&root) && !scope.deny.iter().any(|path| path.starts_with(&root) && !path.starts_with(&git)),
+        "Working-copy snapshot needs read access to the full checkout. Select head to continue with a restricted policy.");
+    let (sha, kind) =
+        workspace_snapshot_commit(&root, &head, "Codypendent working-copy baseline").await?;
+    let dirty = kind == CheckpointKind::Stash;
+    anyhow::ensure!(
+        run_git(&root, &["rev-parse", "--verify", "HEAD"])
+            .await?
+            .trim()
+            == head,
+        "The checkout moved while capturing its baseline. Retry the run."
+    );
+    Ok(BuildBaseline {
+        head,
+        snapshot: dirty.then_some(sha),
+        dirty,
+    })
+}
+
+/// Snapshot the working files for review without staging the agent's edits.
+pub async fn working_review_tree(worktree: &Path) -> Result<String, WorktreeError> {
+    let (_, working) = workspace_trees(worktree).await?;
+    Ok(working.trim().to_owned())
+}
+
+async fn workspace_trees(worktree: &Path) -> Result<(String, String), WorktreeError> {
     let temporary = tempfile::tempdir()?;
     let index = temporary.path().join("index");
     let original = run_git(
@@ -1262,23 +1492,21 @@ async fn workspace_snapshot_commit(
     };
     run_git_env(worktree, &env, &["add", "-A", "--", "."]).await?;
     let working = run_git_env(worktree, &env, &["write-tree"]).await?;
+    Ok((staged, working))
+}
+
+async fn workspace_snapshot_commit(
+    worktree: &Path,
+    base: &str,
+    message: &str,
+) -> Result<(String, CheckpointKind), WorktreeError> {
+    let (staged, working) = workspace_trees(worktree).await?;
     let base_tree = run_git(worktree, &["rev-parse", &format!("{base}^{{tree}}")]).await?;
     if working == base_tree && staged == base_tree {
         return Ok((base.to_string(), CheckpointKind::Commit));
     }
-    // These are daemon-owned checkpoint objects, so they need a Git identity
-    // even on a fresh clone without user.name or user.email.
-    let name = OsStr::new("Codypendent");
-    let email = OsStr::new("codypendent@localhost");
-    let identity = [
-        ("GIT_AUTHOR_NAME", name),
-        ("GIT_AUTHOR_EMAIL", email),
-        ("GIT_COMMITTER_NAME", name),
-        ("GIT_COMMITTER_EMAIL", email),
-    ];
-    let index_parent = run_git_env(
+    let index_parent = checkpoint_git(
         worktree,
-        &identity,
         &[
             "commit-tree",
             staged.trim(),
@@ -1289,9 +1517,8 @@ async fn workspace_snapshot_commit(
         ],
     )
     .await?;
-    let snapshot = run_git_env(
+    let snapshot = checkpoint_git(
         worktree,
-        &identity,
         &[
             "commit-tree",
             working.trim(),
@@ -1308,7 +1535,7 @@ async fn workspace_snapshot_commit(
 }
 
 async fn checkpoint_stash(worktree: &Path, message: &str) -> Result<Option<String>, WorktreeError> {
-    let stash_out = run_git(worktree, &["stash", "create", message])
+    let stash_out = checkpoint_git(worktree, &["stash", "create", message])
         .await?
         .trim()
         .to_string();
@@ -1366,7 +1593,7 @@ async fn checkpoint_untracked_parent(worktree: &Path) -> Result<Option<String>, 
             .trim()
             .to_string();
 
-        let uparent = run_git(
+        let uparent = checkpoint_git(
             worktree,
             &[
                 "commit-tree",
@@ -1408,7 +1635,7 @@ async fn checkpoint_commit(
                 .await?
                 .trim()
                 .to_string();
-            let final_commit = run_git(
+            let final_commit = checkpoint_git(
                 worktree,
                 &[
                     "commit-tree",
@@ -1433,7 +1660,7 @@ async fn checkpoint_commit(
                 .await?
                 .trim()
                 .to_string();
-            let index_parent = run_git(
+            let index_parent = checkpoint_git(
                 worktree,
                 &[
                     "commit-tree",
@@ -1447,7 +1674,7 @@ async fn checkpoint_commit(
             .await?
             .trim()
             .to_string();
-            let final_commit = run_git(
+            let final_commit = checkpoint_git(
                 worktree,
                 &[
                     "commit-tree",
@@ -1534,7 +1761,7 @@ pub async fn restore_checkpoint_transactional(
     // push` exits 0 ("No local changes to save") and simply creates no new stash,
     // which the `has_snapshot` ref comparison below already treats as "no
     // snapshot"; only a non-zero `git` exit (a real command failure) lands here.
-    run_git(
+    checkpoint_git(
         worktree,
         &["stash", "push", "--include-untracked", "--message", &tx_msg],
     )
@@ -1676,19 +1903,7 @@ pub async fn apply_stash(worktree: &Path, sha: &str) -> Result<(), WorktreeError
         // the index alone so staged edits, unstaged edits, and untracked files
         // retain their separate contents.
         let base = format!("{sha}^1");
-        let ignored = run_git(
-            worktree,
-            &[
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "--directory",
-                "-z",
-            ],
-        )
-        .await?;
-        if ignored.is_empty() {
+        if !has_ignored_files(worktree).await? {
             run_git(worktree, &["read-tree", "-m", "-u", &base, sha]).await?;
         } else {
             // read-tree -u can overwrite an ignored file at a newly restored
@@ -2481,6 +2696,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lease_claim_waits_for_busy_writer_and_never_overwrites_an_active_owner() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        use std::time::Duration as StdDuration;
+
+        let dir = tempdir().unwrap();
+        let pool = test_pool(dir.path()).await;
+        let repo = init_repo(dir.path());
+        let old = WorktreeManager::new()
+            .allocate(&pool, &repo, seed_run(&pool).await)
+            .await
+            .unwrap();
+        let mut next = old.clone();
+        next.id = Uuid::now_v7();
+        next.owner_run_id = seed_run(&pool).await;
+        assert!(matches!(
+            insert_lease(&pool, &next).await,
+            Err(WorktreeError::LeaseConflict { .. })
+        ));
+        assert_eq!(fetch_lease(&pool, old.id).await.unwrap(), Some(old.clone()));
+        mark_released(&pool, old.id).await.unwrap();
+
+        // Use a separate pool so every claim gets the same short busy timeout.
+        let writer = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(dir.path().join("test.db"))
+                    .busy_timeout(StdDuration::from_millis(2)),
+            )
+            .await
+            .unwrap();
+        let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let error = tokio::time::timeout(StdDuration::from_secs(3), insert_lease(&writer, &next))
+            .await
+            .expect("must eventually surface persistent contention")
+            .unwrap_err();
+        assert!(
+            matches!(error, WorktreeError::Database(sqlx::Error::Database(db))
+            if db.code().as_deref() == Some("5"))
+        );
+        assert_eq!(lease_state(&pool, old.id).await, LeaseState::Released);
+
+        // A single 2 ms attempt cannot outlast this writer. Subsequent tries can.
+        let (claim, ()) = tokio::join!(insert_lease(&writer, &next), async {
+            tokio::time::sleep(StdDuration::from_millis(20)).await;
+            lock.rollback().await.unwrap();
+        });
+        claim.unwrap();
+        assert!(fetch_lease(&pool, old.id).await.unwrap().is_none());
+        assert_eq!(fetch_lease(&pool, next.id).await.unwrap(), Some(next));
+    }
+
+    #[tokio::test]
     async fn reallocate_after_clean_release_succeeds() {
         let dir = tempdir().unwrap();
         let pool = test_pool(dir.path()).await;
@@ -2549,6 +2817,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn build_baseline_preserves_staging_excludes_ignored_files_and_requires_head() {
+        let dir = tempdir().unwrap();
+        let repo = init_repo(dir.path());
+        let scope = crate::policy::PathScope::new(vec![repo.canonicalize().unwrap()], vec![]);
+        std::fs::write(repo.join("README.md"), "staged").unwrap();
+        git(&repo, &["add", "README.md"]);
+        std::fs::write(repo.join("README.md"), "working").unwrap();
+        std::fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(repo.join("ignored.txt"), "private").unwrap();
+        std::fs::write(repo.join("new.txt"), "new").unwrap();
+        let clean = build_baseline(&repo, false, &scope).await.unwrap();
+        assert!(clean.dirty && clean.snapshot.is_none());
+        let captured = build_baseline(&repo, true, &scope).await.unwrap();
+        let sha = captured.snapshot.unwrap();
+        assert_eq!(captured.head, clean.head);
+        for (path, expected) in [
+            (":README.md".to_string(), "staged"),
+            (format!("{sha}^2:README.md"), "staged"),
+            (format!("{sha}:README.md"), "working"),
+            (format!("{sha}:new.txt"), "new"),
+        ] {
+            assert_eq!(run_git(&repo, &["show", &path]).await.unwrap(), expected);
+        }
+        assert!(run_git(&repo, &["show", &format!("{sha}:ignored.txt")])
+            .await
+            .is_err());
+        let restricted = crate::policy::PathScope::new(
+            scope.roots.clone(),
+            vec![repo.canonicalize().unwrap().join("new.txt")],
+        );
+        assert!(build_baseline(&repo, true, &restricted).await.is_err());
+        let empty = tempdir().unwrap();
+        git(empty.path(), &["init", "-q"]);
+        assert!(build_baseline(empty.path(), false, &scope)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("initial commit"));
+    }
+
+    #[tokio::test]
     async fn workspace_snapshot_uses_internal_identity_without_git_user() {
         let dir = tempdir().unwrap();
         let repo = init_repo(dir.path());
@@ -2571,6 +2881,39 @@ mod tests {
                 ident.trim(),
                 "Codypendent|codypendent@localhost|Codypendent|codypendent@localhost"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_checkpoints_use_internal_identity_without_git_user() {
+        let root = tempdir().unwrap();
+        let pool = test_pool(root.path()).await;
+        let repo = init_repo(root.path());
+        let run = seed_run(&pool).await;
+        git(&repo, &["config", "--local", "user.useConfigOnly", "true"]);
+        git(&repo, &["config", "--local", "user.name", ""]);
+        git(&repo, &["config", "--local", "user.email", ""]);
+
+        std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+        for ordinal in [1, 2] {
+            if ordinal == 2 {
+                std::fs::write(repo.join("README.md"), "changed\n").unwrap();
+            }
+            let cp = create_run_checkpoint(&pool, &repo, &repo, run, ordinal)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cp.kind, CheckpointKind::Stash);
+            for suffix in ["", "^2", "^3"] {
+                let rev = format!("{}{suffix}", cp.commit_sha);
+                let ident = run_git(&repo, &["show", "-s", "--format=%an|%ae|%cn|%ce", &rev])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    ident.trim(),
+                    "Codypendent|codypendent@localhost|Codypendent|codypendent@localhost"
+                );
+            }
         }
     }
 

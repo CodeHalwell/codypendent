@@ -53,8 +53,7 @@
           "default": {}
         },
         "id": {
-          "format": "uuid",
-          "type": "string"
+          "$ref": "#/definitions/AutomationBindingId"
         },
         "invocation": {
           "allOf": [
@@ -99,14 +98,14 @@
         }
       },
       "required": [
-        "created_at",
         "id",
         "name",
-        "repository_id",
         "source",
-        "updated_at",
         "workflow_id",
-        "workflow_version"
+        "workflow_version",
+        "repository_id",
+        "created_at",
+        "updated_at"
       ],
       "type": "object"
     },
@@ -164,12 +163,17 @@
       },
       "required": [
         "name",
-        "repository_id",
         "source",
         "workflow_id",
-        "workflow_version"
+        "workflow_version",
+        "repository_id"
       ],
       "type": "object"
+    },
+    "AutomationBindingId": {
+      "description": "Stable identity of one trigger or schedule automation binding.",
+      "format": "uuid",
+      "type": "string"
     },
     "AutomationBindingPage": {
       "properties": {
@@ -180,9 +184,13 @@
           "type": "array"
         },
         "next_cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },
@@ -262,9 +270,13 @@
     "AutomationBindingQuery": {
       "properties": {
         "cursor": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PageCursor"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "enabled": {
@@ -275,7 +287,7 @@
         },
         "limit": {
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -307,34 +319,29 @@
               "$ref": "#/definitions/AutomationBindingDraft"
             },
             "type": {
-              "enum": [
-                "create"
-              ],
+              "const": "create",
               "type": "string"
             }
           },
           "required": [
-            "binding",
-            "type"
+            "type",
+            "binding"
           ],
           "type": "object"
         },
         {
           "properties": {
             "id": {
-              "format": "uuid",
-              "type": "string"
+              "$ref": "#/definitions/AutomationBindingId"
             },
             "type": {
-              "enum": [
-                "get"
-              ],
+              "const": "get",
               "type": "string"
             }
           },
           "required": [
-            "id",
-            "type"
+            "type",
+            "id"
           ],
           "type": "object"
         },
@@ -344,66 +351,56 @@
               "$ref": "#/definitions/AutomationBindingQuery"
             },
             "type": {
-              "enum": [
-                "list"
-              ],
+              "const": "list",
               "type": "string"
             }
           },
           "required": [
-            "query",
-            "type"
+            "type",
+            "query"
           ],
           "type": "object"
         },
         {
           "properties": {
             "id": {
-              "format": "uuid",
-              "type": "string"
+              "$ref": "#/definitions/AutomationBindingId"
             },
             "patch": {
               "$ref": "#/definitions/AutomationBindingPatch"
             },
             "type": {
-              "enum": [
-                "update"
-              ],
+              "const": "update",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "id",
-            "patch",
-            "type"
+            "patch"
           ],
           "type": "object"
         },
         {
           "properties": {
             "id": {
-              "format": "uuid",
-              "type": "string"
+              "$ref": "#/definitions/AutomationBindingId"
             },
             "type": {
-              "enum": [
-                "delete"
-              ],
+              "const": "delete",
               "type": "string"
             }
           },
           "required": [
-            "id",
-            "type"
+            "type",
+            "id"
           ],
           "type": "object"
         },
         {
           "properties": {
             "type": {
-              "enum": [
-                "unknown"
-              ],
+              "const": "unknown",
               "type": "string"
             }
           },
@@ -418,7 +415,7 @@
       "properties": {
         "cost_micros": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -426,7 +423,7 @@
         },
         "tokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -434,7 +431,7 @@
         },
         "tool_calls": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -442,7 +439,7 @@
         },
         "wall_time_seconds": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -473,7 +470,7 @@
         "window_seconds": {
           "default": 86400,
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -558,7 +555,7 @@
               "properties": {
                 "max_occurrences": {
                   "format": "uint32",
-                  "minimum": 0.0,
+                  "minimum": 0,
                   "type": "integer"
                 }
               },
@@ -574,6 +571,10 @@
           "type": "object"
         }
       ]
+    },
+    "PageCursor": {
+      "description": "An opaque continuation token issued by the daemon.",
+      "type": "string"
     },
     "TriggerFilters": {
       "description": "Common source filters. Values are public event metadata, never credentials.",
@@ -616,24 +617,24 @@
         "backoff_multiplier": {
           "default": 2,
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "initial_delay_seconds": {
           "default": 30,
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "max_attempts": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": "integer"
         },
         "max_delay_seconds": {
           "format": "uint64",
-          "minimum": 0.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -654,16 +655,14 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "cron"
-              ],
+              "const": "cron",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "expression",
-            "timezone",
-            "type"
+            "timezone"
           ],
           "type": "object"
         },
@@ -674,15 +673,13 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "one_time"
-              ],
+              "const": "one_time",
               "type": "string"
             }
           },
           "required": [
-            "at",
-            "type"
+            "type",
+            "at"
           ],
           "type": "object"
         },
@@ -699,22 +696,20 @@
             },
             "installation_id": {
               "format": "uint64",
-              "minimum": 0.0,
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
               ]
             },
             "type": {
-              "enum": [
-                "git_hub_webhook"
-              ],
+              "const": "git_hub_webhook",
               "type": "string"
             }
           },
           "required": [
-            "endpoint_id",
-            "type"
+            "type",
+            "endpoint_id"
           ],
           "type": "object"
         },
@@ -731,17 +726,15 @@
               "type": "string"
             },
             "type": {
-              "enum": [
-                "signed_webhook"
-              ],
+              "const": "signed_webhook",
               "type": "string"
             }
           },
           "required": [
+            "type",
             "endpoint_id",
             "signature",
-            "signing_key_ref",
-            "type"
+            "signing_key_ref"
           ],
           "type": "object"
         },
@@ -754,9 +747,7 @@
               ]
             },
             "type": {
-              "enum": [
-                "ci_failure"
-              ],
+              "const": "ci_failure",
               "type": "string"
             },
             "workflows": {
@@ -774,9 +765,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "repository_change"
-              ],
+              "const": "repository_change",
               "type": "string"
             }
           },
@@ -788,9 +777,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "code_graph_change"
-              ],
+              "const": "code_graph_change",
               "type": "string"
             }
           },
@@ -808,9 +795,7 @@
               "type": "array"
             },
             "type": {
-              "enum": [
-                "dependency_alert"
-              ],
+              "const": "dependency_alert",
               "type": "string"
             }
           },
@@ -822,9 +807,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "manual"
-              ],
+              "const": "manual",
               "type": "string"
             }
           },
@@ -836,9 +819,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "api"
-              ],
+              "const": "api",
               "type": "string"
             }
           },
@@ -850,9 +831,7 @@
         {
           "properties": {
             "type": {
-              "enum": [
-                "unknown"
-              ],
+              "const": "unknown",
               "type": "string"
             }
           },
@@ -890,11 +869,11 @@
     }
   },
   "required": [
+    "source",
     "binding",
-    "page",
     "query",
     "request",
-    "source"
+    "page"
   ],
   "title": "AutomationCatalog",
   "type": "object"

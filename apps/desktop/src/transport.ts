@@ -74,7 +74,17 @@ import {
   type ProtocolCommandCaller,
 } from "@codypendent/protocol";
 
+export type SubmissionSelection = { mode: AgentMode; model: string | null };
+
+export type Submission = {
+  expectedRepository: string;
+  submissionId: string;
+  retryRun?: string;
+  selection?: SubmissionSelection;
+};
+
 export type ConnectionInfo = {
+  repository?: string | null;
   socket_path: string;
   protocol_version: string;
   daemon_version: string;
@@ -209,7 +219,10 @@ export type DesktopTransport = {
   startDaemon?(): Promise<DaemonStartOutcome>;
   listSessions(): Promise<SessionSummary[]>;
   /** Start a run in the confirmed session, or create one when sessionId is null. */
-  startObjective(objective: string, sessionId?: string | null): Promise<RunHandle>;
+  startObjective(objective: string, sessionId?: string | null, submission?: Submission): Promise<RunHandle>;
+  submissionDefaults?(): Promise<SubmissionSelection>;
+  submissionReceipt?(submission: Submission, queued: boolean): Promise<RunHandle | null>;
+  workspaceBaseline?(expectedRepository: string, value?: "head" | "working-copy"): Promise<string>;
   /** Attach to an existing session and replay its catch-up. */
   attachSession(sessionId: string): Promise<void>;
   /**
@@ -292,7 +305,7 @@ export type DesktopTransport = {
    * `RunDefaults`), exactly as `startObjective` does — the queue never invents
    * a mode of its own.
    */
-  queuePrompt?(text: string, delivery: PromptDelivery, mode?: AgentMode): Promise<void>;
+  queuePrompt?(text: string, delivery: PromptDelivery, mode?: AgentMode, submission?: Submission, sessionId?: string): Promise<void>;
   /** Edit a queued prompt in place; absent fields keep their values. */
   updateQueuedPrompt?(
     promptId: string,
@@ -460,7 +473,10 @@ export function createTransport(): DesktopTransport | null {
     daemonLaunchStatus: () => invoke<DaemonLaunchStatus>("daemon_launch_status"),
     startDaemon: () => invoke<DaemonStartOutcome>("daemon_start"),
     listSessions: () => invoke<SessionSummary[]>("list_sessions"),
-    startObjective: (objective, sessionId) => invoke<RunHandle>("start_objective", { objective, sessionId: sessionId ?? null, desktop: desktopManifest() }),
+    startObjective: (objective, sessionId, submission) => invoke<RunHandle>("start_objective", { objective, sessionId: sessionId ?? null, desktop: desktopManifest(), submission }),
+    submissionDefaults: () => invoke<SubmissionSelection>("run_defaults"),
+    submissionReceipt: (submission, queued) => invoke<RunHandle | null>("submission_receipt", { submission, queued }),
+    workspaceBaseline: (expectedRepository, value) => invoke<string>("workspace_baseline", { expectedRepository, value }),
     attachSession: (sessionId) => invoke<void>("attach_session", { sessionId }),
     readSessionEventRange: (sessionId, afterSequence, through) =>
       invoke<SessionEvent[]>("read_session_event_range", { sessionId, afterSequence, through }),
@@ -472,8 +488,8 @@ export function createTransport(): DesktopTransport | null {
       invoke<void>("resolve_question", { questionId, outcome }),
     pauseRun: (runId) => invoke<void>("pause_run", { runId }),
     resumeRun: (runId) => invoke<void>("resume_run", { runId }),
-    queuePrompt: (text, delivery, mode) =>
-      invoke<void>("queue_prompt", { text, delivery, mode: mode ?? null }),
+    queuePrompt: (text, delivery, mode, submission, sessionId) =>
+      invoke<void>("queue_prompt", { text, delivery, mode: mode ?? null, submission, sessionId }),
     updateQueuedPrompt: (promptId, text, delivery) =>
       invoke<void>("update_queued_prompt", {
         promptId,

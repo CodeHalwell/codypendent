@@ -31,12 +31,12 @@ tar = { workspace = true }
 # module runs for milliseconds, so an interpreter is fast enough, and it avoids
 # putting a JIT — which compiles attacker-supplied bytecode to native code, with
 # W^X pages, signal-based traps and an unwinder — inside the trust boundary.
-# `default-features = false` drops the `wat` text parser AND the SIMD proposal
-# from the build entirely, so neither is reachable from guest bytes at all.
+# Keep WAT, SIMD and memory64 out of the runtime. Use loop dispatch so guest
+# loops never rely on LLVM turning recursive dispatch into tail calls.
 # Fuel metering and the resource limiter are core, not features.
 # See `.impl/threat-models/12-executable-skills.md` §4 for the full rationale,
 # including the measured dependency-count comparison against wasmtime.
-wasmi = { version = "0.51", default-features = false, features = ["std"] }
+wasmi = { version = "2", default-features = false, features = ["stable", "std", "validate", "portable-dispatch"] }
 
 # Process-group termination (`kill(-pgid, SIGKILL)`) and non-reaping exit
 # detection (`waitid(WNOWAIT)`) for the exec harness, and for the three

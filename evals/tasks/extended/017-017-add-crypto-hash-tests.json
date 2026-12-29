@@ -1,11 +1,19 @@
 {
   "id": "017-add-crypto-hash-tests",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Add golden test vectors for sha256 checksums",
+  "repository_revision": "ec0e6d1343794f2c8eb5014be1fd1e220a04363474dc0beb13017084afc3cf42",
+  "prompt": "Add golden test vectors for sha256 checksums. Pin the exact SHA-256 checksum of an empty byte string. Add test_subject.py with executable top-level assert statements, importing from subject. Leave subject.py unchanged.",
   "policy": "coding-balanced",
   "expected": [
     {
+      "assert": "file-changed",
+      "path": "test_subject.py"
+    },
+    {
       "assert": "tests-pass"
+    },
+    {
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

@@ -1,0 +1,222 @@
+.context-shelf {
+  flex: none;
+  min-width: 0;
+  max-height: min(32vh, 310px);
+  overflow: auto;
+  padding: 4px 10px;
+  color: var(--text-muted, inherit);
+  font-size: 12px;
+}
+.context-tools,
+.context-results,
+.context-preview {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.context-shelf select,
+.context-shelf button,
+.reply-ref,
+.line-note {
+  font: inherit;
+  background: transparent;
+  color: inherit;
+  border: none;
+  border-radius: 5px;
+  padding: 3px 6px;
+  cursor: pointer;
+}
+.context-shelf button:hover,
+.reply-ref:hover,
+.line-note:hover,
+.context-chip {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.context-chip {
+  display: inline-flex;
+  max-width: 100%;
+  border-radius: 6px;
+  margin: 3px 6px 2px 0;
+  color: var(--accent, inherit);
+}
+.context-chip button:first-child,
+.context-results button {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  max-width: 34ch;
+}
+.context-preview {
+  padding: 6px 2px;
+  overflow-wrap: anywhere;
+}
+.context-preview pre {
+  width: 100%;
+  white-space: pre-wrap;
+  max-height: 110px;
+  overflow: auto;
+  margin: 0;
+}
+.context-preview input {
+  flex: 1;
+  padding: 6px;
+  min-width: 120px;
+  background: transparent;
+  color: inherit;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+}
+.reply-ref {
+  float: right;
+  opacity: 0.6;
+  font-size: 12px;
+}
+.line-note {
+  display: inline-block;
+  line-height: 1;
+  padding: 0 3px;
+  opacity: 0.5;
+  user-select: none;
+}
+.reply-ref:hover,
+.line-note:hover {
+  opacity: 1;
+}
+.context-shelf button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.shell-history {
+  position: absolute;
+  inset: 32px 8px 8px;
+  z-index: 5;
+  background: var(--surface, #191d24);
+  color: var(--text, #e4e6ec);
+  overflow: auto;
+  padding: 10px;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.thread-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+.thread-row > div {
+  grid-column: 1/-1;
+  display: flex;
+  flex-wrap: wrap;
+  padding: 4px;
+  gap: 4px;
+}
+.thread-row input {
+  min-width: 0;
+  max-width: 100%;
+}
+.thread-row > button + button,
+.thread-row input,
+.cody-nav-session-list select,
+.context-tools select,
+.wb-bar select {
+  font: inherit;
+  color: inherit;
+  background: var(--cody-surface, transparent);
+  padding: 4px;
+  border: none;
+  border-radius: 4px;
+}
+.context-shelf .context-shelf {
+  padding: 3px 0 0;
+  overflow: visible;
+  max-height: none;
+}
+.workbench-terminal {
+  position: relative;
+}
+.workbench-terminal .shell-history {
+  display: block;
+  white-space: normal;
+  color: var(--cody-text);
+  background: var(--cody-panel);
+  overflow: auto;
+  line-height: 1.5;
+}
+.shell-history pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.review-range {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.context-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-inline: 6px;
+  color: var(--cody-text-muted);
+  font-size: 12px;
+}
+.context-bar > .context-shelf {
+  flex: 1 1 auto;
+  order: -1;
+  min-width: fit-content;
+  padding: 0;
+}
+.context-bar > .context-shelf:has(.context-chip, .context-results, .context-preview) {
+  width: 100%;
+  min-width: 0;
+  flex: 1 1 100%;
+}
+.context-bar > .context-tools {
+  gap: 3px;
+}
+.context-bar > .context-tools:has(.context-preview) {
+  width: 100%;
+}
+.context-bar button:hover,
+.context-bar button[aria-expanded="true"] {
+  color: var(--cody-accent);
+}
+.context-bar .context-preview {
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 7px;
+  padding: 8px;
+  margin-block: 4px;
+  color: var(--cody-text);
+}
+.context-preview img {
+  display: block;
+  object-fit: contain;
+}
+.context-chip {
+  color: var(--cody-accent);
+  font-weight: 500;
+}
+@container (max-width:550px) {
+  .context-bar {
+    margin: 0;
+    padding-inline: 5px;
+    gap: 3px;
+    font-size: 11px;
+  }
+  .context-bar button {
+    padding-inline: 4px;
+  }
+  .context-bar > .context-shelf {
+    min-width: 0;
+  }
+}
+
+.context-preview img {
+  display: block;
+  border-radius: 8px;
+  border: 1px solid var(--cody-border);
+}
+.context-preview details { width: 100%; }
+.context-preview summary { color: var(--cody-text-muted); cursor: pointer; }

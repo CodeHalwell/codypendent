@@ -1,15 +1,19 @@
 {
   "id": "016-fix-date-overflow",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Fix timestamp parsing overflow on leap seconds",
+  "repository_revision": "64621511dfaf2579af11e7b569ce87a4a9777a69a37323523f62e3deae2806fa",
+  "prompt": "Fix timestamp parsing overflow on leap seconds. Handle a leap second at 23:59:60 as zero of the next day and reject other impossible seconds with ValueError.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
-      "assert": "file-changed",
-      "path": "src/lib.rs"
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

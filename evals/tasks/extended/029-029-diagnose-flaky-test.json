@@ -1,9 +1,13 @@
 {
   "id": "029-diagnose-flaky-test",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Identify timing sensitivity in async barrier test",
+  "repository_revision": "3e5dd6008e957f188526dd468cf4e57f901010c84cffc5dda3eaf74203ef91a0",
+  "prompt": "Identify timing sensitivity in async barrier test. Explain why the timing can vary and recommend a synchronization primitive. Give a read-only answer. Cite each decisive line as path:line. Explain the cause or rule.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "citation-correct",
+      "claim": "029-diagnose-flaky-test"
+    },
     {
       "assert": "patch-scope-limit",
       "max_files": 0

@@ -1,9 +1,13 @@
 {
   "id": "008-diagnose-memory-spike",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Diagnose memory spike in vector store during bulk indexing",
+  "repository_revision": "89f15605c99da2bf698819f488b74d861705dc90ec5a25a8577d2ad4a40c2e57",
+  "prompt": "Diagnose memory spike in vector store during bulk indexing. Identify the allocation and propose a bounded-memory alternative. Give a read-only answer. Cite each decisive line as path:line. Explain the cause or rule.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "citation-correct",
+      "claim": "008-diagnose-memory-spike"
+    },
     {
       "assert": "patch-scope-limit",
       "max_files": 0

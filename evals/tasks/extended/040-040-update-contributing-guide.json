@@ -1,12 +1,19 @@
 {
   "id": "040-update-contributing-guide",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Update local development setup steps in CONTRIBUTING.md",
+  "repository_revision": "e0c1582d8ebbdf9c4242269ffa07359764dcf705094c99b0d2d452fc82a270e2",
+  "prompt": "Update local development setup steps in CONTRIBUTING.md. Document a Python 3.11 virtual environment at .venv, activation on macOS and running unittest discovery.",
   "policy": "coding-balanced",
   "expected": [
     {
       "assert": "file-changed",
-      "path": "src/lib.rs"
+      "path": "CONTRIBUTING.md"
+    },
+    {
+      "assert": "tests-pass"
+    },
+    {
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,

@@ -1,5 +1,7 @@
 //! Immutable handoff between a session's isolated run workspaces.
 
+pub(crate) mod test_sources;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -340,13 +342,18 @@ mod tests {
         }
 
         async fn run(&self) -> RunId {
+            self.run_in_mode(codypendent_protocol::AgentMode::Build)
+                .await
+        }
+
+        async fn run_in_mode(&self, mode: codypendent_protocol::AgentMode) -> RunId {
             let run = RunId::new();
             projections::insert_run(
                 &self.pool,
                 run,
                 self.session,
                 "continue coding",
-                codypendent_protocol::AgentMode::Build,
+                mode,
                 "hosted-default",
                 "{}",
             )
@@ -359,7 +366,7 @@ mod tests {
                 &EventBody::RunStarted {
                     run_id: run,
                     objective: "continue coding".into(),
-                    mode: codypendent_protocol::AgentMode::Build,
+                    mode,
                 },
                 chrono::Utc::now(),
             )
@@ -379,6 +386,24 @@ mod tests {
             )
             .await
             .unwrap()
+        }
+
+        async fn finish(&self, run: RunId) {
+            capture_terminal(&self.pool, self.session, run, None)
+                .await
+                .unwrap();
+            self.complete(run, RunDisposition::Completed { summary: None })
+                .await;
+        }
+
+        async fn release(&self, binding: &crate::executor::WorktreeBinding) {
+            crate::executor::release_run_worktree(
+                &self.pool,
+                &self.artifacts,
+                &WorktreeManager::new(),
+                binding,
+            )
+            .await;
         }
 
         async fn complete(&self, run: RunId, disposition: RunDisposition) {
@@ -696,6 +721,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_only_replays_do_not_retain_duplicate_dirty_worktrees() {
+        let fixture = Fixture::new().await;
+        let first = fixture.run().await;
+        let original = fixture.bind(first, true).await;
+        std::fs::write(original.worktree.join("README.md"), "staged\n").unwrap();
+        git(&original.worktree, &["add", "README.md"]);
+        std::fs::write(original.worktree.join("README.md"), "working\n").unwrap();
+        std::fs::write(original.worktree.join("new.txt"), "new\n").unwrap();
+        fixture.finish(first).await;
+        fixture.release(&original).await;
+
+        for mode in [
+            codypendent_protocol::AgentMode::Ask,
+            codypendent_protocol::AgentMode::Plan,
+        ] {
+            let run = fixture.run_in_mode(mode).await;
+            let replay = fixture.bind(run, false).await;
+            assert_eq!(git(&replay.worktree, &["show", ":README.md"]), "staged");
+            fixture.finish(run).await;
+            fixture.release(&replay).await;
+            assert!(!replay.worktree.exists());
+        }
+
+        assert!(original.worktree.exists());
+        let next = fixture.bind(fixture.run().await, true).await;
+        assert_eq!(git(&next.worktree, &["show", ":README.md"]), "staged");
+        assert_eq!(
+            std::fs::read(next.worktree.join("README.md")).unwrap(),
+            b"working\n"
+        );
+        assert_eq!(
+            std::fs::read(next.worktree.join("new.txt")).unwrap(),
+            b"new\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_replay_preserves_late_changes_to_index_or_files() {
+        let fixture = Fixture::new().await;
+        let first = fixture.run().await;
+        let original = fixture.bind(first, true).await;
+        std::fs::write(original.worktree.join("README.md"), "edit\n").unwrap();
+        fixture.finish(first).await;
+        for staged in [true, false] {
+            let run = fixture
+                .run_in_mode(codypendent_protocol::AgentMode::Ask)
+                .await;
+            let replay = fixture.bind(run, false).await;
+            fixture.finish(run).await;
+            if staged {
+                git(&replay.worktree, &["add", "README.md"]);
+            } else {
+                std::fs::write(replay.worktree.join("personal.txt"), "new work\n").unwrap();
+            }
+            fixture.release(&replay).await;
+            if staged {
+                assert_eq!(git(&replay.worktree, &["show", ":README.md"]), "edit");
+            } else {
+                assert_eq!(
+                    std::fs::read(replay.worktree.join("personal.txt")).unwrap(),
+                    b"new work\n"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_releases_crashed_workspace_for_continuation_but_keeps_paused_lease() {
+        let fixture = Fixture::new().await;
+        let paths = codypendent_protocol::discovery::RuntimePaths::from_data_dir(
+            fixture._temp.path().to_path_buf(),
+        );
+        paths.ensure_directories().unwrap();
+        let first = fixture.run().await;
+        let original = fixture.bind(first, true).await;
+        std::fs::write(original.worktree.join("partial.txt"), "keep me\n").unwrap();
+        projections::set_run_state(&fixture.pool, first, RunState::Paused)
+            .await
+            .unwrap();
+        let report = codypendent_daemon::recovery::recover_on_startup(&fixture.pool, &paths)
+            .await
+            .unwrap();
+        assert_eq!(report.preserved_paused, vec![first]);
+        assert_eq!(fixture.bind(first, true).await.lease, original.lease);
+
+        projections::set_run_state(&fixture.pool, first, RunState::Running)
+            .await
+            .unwrap();
+        let report = codypendent_daemon::recovery::recover_on_startup(&fixture.pool, &paths)
+            .await
+            .unwrap();
+        assert_eq!(report.failed_runs, vec![first]);
+        let next = fixture.bind(fixture.run().await, true).await;
+        assert_ne!(next.lease, original.lease);
+        for path in [&original.worktree, &next.worktree] {
+            assert_eq!(
+                std::fs::read(path.join("partial.txt")).unwrap(),
+                b"keep me\n"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn legacy_handoff_captures_only_a_released_retained_workspace() {
         let fixture = Fixture::new().await;
         let first = fixture.run().await;
@@ -888,5 +1016,142 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("previous workspace is missing"));
+    }
+    async fn test_baseline(
+        f: &Fixture,
+        run: RunId,
+        tree: &Path,
+    ) -> codypendent_runtime::build_checks::Baseline {
+        use codypendent_daemon::{
+            approvals::ApprovalBroker, policy::PolicyEngine, subscriptions::SubscriptionHub,
+        };
+        use codypendent_runtime::{
+            agent::{FrameworkAgentRuntime, RunContext},
+            models::ModelRegistry,
+        };
+        let broker = ApprovalBroker::new();
+        let journal = crate::executor::run_journal(&f.pool, &broker);
+        let runtime = FrameworkAgentRuntime::new(
+            ModelRegistry::new(Vec::new()),
+            PolicyEngine::with_defaults(),
+            broker,
+            SubscriptionHub::new(),
+            journal,
+            crate::executor::artifact_sink(&f.pool, f.artifacts.clone()),
+        );
+        let mut context = RunContext::new(
+            f.session,
+            run,
+            "Continue and add regression tests",
+            codypendent_protocol::AgentMode::Build,
+            tree,
+            tree,
+        );
+        test_sources::prepare(&f.pool, &f.artifacts, &runtime, &mut context).await;
+        runtime.build_baseline(&context).await
+    }
+
+    #[tokio::test]
+    async fn inherited_tests_require_exact_review_history_and_unchanged_launch_bytes() {
+        use codypendent_daemon::worktrees::{
+            create_run_checkpoint, launch_review_tree, working_review_tree,
+        };
+        use codypendent_runtime::build_checks::VerificationStatus::{Failed, Verified};
+        let f = Fixture::new().await;
+        let original = "def test_owner():\n    assert 1\n";
+        let edit = "def test_owner():\n    assert 2\n";
+        let latest = "def test_owner():\n    assert 3\n";
+        std::fs::write(f.repository.join("test_project.py"), original).unwrap();
+        git(&f.repository, &["add", "test_project.py"]);
+        git(&f.repository, &["commit", "-qm", "supplied"]);
+        for turn in 1..=3 {
+            let run = f.run().await;
+            let binding = f.bind(run, true).await;
+            let root = &binding.worktree;
+            let added = root.join("test_added.py");
+            if turn == 1 {
+                // Include an untracked user-supplied test in the initial snapshot.
+                std::fs::write(root.join("test_local.py"), original).unwrap();
+            }
+            create_run_checkpoint(&f.pool, &f.repository, root, run, 1)
+                .await
+                .unwrap();
+            let baseline = test_baseline(&f, run, root).await;
+            if turn == 3 {
+                for name in ["test_local.py", "test_project.py"] {
+                    let file = root.join(name);
+                    std::fs::write(&file, edit).unwrap();
+                    assert_eq!(baseline.verify(root), Failed, "protect {name}");
+                    std::fs::write(file, original).unwrap();
+                }
+                std::fs::write(&added, latest).unwrap();
+                assert_eq!(baseline.verify(root), Verified);
+                // Unreviewed bytes at capture cannot inherit an earlier exemption.
+                let dirty = test_baseline(&f, run, root).await;
+                std::fs::write(&added, edit).unwrap();
+                assert_eq!(dirty.verify(root), Failed);
+                sqlx::query("UPDATE artifacts SET provenance_json = '{}' WHERE json_extract(provenance_json, '$.source.tool') = 'acp.agent'")
+                    .execute(&f.pool).await.unwrap();
+                let missing = test_baseline(&f, run, root).await;
+                std::fs::write(&added, latest).unwrap();
+                assert_eq!(missing.verify(root), Failed);
+                break;
+            }
+            let launch = launch_review_tree(&f.pool, run, root).await.unwrap();
+            std::fs::write(&added, if turn == 1 { original } else { edit }).unwrap();
+            assert_eq!(baseline.verify(root), Verified, "turn {turn}");
+            let terminal = working_review_tree(root).await.unwrap();
+            let patch = std::process::Command::new("git")
+                .current_dir(root)
+                .args(["diff", "--binary", &launch, &terminal, "--"])
+                .output()
+                .unwrap();
+            assert!(patch.status.success() && !patch.stdout.is_empty());
+            let artifact = f
+                .artifacts
+                .put(
+                    &f.pool,
+                    "text/x-diff",
+                    DataClassification::Internal,
+                    Provenance::tool_output(if turn == 1 { "acp.agent" } else { "git.diff" }, run),
+                    &patch.stdout,
+                )
+                .await
+                .unwrap();
+            ledger::append_next_event(
+                &f.pool,
+                f.session,
+                &Actor::System,
+                &EventBody::PatchProposed {
+                    run_id: run,
+                    changeset_id: codypendent_protocol::ChangeSetId::new(),
+                    artifact,
+                    files: vec!["test_added.py".to_string()],
+                    additions: 1,
+                    deletions: 0,
+                    preview: String::new(),
+                    preview_truncated: true,
+                },
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
+            capture_terminal(&f.pool, f.session, run, None)
+                .await
+                .unwrap();
+            f.complete(
+                run,
+                if turn == 1 {
+                    RunDisposition::Completed { summary: None }
+                } else {
+                    RunDisposition::Failed {
+                        reason: "test command failed".into(),
+                        error: None,
+                    }
+                },
+            )
+            .await;
+            f.release(&binding).await;
+        }
     }
 }

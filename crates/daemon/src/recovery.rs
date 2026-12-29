@@ -125,10 +125,45 @@ pub async fn recover_on_startup(
     );
     let reconciled_effects = processor.reconcile_pending_effects(pool).await?;
 
-    // 4. Cleanly fail every non-resumable live run (no mid-node checkpoint
-    //    exists in Phase 1). `Paused` runs are preserved for an explicit
-    //    `ResumeRun` (see `recover_live_runs`).
+    // A crash can land between CancelRun and its worker callback, or between
+    // publication and the synthetic run's completion. Repair durable outcomes
+    // before the live-run sweep so it cannot turn a successful job into failure.
+    let missing: Vec<(String,String)> = sqlx::query_as(
+        "SELECT r.id, CASE WHEN r.state IN ('Completed','Failed','Cancelled') THEN r.state
+             WHEN j.state = 'completed' THEN 'Completed'
+             WHEN j.state = 'cancelled' THEN 'Cancelled' ELSE 'Failed' END
+         FROM runs r JOIN sessions s ON s.id = r.session_id
+         LEFT JOIN document_publish_jobs j ON j.run_id = r.id
+         WHERE s.state != 'closed' AND (r.state IN ('Completed','Failed','Cancelled')
+               OR (r.state = 'WaitingForApproval' AND j.state IN ('completed','failed','cancelled')))
+           AND NOT EXISTS (SELECT 1 FROM events e WHERE e.session_id = r.session_id
+               AND json_valid(e.body) AND json_extract(e.body, '$.type') = 'RunCompleted'
+               AND json_extract(e.body, '$.run_id') = r.id)"
+    ).fetch_all(pool).await?;
+    for (id, state) in missing {
+        complete_system_run(
+            pool,
+            &artifacts,
+            None,
+            id.parse()?,
+            run_state_from_db(&state),
+            "Restored missing completion from persisted state",
+        )
+        .await?;
+    }
     let (failed_runs, preserved_paused) = recover_live_runs(pool, &artifacts).await?;
+
+    // No worker can still own a terminal run after restart. Keep its checkout
+    // available for handoff and leave paused, queued and orphaned leases alone.
+    sqlx::query(
+        "UPDATE workspace_leases AS l SET state = 'released', released_at = ?
+         WHERE l.state = 'active' AND EXISTS (
+             SELECT 1 FROM runs r WHERE r.id = l.owner_run_id AND r.workspace_lease_id = l.id
+             AND r.state IN ('Completed','Failed','Cancelled'))",
+    )
+    .bind(Utc::now().to_rfc3339())
+    .execute(pool)
+    .await?;
 
     // 5. Expire pending approvals whose run is now terminal — after step 4 that
     //    is every pending approval EXCEPT those of preserved `Paused` runs
@@ -167,13 +202,83 @@ pub async fn recover_on_startup(
 struct RecoveryChronicle {
     run_id: RunId,
     objective: String,
-    /// The terminal kind, always `"Failed"` here.
+    /// The terminal disposition recorded on this run.
     disposition: String,
     /// Human-readable cause.
     summary: String,
     /// The run's last durable event sequence before recovery touched the ledger.
     last_sequence: u64,
     recovered_at: DateTime<Utc>,
+}
+
+/// Complete a synthetic run or repair missing evidence using the same atomic
+/// ledger transition as the model loop. No observed tool results are invented.
+pub async fn complete_system_run(
+    pool: &SqlitePool,
+    artifacts: &ArtifactStore,
+    subscriptions: Option<&SubscriptionHub>,
+    run_id: RunId,
+    state: RunState,
+    message: &str,
+) -> anyhow::Result<()> {
+    let (session, objective): (String, String) =
+        sqlx::query_as("SELECT session_id, objective FROM runs WHERE id = ?")
+            .bind(run_id.to_string())
+            .fetch_one(pool)
+            .await?;
+    let session_id = session.parse()?;
+    let now = Utc::now();
+    let disposition = match state {
+        RunState::Completed => RunDisposition::Completed {
+            summary: Some(message.to_owned()),
+        },
+        RunState::Cancelled => RunDisposition::Cancelled {
+            reason: Some(message.to_owned()),
+        },
+        RunState::Failed => RunDisposition::Failed {
+            reason: message.to_owned(),
+            error: None,
+        },
+        _ => anyhow::bail!("system run needs a terminal disposition"),
+    };
+    let record = RecoveryChronicle {
+        run_id,
+        objective,
+        disposition: projections::run_state_to_db(state).to_owned(),
+        summary: message.to_owned(),
+        last_sequence: crate::ledger::next_sequence(pool, session_id)
+            .await?
+            .saturating_sub(1),
+        recovered_at: now,
+    };
+    let chronicle = artifacts
+        .put(
+            pool,
+            "application/json",
+            DataClassification::Internal,
+            Provenance::system(format!("system-run:{run_id}")),
+            &serde_json::to_vec(&record)?,
+        )
+        .await?;
+    let events = crate::ledger::append_run_terminal(
+        pool,
+        session_id,
+        &Actor::System,
+        state,
+        &EventBody::RunCompleted {
+            run_id,
+            disposition,
+            chronicle,
+        },
+        now,
+    )
+    .await?;
+    if let Some(hub) = subscriptions {
+        for event in events {
+            hub.publish(session_id, event);
+        }
+    }
+    Ok(())
 }
 
 /// Fail every live run in the `runs` table, returning the ids failed. Runs are

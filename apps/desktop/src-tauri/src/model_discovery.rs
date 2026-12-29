@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context};
 use codypendent_integrations::acp_client::{AcpClient, AcpSessionOptions};
 use codypendent_integrations::acp_registry::{self, AcpLaunchSpec};
-use codypendent_protocol::ModelId;
+use codypendent_protocol::{ModelId, HOSTED_AUTO_MODEL_ID, HOSTED_CRITIQUE_MODEL_ID};
 use codypendent_providers::{Catalog, Protocol, Provider};
 use codypendent_runtime::auth::AuthStore;
 use codypendent_runtime::models::{load_models, ModelConfig};
@@ -43,7 +43,10 @@ struct DiscoveryBatch {
 
 enum DiscoveryTask {
     Provider(DiscoveryBatch),
-    Agents(Vec<AcpLaunchSpec>),
+    Agents {
+        specs: Vec<AcpLaunchSpec>,
+        antigravity_first_use: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -125,8 +128,13 @@ where
     let store = acp_registry::AcpRegistryStore::new(data_dir);
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(async move {
-        let specs = tokio::task::spawn_blocking(move || store.installed_agent_specs()).await?;
-        Ok(DiscoveryTask::Agents(specs))
+        Ok(tokio::task::spawn_blocking(move || {
+            agent_discovery_plan(
+                store.installed_agent_specs(),
+                store.can_prepare_launch("antigravity-acp"),
+            )
+        })
+        .await?)
     });
     for provider in catalog.providers().filter(|provider| provider.local) {
         if provider.base_url.as_deref().is_some_and(loopback_endpoint)
@@ -173,6 +181,44 @@ fn spawn_provider(
     tasks.spawn(async move { Ok(DiscoveryTask::Provider(task.await)) });
 }
 
+#[derive(Clone, Default)]
+struct PendingDiscovery {
+    models: Vec<ModelConfig>,
+    families: Vec<DiscoveredFamily>,
+}
+
+impl PendingDiscovery {
+    async fn persist(
+        &mut self,
+        path: &Path,
+        batch: DiscoveryBatch,
+        report: &mut ModelDiscovery,
+    ) -> anyhow::Result<()> {
+        report.detected.push(batch.provider);
+        self.models.extend(batch.models);
+        self.families.extend(batch.family);
+        if self.models.is_empty() && !path.exists() {
+            report.available_default_profiles.clear();
+            report.default_model = None;
+        } else {
+            let path = path.to_path_buf();
+            let pending = self.clone();
+            let defaults = report.available_default_profiles.clone();
+            let (added, default, available) = tokio::task::spawn_blocking(move || {
+                persist_candidates(&path, pending.models, &pending.families, defaults)
+            })
+            .await??;
+            report.added.extend(added);
+            report.default_model = default;
+            report.available_default_profiles = available;
+        }
+        // Only retry failed writes. Replaying a saved batch can undo a manual removal.
+        self.models.clear();
+        report.families.append(&mut self.families);
+        Ok(())
+    }
+}
+
 async fn collect_discovery<F, P>(
     models_path: &Path,
     repository: &Path,
@@ -184,45 +230,25 @@ where
     P: std::future::Future<Output = anyhow::Result<()>>,
 {
     let mut report = ModelDiscovery::default();
-    let mut candidates = Vec::new();
+    let mut pending = PendingDiscovery::default();
     while let Some(result) = tasks.join_next().await {
         match result {
-            Ok(Ok(DiscoveryTask::Agents(specs))) => {
+            Ok(Ok(DiscoveryTask::Agents {
+                specs,
+                antigravity_first_use,
+            })) => {
+                if antigravity_first_use {
+                    spawn_provider(&mut tasks, async { antigravity_first_use_batch() });
+                }
                 for spec in specs {
                     spawn_provider(&mut tasks, discover_agent(spec, repository.to_path_buf()));
                 }
             }
             Ok(Ok(DiscoveryTask::Provider(batch))) => {
-                report.detected.push(batch.provider);
-                candidates.extend(batch.models);
-                report.families.extend(batch.family);
-                // A persist or default-apply failure must not abort the scan
-                // (the JoinSet would cancel every still-running provider) nor
-                // discard the fully-scanned report: both become warnings, and
-                // the next batch retries the whole candidate list. The persist
-                // takes an unbounded flock and fsyncs, so it runs off the
-                // reactor thread like every other models.toml writer.
-                if !candidates.is_empty() || models_path.exists() {
-                    let path = models_path.to_path_buf();
-                    let snapshot = candidates.clone();
-                    let families = report.families.clone();
-                    let persisted = tokio::task::spawn_blocking(move || {
-                        persist_candidates(&path, snapshot, &families)
-                    })
-                    .await;
-                    match persisted {
-                        Ok(Ok((added, default, available))) => {
-                            report.added.extend(added);
-                            report.default_model = default;
-                            report.available_default_profiles = available;
-                        }
-                        Ok(Err(error)) => report
-                            .warnings
-                            .push(format!("Persisting the discovered models failed: {error}")),
-                        Err(error) => report
-                            .warnings
-                            .push(format!("Persisting the discovered models failed: {error}")),
-                    }
+                if let Err(error) = pending.persist(models_path, batch, &mut report).await {
+                    report
+                        .warnings
+                        .push(format!("Persisting the discovered models failed: {error}"));
                 }
                 if let Err(error) = on_progress(report.clone()).await {
                     report
@@ -287,86 +313,101 @@ fn same_model(a: &ModelConfig, b: &ModelConfig) -> bool {
         && a.model == b.model
 }
 
-fn persist_candidates(
-    path: &Path,
-    candidates: Vec<ModelConfig>,
-    families: &[DiscoveredFamily],
-) -> anyhow::Result<(Vec<String>, Option<String>, Vec<String>)> {
-    update_model_entries(path, |current| {
-        let mut added = Vec::new();
-        let mut defaults = Vec::new();
-        for family in families {
-            let DiscoveredFamily::Agent { id, selectors } = family else {
-                if let DiscoveredFamily::Endpoint {
-                    provider_id,
-                    models,
-                    complete: true,
-                    ..
-                } = family
-                {
-                    current.retain(|row| {
-                        row.provider_id.as_deref() != Some(provider_id)
-                            || row.id.0 != format!("{provider_id}/{}", row.model)
-                            || models.contains(&row.model)
-                    });
-                }
-                continue;
-            };
+fn reconcile_family(current: &mut Vec<ModelConfig>, family: &DiscoveredFamily) {
+    match family {
+        DiscoveredFamily::Endpoint {
+            provider_id,
+            models,
+            complete: true,
+            ..
+        } => {
+            current.retain(|row| {
+                row.provider_id.as_deref() != Some(provider_id)
+                    || row.id.0 != format!("{provider_id}/{}", row.model)
+                    || models.contains(&row.model)
+            });
+        }
+        DiscoveredFamily::Agent {
+            id,
+            selectors: Some(_),
+        } => {
             let base = format!("acp/{id}");
-            current.retain_mut(|row| {
+            for row in current {
                 if row.provider != "acp"
                     || (row.id.0 != base && !row.id.0.starts_with(&format!("{base}#")))
                     || acp_registry::agent_id_from_coordinate(&row.model) != *id
                 {
-                    return true;
+                    continue;
                 }
                 let selected =
                     acp_registry::agent_model_from_coordinate(&row.model).map(str::to_owned);
-                if selected.as_ref().is_some_and(|selected| {
-                    selectors
-                        .as_ref()
-                        .is_some_and(|known| !known.is_empty() && !known.contains(selected))
-                }) {
-                    return false;
-                }
-                row.model =
-                    selected.map_or_else(|| id.clone(), |selected| format!("{id}#{selected}"));
-                true
-            });
+                row.model = selected.map_or_else(|| id.clone(), |model| format!("{id}#{model}"));
+            }
         }
+        DiscoveredFamily::Agent {
+            selectors: None, ..
+        }
+        | DiscoveredFamily::Endpoint { .. } => {}
+    }
+}
+
+fn merge_candidate(
+    current: &mut Vec<ModelConfig>,
+    candidate: ModelConfig,
+    added: &mut Vec<String>,
+) -> Option<String> {
+    if candidate.provider == "acp" {
+        if let Some(existing) = current.iter_mut().find(|row| row.id == candidate.id) {
+            if existing.provider != "acp"
+                || acp_registry::agent_id_from_coordinate(&existing.model)
+                    != acp_registry::agent_id_from_coordinate(&candidate.model)
+                || acp_registry::agent_model_from_coordinate(&existing.model)
+                    != acp_registry::agent_model_from_coordinate(&candidate.model)
+            {
+                return None;
+            }
+            existing.model = candidate.model;
+            return Some(candidate.id.0);
+        }
+    } else if let Some(existing) = current.iter().find(|row| same_model(row, &candidate)) {
+        return Some(existing.id.0.clone());
+    } else if current.iter().any(|row| row.id == candidate.id) {
+        return None;
+    }
+    let id = candidate.id.0.clone();
+    added.push(id.clone());
+    current.push(candidate);
+    Some(id)
+}
+
+fn persist_candidates(
+    path: &Path,
+    candidates: Vec<ModelConfig>,
+    families: &[DiscoveredFamily],
+    mut defaults: Vec<String>,
+) -> anyhow::Result<(Vec<String>, Option<String>, Vec<String>)> {
+    update_model_entries(path, |current| {
+        let mut added = Vec::new();
+        for family in families {
+            reconcile_family(current, family);
+        }
+        defaults.retain(|id| current.iter().any(|row| row.id.0 == *id));
         for candidate in candidates {
+            let unverified = candidate.provider == "acp"
+                && families.iter().any(|family| {
+                    matches!(family, DiscoveredFamily::Agent { id, selectors: None }
+                    if *id == acp_registry::agent_id_from_coordinate(&candidate.model))
+                });
+            // First-use and timed-out agents can offer a missing default, but
+            // have no evidence for changing existing version or model pins.
+            if unverified && current.iter().any(|row| row.id == candidate.id) {
+                continue;
+            }
             let eligible = candidate.provider != "acp"
-                || (acp_registry::agent_model_from_coordinate(&candidate.model).is_none()
-                    && !families.iter().any(|family| {
-                        matches!(family, DiscoveredFamily::Agent { id, selectors: None }
-                            if *id == acp_registry::agent_id_from_coordinate(&candidate.model))
-                    }));
-            let id = if candidate.provider == "acp" {
-                if let Some(existing) = current.iter_mut().find(|row| row.id == candidate.id) {
-                    if existing.provider != "acp"
-                        || acp_registry::agent_id_from_coordinate(&existing.model)
-                            != acp_registry::agent_id_from_coordinate(&candidate.model)
-                    {
-                        continue;
-                    }
-                    existing.model = candidate.model.clone();
-                } else {
-                    added.push(candidate.id.0.clone());
-                    current.push(candidate.clone());
-                }
-                Some(candidate.id.0)
-            } else if let Some(existing) = current.iter().find(|row| same_model(row, &candidate)) {
-                Some(existing.id.0.clone())
-            } else if !current.iter().any(|row| row.id == candidate.id) {
-                added.push(candidate.id.0.clone());
-                let id = candidate.id.0.clone();
-                current.push(candidate);
-                Some(id)
-            } else {
-                None
-            };
-            if eligible {
-                if let Some(id) = id.filter(|id| !defaults.contains(id)) {
+                || (!unverified
+                    && acp_registry::agent_model_from_coordinate(&candidate.model).is_none());
+            if let Some(id) = merge_candidate(current, candidate, &mut added) {
+                if eligible && !defaults.contains(&id) {
                     defaults.push(id);
                 }
             }
@@ -395,6 +436,19 @@ fn select_default(
     configured: &[ModelConfig],
     prefer_available: bool,
 ) -> Option<String> {
+    if let Some(id) = pinned {
+        if id.0.starts_with("acp/")
+            || matches!(
+                id.0.as_str(),
+                HOSTED_AUTO_MODEL_ID | HOSTED_CRITIQUE_MODEL_ID
+            )
+            || configured
+                .iter()
+                .any(|row| row.id == *id && row.provider == "acp")
+        {
+            return Some(id.0.clone());
+        }
+    }
     if prefer_available
         && !report.available_default_profiles.is_empty()
         && pinned.is_some_and(|pinned| unavailable_preference(report, pinned, configured))
@@ -415,11 +469,7 @@ fn unavailable_preference(
     };
     report.detected.iter().any(|provider| {
         provider.state == "unavailable"
-            && if current.provider == "acp" {
-                acp_registry::agent_id_from_coordinate(&current.model) == provider.id
-            } else {
-                current.provider_id.as_deref() == Some(provider.id.as_str())
-            }
+            && current.provider_id.as_deref() == Some(provider.id.as_str())
     })
 }
 
@@ -434,29 +484,7 @@ fn reconcile_default(
     let current = configured.iter().find(|row| row.id == *pinned);
     for family in &report.families {
         match family {
-            DiscoveredFamily::Agent { id, selectors } => {
-                let base = format!("acp/{id}");
-                if pinned.0 != base && !pinned.0.starts_with(&format!("{base}#")) {
-                    continue;
-                }
-                let Some(selectors) = selectors else {
-                    return current.map(|_| pinned.0.clone());
-                };
-                let selected = current
-                    .and_then(|row| acp_registry::agent_model_from_coordinate(&row.model))
-                    .or_else(|| pinned.0.split_once('#').map(|(_, selected)| selected));
-                if current.is_some()
-                    && selected.is_none_or(|selected| {
-                        selectors.is_empty() || selectors.iter().any(|known| known == selected)
-                    })
-                {
-                    return Some(pinned.0.clone());
-                }
-                return report
-                    .available_default_profiles
-                    .contains(&base)
-                    .then_some(base);
-            }
+            DiscoveredFamily::Agent { .. } => continue,
             DiscoveredFamily::Endpoint {
                 provider_id,
                 endpoint,
@@ -740,9 +768,60 @@ async fn discover_hosted(
     }
 }
 
+/// Avoid launching the obsolete Gemini CLI during passive scans when the
+/// official Google agent is available. Explicit Gemini CLI pins stay distinct.
+fn agent_discovery_plan(
+    mut specs: Vec<AcpLaunchSpec>,
+    can_prepare_antigravity: bool,
+) -> DiscoveryTask {
+    let installed = specs
+        .iter()
+        .any(|spec| spec.registry_id == "antigravity-acp");
+    if installed || can_prepare_antigravity {
+        specs.retain(|spec| acp_registry::canonical_agent_id(&spec.registry_id) != "gemini");
+    }
+    DiscoveryTask::Agents {
+        specs,
+        antigravity_first_use: can_prepare_antigravity && !installed,
+    }
+}
+
+fn agent_profile(id: &str, selector: Option<&str>) -> ModelConfig {
+    let coordinate = acp_registry::agent_id_from_coordinate(id);
+    let suffix = selector
+        .map(|model| format!("#{model}"))
+        .unwrap_or_default();
+    ModelConfig {
+        id: ModelId(format!("acp/{id}{suffix}")),
+        provider: "acp".into(),
+        base_url: String::new(),
+        model: format!("{coordinate}{suffix}"),
+        api_key_env: String::new(),
+        context_tokens: None,
+        provider_id: None,
+    }
+}
+
+/// Expose the default for explicit use without installing anything, guessing
+/// selectors, or counting a CLI on PATH as a successful sign-in.
+fn antigravity_first_use_batch() -> DiscoveryBatch {
+    let id = "antigravity-acp";
+    DiscoveryBatch {
+        provider: DetectedProvider {
+            id: id.into(),
+            name: "Google Antigravity (Gemini)".into(),
+            kind: "agent".into(),
+            state: "available".into(),
+            detail: "Antigravity CLI detected. The official ACP companion installs on first use. Sign-in has not been checked.".into(),
+        },
+        models: vec![agent_profile(id, None)],
+        family: Some(DiscoveredFamily::Agent { id: id.into(), selectors: None }),
+    }
+}
+
 fn agent_discovery_timeout(agent: &str) -> Duration {
     match acp_registry::canonical_agent_id(agent).as_str() {
-        "claude-acp" | "gemini" => Duration::from_secs(45),
+        "claude-acp" | "gemini" | "antigravity-acp" => Duration::from_secs(45),
         _ => Duration::from_secs(8),
     }
 }
@@ -757,6 +836,10 @@ async fn discover_agent(mut spec: AcpLaunchSpec, repository: PathBuf) -> Discove
         &repository.to_string_lossy(),
         AcpSessionOptions::for_agent(&spec),
     )).await.unwrap_or_else(|_| Err(codypendent_integrations::acp_client::AcpClientError::Handshake("Background discovery timed out; the next task retries with this agent's existing sign-in.".into())));
+    let result = match result {
+        Ok(mut client) => client.shutdown().await.map(|()| client),
+        Err(error) => Err(error),
+    };
     agent_discovery_batch(spec, result)
 }
 
@@ -766,33 +849,18 @@ fn agent_discovery_batch(
 ) -> DiscoveryBatch {
     let (models, state, detail, selectors) = match result {
         Ok(client) => {
-            let base = format!("acp/{}", spec.registry_id);
-            let coordinate = acp_registry::agent_id_from_coordinate(&spec.registry_id);
             let discovered: Vec<_> = client
                 .discovered_models()
                 .into_iter()
                 .filter(|model| chat_model(&model.id))
                 .map(|model| model.id)
                 .collect();
-            let mut profiles = vec![(base.clone(), coordinate.clone())];
-            profiles.extend(
+            let mut models = vec![agent_profile(&spec.registry_id, None)];
+            models.extend(
                 discovered
                     .iter()
-                    .map(|model| (format!("{base}#{model}"), format!("{coordinate}#{model}"))),
+                    .map(|selector| agent_profile(&spec.registry_id, Some(selector))),
             );
-            drop(client);
-            let models = profiles
-                .into_iter()
-                .map(|(id, model)| ModelConfig {
-                    id: ModelId(id),
-                    provider: "acp".into(),
-                    base_url: String::new(),
-                    model,
-                    api_key_env: String::new(),
-                    context_tokens: None,
-                    provider_id: None,
-                })
-                .collect();
             (
                 models,
                 "connected",
@@ -801,15 +869,7 @@ fn agent_discovery_batch(
             )
         }
         Err(error) => (
-            vec![ModelConfig {
-                id: ModelId(format!("acp/{}", spec.registry_id)),
-                provider: "acp".into(),
-                base_url: String::new(),
-                model: acp_registry::agent_id_from_coordinate(&spec.registry_id),
-                api_key_env: String::new(),
-                context_tokens: None,
-                provider_id: None,
-            }],
+            vec![agent_profile(&spec.registry_id, None)],
             "unavailable",
             format!("Installed agent {} could not connect: {error}", spec.name),
             None,
@@ -821,8 +881,12 @@ fn agent_discovery_batch(
     });
     DiscoveryBatch {
         provider: DetectedProvider {
+            name: match spec.registry_id.as_str() {
+                "antigravity-acp" => "Google Antigravity (Gemini)".into(),
+                "gemini" | "gemini-cli" => "Google Gemini CLI (legacy)".into(),
+                _ => spec.name,
+            },
             id: spec.registry_id,
-            name: spec.name,
             kind: "agent".into(),
             state: state.into(),
             detail,
@@ -909,6 +973,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn later_provider_does_not_restore_a_removed_model_or_its_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.toml");
+        let mut report = ModelDiscovery::default();
+        let mut pending = PendingDiscovery::default();
+        pending
+            .persist(&path, endpoint_batch("fast"), &mut report)
+            .await
+            .unwrap();
+        assert_eq!(report.default_model.as_deref(), Some("fast/chat"));
+        codypendent_runtime::models_file::write_model_entries(&path, &[]).unwrap();
+        pending
+            .persist(&path, endpoint_batch("slow"), &mut report)
+            .await
+            .unwrap();
+        let saved = load_models(&path).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id.0, "slow/chat");
+        assert_eq!(report.available_default_profiles, ["slow/chat"]);
+        assert_eq!(report.default_model.as_deref(), Some("slow/chat"));
+    }
+
+    #[tokio::test]
+    async fn persistence_retries_only_unsaved_providers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.toml");
+        let mut report = ModelDiscovery::default();
+        let mut pending = PendingDiscovery::default();
+        assert!(pending
+            .persist(directory.path(), endpoint_batch("fast"), &mut report)
+            .await
+            .is_err());
+        pending
+            .persist(&path, endpoint_batch("slow"), &mut report)
+            .await
+            .unwrap();
+        assert_eq!(
+            report.available_default_profiles,
+            ["fast/chat", "slow/chat"]
+        );
+        assert_eq!(load_models(&path).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn local_models_do_not_wait_for_installed_agent_enumeration() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("models.toml");
@@ -917,7 +1025,7 @@ mod tests {
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(async move {
             enumeration.notified().await;
-            Ok(DiscoveryTask::Agents(Vec::new()))
+            Ok(agent_discovery_plan(Vec::new(), false))
         });
         spawn_provider(&mut tasks, async { endpoint_batch("fast") });
         let report = collect_discovery(&path, directory.path(), tasks, &mut |_| {
@@ -998,6 +1106,8 @@ mod tests {
             "claude",
             "gemini",
             "gemini-cli",
+            "antigravity-acp",
+            "agy",
         ] {
             assert_eq!(agent_discovery_timeout(agent), Duration::from_secs(45));
         }
@@ -1034,7 +1144,8 @@ mod tests {
             config("new-model", "chat:latest"),
             config("my-model", "different"),
         ];
-        let (added, default, _) = persist_candidates(&path, candidates.clone(), &[]).unwrap();
+        let (added, default, _) =
+            persist_candidates(&path, candidates.clone(), &[], Vec::new()).unwrap();
         assert_eq!(added, vec!["new-model"]);
         assert_eq!(default.as_deref(), Some("my-model"));
         let saved = load_models(&path).unwrap();
@@ -1043,7 +1154,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# keep this"));
         assert!(text.contains("voice = 'my-voice'"));
-        assert!(persist_candidates(&path, candidates, &[])
+        assert!(persist_candidates(&path, candidates, &[], Vec::new())
             .unwrap()
             .0
             .is_empty());
@@ -1098,7 +1209,7 @@ mod tests {
         assert_eq!(batch.models.len(), 1);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("models.toml");
-        let (added, default, _) = persist_candidates(&path, batch.models, &[]).unwrap();
+        let (added, default, _) = persist_candidates(&path, batch.models, &[], Vec::new()).unwrap();
         assert_eq!(added, vec!["local-test/local-coder"]);
         assert_eq!(default.as_deref(), Some("local-test/local-coder"));
         assert_eq!(load_models(&path).unwrap()[0].model, "local-coder");
@@ -1118,7 +1229,82 @@ mod tests {
     }
 
     #[test]
-    fn installed_agent_defaults_refresh_old_versions_and_repair_only_disproved_selectors() {
+    fn antigravity_discovery_skips_legacy_handshakes_only_for_official_google() {
+        let plan = |ids: &[&str], can_prepare| {
+            let specs = ids
+                .iter()
+                .map(|&id| AcpLaunchSpec {
+                    registry_id: id.into(),
+                    name: id.into(),
+                    version: "1.0".into(),
+                    command: PathBuf::from(id),
+                    args: vec![],
+                    env: Default::default(),
+                })
+                .collect();
+            let DiscoveryTask::Agents {
+                specs,
+                antigravity_first_use,
+            } = agent_discovery_plan(specs, can_prepare)
+            else {
+                unreachable!()
+            };
+            (
+                specs
+                    .into_iter()
+                    .map(|spec| spec.registry_id)
+                    .collect::<Vec<_>>(),
+                antigravity_first_use,
+            )
+        };
+        for prepare in [true, false] {
+            let (agents, first_use) = plan(
+                &["gemini", "gemini-cli", "codex-acp", "antigravity-acp"],
+                prepare,
+            );
+            assert_eq!(agents, ["codex-acp", "antigravity-acp"]);
+            assert!(!first_use);
+        }
+        let (agents, first_use) = plan(&["gemini", "codex-acp"], true);
+        assert_eq!(agents, ["codex-acp"]);
+        assert!(first_use);
+        let (agents, first_use) = plan(&["gemini", "antigravity-community"], false);
+        assert_eq!(agents, ["gemini", "antigravity-community"]);
+        assert!(!first_use);
+    }
+
+    #[test]
+    fn antigravity_first_use_keeps_legacy_pins_and_waits_for_advertised_selectors() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("models.toml");
+        let legacy = agent_config("acp/gemini#gemini-pro", "gemini@1.2.3#gemini-pro");
+        codypendent_runtime::models_file::write_model_entries(&path, std::slice::from_ref(&legacy))
+            .unwrap();
+        let batch = antigravity_first_use_batch();
+        assert_eq!(batch.provider.state, "available");
+        let (added, selected, eligible) =
+            persist_candidates(&path, batch.models, &[batch.family.unwrap()], Vec::new()).unwrap();
+        assert_eq!(added, ["acp/antigravity-acp"]);
+        assert!(selected.is_none() && eligible.is_empty());
+        let selector = "gemini-pro";
+        let profile = agent_profile("antigravity-acp", Some(selector));
+        assert_eq!(profile.id.0, "acp/antigravity-acp#gemini-pro");
+        assert_eq!(profile.model, "antigravity-acp#gemini-pro");
+        let family = DiscoveredFamily::Agent {
+            id: "antigravity-acp".into(),
+            selectors: Some(vec![selector.into()]),
+        };
+        persist_candidates(&path, vec![profile.clone()], &[family], vec![]).unwrap();
+        let current = load_models(&path).unwrap();
+        assert!(current.contains(&legacy) && current.contains(&profile));
+        assert_eq!(
+            select_default(&ModelDiscovery::default(), Some(&legacy.id), &current, true),
+            Some(legacy.id.0)
+        );
+    }
+
+    #[test]
+    fn installed_agents_refresh_versions_without_dropping_saved_selectors() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("models.toml");
         let manual = agent_config("my-pinned-copilot", "copilot@1.0.98.#auto");
@@ -1139,7 +1325,7 @@ mod tests {
         ];
         candidates.sort_by_key(model_preference);
         let (_, default_model, available_default_profiles) =
-            persist_candidates(&path, candidates, &families).unwrap();
+            persist_candidates(&path, candidates, &families, Vec::new()).unwrap();
         let configured = load_models(&path).unwrap();
         assert_eq!(default_model.as_deref(), Some("acp/copilot"));
         assert_eq!(available_default_profiles, ["acp/copilot"]);
@@ -1159,7 +1345,7 @@ mod tests {
                 .context_tokens,
             Some(12345)
         );
-        assert!(!configured
+        assert!(configured
             .iter()
             .any(|row| row.id.0 == "acp/copilot#retired"));
         assert!(configured.contains(&manual));
@@ -1176,7 +1362,7 @@ mod tests {
                 &configured
             )
             .as_deref(),
-            Some("acp/copilot")
+            Some("acp/copilot#retired")
         );
         assert_eq!(
             reconcile_default(
@@ -1238,20 +1424,25 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("models.toml");
         let (added, default_model, available) =
-            persist_candidates(&path, batch.models.clone(), &families).unwrap();
+            persist_candidates(&path, batch.models.clone(), &families, Vec::new()).unwrap();
         assert_eq!(added, ["acp/gemini"]);
         assert_eq!(default_model, None);
         assert!(available.is_empty());
 
-        let selected = agent_config("acp/gemini#existing-choice", "gemini#existing-choice");
+        let selected = agent_config(
+            "acp/gemini#existing-choice",
+            "gemini@0.46.0#existing-choice",
+        );
+        let base = agent_config("acp/gemini", "gemini@0.46.0");
         codypendent_runtime::models_file::write_model_entries(
             &path,
-            std::slice::from_ref(&selected),
+            &[selected.clone(), base.clone()],
         )
         .unwrap();
-        persist_candidates(&path, batch.models, &families).unwrap();
+        persist_candidates(&path, batch.models, &families, Vec::new()).unwrap();
         let configured = load_models(&path).unwrap();
         assert!(configured.contains(&selected));
+        assert!(configured.contains(&base));
         let report = ModelDiscovery {
             families,
             ..Default::default()
@@ -1263,7 +1454,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_chooses_a_connected_default_but_manual_scans_keep_the_selected_agent() {
+    fn startup_and_manual_scans_never_replace_subscription_or_hosted_pins() {
         let selected = agent_config("acp/claude-acp#opus", "claude-acp#opus");
         let connected = agent_config("acp/codex-acp", "codex-acp");
         let configured = [selected.clone(), connected.clone()];
@@ -1279,10 +1470,18 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(
-            select_default(&report, Some(&selected.id), &configured, true).as_deref(),
-            Some("acp/codex-acp")
-        );
+        for pin in [
+            "acp/claude-acp#opus",
+            "acp/missing",
+            HOSTED_AUTO_MODEL_ID,
+            HOSTED_CRITIQUE_MODEL_ID,
+        ] {
+            let id = ModelId(pin.to_owned());
+            assert_eq!(
+                select_default(&report, Some(&id), &configured, true).as_deref(),
+                Some(pin)
+            );
+        }
         assert_eq!(
             select_default(&report, Some(&selected.id), &configured, false).as_deref(),
             Some("acp/claude-acp#opus")
@@ -1343,11 +1542,11 @@ mod tests {
             models: vec!["current".into()],
             complete,
         };
-        persist_candidates(&path, vec![current.clone()], &[family(false)]).unwrap();
+        persist_candidates(&path, vec![current.clone()], &[family(false)], Vec::new()).unwrap();
         assert!(load_models(&path).unwrap().contains(&retired));
         let families = vec![family(true)];
         let (_, default_model, available_default_profiles) =
-            persist_candidates(&path, vec![current], &families).unwrap();
+            persist_candidates(&path, vec![current], &families, Vec::new()).unwrap();
         let configured = load_models(&path).unwrap();
         assert!(!configured.contains(&retired));
         assert!(configured.contains(&manual));

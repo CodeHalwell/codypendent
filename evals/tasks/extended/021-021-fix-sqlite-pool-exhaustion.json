@@ -1,15 +1,19 @@
 {
   "id": "021-fix-sqlite-pool-exhaustion",
-  "repository_revision": "8e7644ddbbe0dd04052b47f0e2bfefd45b535ee6",
-  "prompt": "Fix SQLite pool leak when queries error out",
+  "repository_revision": "8d237d3f9ad93fac789142035d7c15e142a45fe9b1343239c6ac0c3d134b961d",
+  "prompt": "Fix SQLite pool leak when queries error out. Return the same connection exactly once on success or failure. Propagate query errors.",
   "policy": "coding-balanced",
   "expected": [
+    {
+      "assert": "file-changed",
+      "path": "subject.py"
+    },
     {
       "assert": "tests-pass"
     },
     {
-      "assert": "file-changed",
-      "path": "src/lib.rs"
+      "assert": "patch-scope-limit",
+      "max_files": 1
     }
   ],
   "maximum_cost_usd": 0.5,
