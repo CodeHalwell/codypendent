@@ -8216,22 +8216,11 @@ fn model_card(
         id: config.id,
         provider: config.provider,
         readiness,
-        location: Some(profile.map_or_else(
-            || {
-                if local {
-                    ModelLocationLabel::Local
-                } else {
-                    ModelLocationLabel::Hosted
-                }
-            },
-            |profile| {
-                if profile.is_local() {
-                    ModelLocationLabel::Local
-                } else {
-                    ModelLocationLabel::Hosted
-                }
-            },
-        )),
+        location: Some(if profile.map_or(local, |profile| profile.is_local()) {
+            ModelLocationLabel::Local
+        } else {
+            ModelLocationLabel::Hosted
+        }),
         cost_per_1k_usd: profile.map(|profile| profile.performance.cost_per_1k_tokens_usd),
         // Explicit configuration is the user's budget; profiles advertise model capacity.
         context_tokens: configured_context

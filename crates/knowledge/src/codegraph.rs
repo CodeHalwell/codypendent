@@ -1244,42 +1244,6 @@ pub fn has_unittest_case(source: &str) -> bool {
     false
 }
 
-#[cfg(test)]
-mod unittest_discovery_tests {
-    use super::has_unittest_case;
-
-    #[test]
-    fn resolves_decorated_cases_and_import_bindings() {
-        for (imports, base) in [
-            ("import os, unittest as ut", "ut.TestCase"),
-            ("from unittest import TestCase, skip", "TestCase"),
-            (
-                "from unittest import (\n    skip,\n    TestCase as Case,\n)",
-                "Case",
-            ),
-        ] {
-            let source = format!(
-                "{imports}\n@dec(True)\nclass Suite({base}):\n    @dec(False)\n    def test_item(self): pass\n"
-            );
-            assert!(has_unittest_case(&source), "{source}");
-        }
-    }
-
-    #[test]
-    fn rejects_unrelated_classes_and_unused_import_names() {
-        for (imports, base) in [
-            ("from .unittest import TestCase", "TestCase"),
-            ("from other import TestCase, skip", "TestCase"),
-            ("import unittest as ut", "unittest.TestCase"),
-            ("from unittest import TestCase as Case", "TestCase"),
-        ] {
-            let source =
-                format!("{imports}\nclass Suite({base}):\n    def test_item(self): pass\n");
-            assert!(!has_unittest_case(&source), "{source}");
-        }
-    }
-}
-
 // --------------------------------------------------------------------------
 // Semantic layer — LSP/compiler edge supersession (STEP 4.5)
 // --------------------------------------------------------------------------
@@ -4049,4 +4013,40 @@ fn attr_inner(attr: &str) -> &str {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .trim()
+}
+
+#[cfg(test)]
+mod unittest_discovery_tests {
+    use super::has_unittest_case;
+
+    #[test]
+    fn resolves_decorated_cases_and_import_bindings() {
+        for (imports, base) in [
+            ("import os, unittest as ut", "ut.TestCase"),
+            ("from unittest import TestCase, skip", "TestCase"),
+            (
+                "from unittest import (\n    skip,\n    TestCase as Case,\n)",
+                "Case",
+            ),
+        ] {
+            let source = format!(
+                "{imports}\n@dec(True)\nclass Suite({base}):\n    @dec(False)\n    def test_item(self): pass\n"
+            );
+            assert!(has_unittest_case(&source), "{source}");
+        }
+    }
+
+    #[test]
+    fn rejects_unrelated_classes_and_unused_import_names() {
+        for (imports, base) in [
+            ("from .unittest import TestCase", "TestCase"),
+            ("from other import TestCase, skip", "TestCase"),
+            ("import unittest as ut", "unittest.TestCase"),
+            ("from unittest import TestCase as Case", "TestCase"),
+        ] {
+            let source =
+                format!("{imports}\nclass Suite({base}):\n    def test_item(self): pass\n");
+            assert!(!has_unittest_case(&source), "{source}");
+        }
+    }
 }

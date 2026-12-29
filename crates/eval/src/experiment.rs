@@ -357,8 +357,13 @@ pub fn build_arm_result(
         }
     }
 
-    let mean_over =
-        |sum: f64, count: usize| -> Option<f64> { (count > 0).then(|| sum / (count as f64)) };
+    let mean_over = |sum: f64, count: usize| {
+        if count == 0 {
+            None
+        } else {
+            Some(sum / count as f64)
+        }
+    };
 
     Some(RouteArmResult {
         arm,

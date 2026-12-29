@@ -198,11 +198,7 @@ impl UnifiedExecManager {
         read: ReadBudget,
     ) -> Result<ExecOutput, UnifiedExecError> {
         let start = Instant::now();
-        let cmd_display = format!(
-            "{} {}",
-            spec.program.display(),
-            spec.args.as_slice().join(" ")
-        );
+        let cmd_display = format!("{} {}", spec.program.display(), spec.args.join(" "));
 
         let process = Arc::new(UnifiedExecProcess::spawn(&spec)?);
         let handles = process.output_handles();
