@@ -163,7 +163,88 @@ async fn zero_tests_do_not_count_as_a_pass() {
         .await
         .unwrap();
     assert!(!result.passed);
-    assert!(result.output.contains("No tests were detected."));
+    assert!(result.output.contains("No passing tests were detected."));
+}
+
+#[tokio::test]
+#[ignore = "requires a local Go installation"]
+async fn real_go_suite_rejects_all_skipped_and_accepts_mixed_results() {
+    let work = tempfile::tempdir().unwrap();
+    fs::write(
+        work.path().join("go.mod"),
+        "module example.org/review\n\ngo 1.20\n",
+    )
+    .unwrap();
+    let skip = r#"package review
+import "testing"
+func TestSkipped(t *testing.T) { t.Skip("missing fixture") }
+"#;
+    for (extra, expected) in [("", false), ("func TestPass(t *testing.T) {}\n", true)] {
+        fs::write(work.path().join("review_test.go"), format!("{skip}{extra}")).unwrap();
+        let report = runner::run(work.path(), runner::Suite::Named(runner::Named::Go))
+            .await
+            .unwrap();
+        assert!(
+            report.output.contains("--- SKIP: TestSkipped"),
+            "{}",
+            report.output
+        );
+        assert_eq!(report.passed, expected, "{}", report.output);
+    }
+}
+
+#[tokio::test]
+async fn go_test_requires_a_named_pass_even_if_output_claims_success() {
+    let package = br#"{"Action":"output","Package":"example","Output":"ok  example\n"}
+{"Action":"pass","Package":"example"}
+"#;
+    let (text, passed) = runner::go_output(&package[..]).await.unwrap();
+    assert_eq!(text, "ok  example\n");
+    assert!(!passed);
+
+    // The suffix of a single oversized line must not become a new event.
+    let oversized = "x".repeat(65536) + "{\"Action\":\"pass\",\"Test\":\"TestFake\"}\n";
+    let (_, passed) = runner::go_output(oversized.as_bytes()).await.unwrap();
+    assert!(!passed);
+
+    let skipped = br#"{"Action":"run","Package":"example","Test":"TestSkipped"}
+{"Action":"output","Package":"example","Test":"TestSkipped","Output":"--- PASS: TestFake (0.00s)\n"}
+{"Action":"output","Package":"example","Test":"TestSkipped","Output":"{\"Action\":\"pass\",\"Test\":\"TestFake\"}\n"}
+{"Action":"skip","Package":"example","Test":"TestSkipped"}
+{"Action":"pass","Package":"example"}
+"#;
+    let (text, passed) = runner::go_output(&skipped[..]).await.unwrap();
+    assert_eq!(
+        text,
+        "--- PASS: TestFake (0.00s)\n{\"Action\":\"pass\",\"Test\":\"TestFake\"}\n"
+    );
+    assert!(!passed);
+}
+
+#[tokio::test]
+async fn go_test_remembers_an_early_pass_after_the_output_tail_and_a_skip() {
+    let mut events = String::from(
+        r#"{"Action":"run","Package":"example","Test":"TestFirst"}
+{"Action":"output","Package":"example","Test":"TestFirst","Output":"--- PASS: TestFirst (0.00s)\n"}
+{"Action":"pass","Package":"example","Test":"TestFirst"}
+{"Action":"run","Package":"example","Test":"TestLast"}
+"#,
+    );
+    let noisy = serde_json::json!({
+        "Action": "output", "Package": "example", "Test": "TestLast",
+        "Output": "x".repeat(1023) + "\n",
+    });
+    events.push_str(&format!("{noisy}\n").repeat(40));
+    events.push_str(
+        r#"{"Action":"output","Package":"example","Test":"TestLast","Output":"--- SKIP: TestLast (0.00s)\n"}
+{"Action":"skip","Package":"example","Test":"TestLast"}
+"#,
+    );
+    let (text, passed) = runner::go_output(events.as_bytes()).await.unwrap();
+    assert!(passed);
+    assert!(text.len() <= 32 * 1024);
+    assert!(!text.contains("TestFirst"));
+    assert!(text.ends_with("\n--- SKIP: TestLast (0.00s)\n"));
 }
 
 #[tokio::test]

@@ -7,7 +7,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     process::Command,
 };
 
@@ -43,7 +43,7 @@ fn command(root: &Path, suite: Named) -> Result<Command> {
         Named::Python => ("python3", &["-m", "unittest", "discover"]),
         Named::Pytest => ("python3", &["-m", "pytest", "-q"]),
         Named::Rust => ("cargo", &["test", "--offline"]),
-        Named::Go => ("go", &["test", "./..."]),
+        Named::Go => ("go", &["test", "-json", "./..."]),
     };
     let mut command = project_runtime(root, exe)?;
     command.args(args);
@@ -78,6 +78,13 @@ fn configure(work: &Path, suite: Suite) -> Result<(Command, Named)> {
     }
 }
 
+fn append_tail(output: &mut Vec<u8>, bytes: &[u8]) {
+    output.extend_from_slice(bytes);
+    if output.len() > 32768 {
+        output.drain(..output.len() - 32768);
+    }
+}
+
 async fn tail(mut stream: impl AsyncRead + Unpin) -> Result<String> {
     let mut buffer = [0u8; 8192];
     let mut output = Vec::new();
@@ -86,12 +93,52 @@ async fn tail(mut stream: impl AsyncRead + Unpin) -> Result<String> {
         if size == 0 {
             break;
         }
-        output.extend_from_slice(&buffer[..size]);
-        if output.len() > 32768 {
-            output.drain(..output.len() - 32768);
-        }
+        append_tail(&mut output, &buffer[..size]);
     }
     Ok(String::from_utf8_lossy(&output).to_string())
+}
+
+// A Go package passes even if every test skipped. Inspect each stdout
+// event before truncating the user-facing log, ignoring package summaries.
+pub(super) async fn go_output(stream: impl AsyncRead + Unpin) -> Result<(String, bool)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Event {
+        action: String,
+        test: Option<String>,
+        output: Option<String>,
+    }
+
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    let mut output = Vec::new();
+    let mut passed = false;
+    let mut oversized = false;
+    loop {
+        line.clear();
+        let size = (&mut reader)
+            .take(65536)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if size == 0 {
+            break;
+        }
+        if !line.ends_with(b"\n") {
+            // Bound memory and never interpret fragments as separate events.
+            oversized = true;
+            continue;
+        }
+        if std::mem::take(&mut oversized) {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_slice::<Event>(&line) {
+            passed |= event.action == "pass" && event.test.is_some_and(|name| !name.is_empty());
+            if let Some(text) = event.output {
+                append_tail(&mut output, text.as_bytes());
+            }
+        }
+    }
+    Ok((String::from_utf8_lossy(&output).into_owned(), passed))
 }
 
 fn positive(line: &str, prefix: &str) -> bool {
@@ -116,7 +163,7 @@ fn node_pass(line: &str) -> bool {
     positive(line, "# pass ") || positive(line, "ℹ pass ")
 }
 
-fn had_tests(suite: Named, output: &str) -> bool {
+fn had_tests(suite: Named, output: &str, go_passed: bool) -> bool {
     let lines = || output.lines().map(str::trim);
     match suite {
         Named::Python => {
@@ -125,7 +172,7 @@ fn had_tests(suite: Named, output: &str) -> bool {
         }
         Named::Node => lines().any(node_pass),
         Named::Rust => lines().any(|s| positive(s, "test result: ok. ")),
-        Named::Go => lines().any(|s| s.starts_with("ok") && !s.contains("[no tests to run]")),
+        Named::Go => go_passed,
         Named::Pytest => lines().any(passed_count),
         Named::Npm => lines().any(|s| {
             node_pass(s)
@@ -176,8 +223,15 @@ pub(super) async fn run(work: &Path, suite: Suite) -> Result<Report> {
     let pid = child
         .id()
         .and_then(|pid| rustix::process::Pid::from_raw(pid as i32));
+    let read_stdout = async {
+        if matches!(runner, Named::Go) {
+            go_output(stdout).await
+        } else {
+            Ok((tail(stdout).await?, false))
+        }
+    };
     let result = tokio::time::timeout(Duration::from_secs(120), async {
-        tokio::join!(child.wait(), tail(stdout), tail(stderr))
+        tokio::join!(child.wait(), read_stdout, tail(stderr))
     })
     .await;
     #[cfg(unix)]
@@ -186,11 +240,12 @@ pub(super) async fn run(work: &Path, suite: Suite) -> Result<Report> {
     }
     let (status, out, err) = result.context("Tests stopped after 120 seconds.")?;
     let status = status?;
-    let output = format!("{}\n{}\n{}", out?, err?, status);
-    let passed = status.success() && had_tests(runner, &output);
+    let (out, go_passed) = out?;
+    let output = format!("{out}\n{}\n{status}", err?);
+    let passed = status.success() && had_tests(runner, &output, go_passed);
     let output =
         if !passed && (status.success() || output.lines().any(|s| s.starts_with("Ran 0 tests "))) {
-            format!("No tests were detected. Choose a different test command.\n{output}")
+            format!("No passing tests were detected. Choose a different test command.\n{output}")
         } else {
             output
         };
