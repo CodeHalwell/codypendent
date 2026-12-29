@@ -1,5 +1,6 @@
 //! Rebuild every candidate from authenticated patch artifacts and the current commit.
 mod checkpoint;
+mod dependencies;
 mod runner;
 mod scratch;
 mod selection;
@@ -266,15 +267,13 @@ async fn perform(
                     clean.head == scratch.head,
                     "HEAD changed. Preview again before comparing."
                 );
-                let before = clean.export().await?;
                 review.baseline = Some(
-                    runner::run(before.path(), suite.clone())
+                    dependencies::run(root, &clean, suite.clone())
                         .await
                         .context("Could not run the baseline suite")?,
                 );
             }
-            let files = scratch.export().await?;
-            let result = runner::run(files.path(), suite).await?;
+            let result = dependencies::run(root, &scratch, suite).await?;
             if result.passed {
                 ensure!(
                     scratch::head(root).await? == scratch.head,

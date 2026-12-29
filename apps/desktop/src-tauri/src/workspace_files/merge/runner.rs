@@ -5,7 +5,12 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     process::Command,
@@ -76,6 +81,56 @@ fn configure(work: &Path, suite: Suite) -> Result<(Command, Named)> {
             Ok((Command::from(cmd), suite))
         }
     }
+}
+
+// Resolve before isolating HOME. Only the module cache crosses into the
+// review process, never GOPATH or other settings from `go env -w`.
+pub(super) fn go_module_cache(
+    home: Option<&Path>,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    let value = |key: &str| env(key).filter(|v| !v.is_empty());
+    if let Some(cache) = value("GOMODCACHE") {
+        return Some(cache.into());
+    }
+    let config = match value("GOENV") {
+        Some(file) if file == "off" => None,
+        Some(file) => Some(PathBuf::from(file)),
+        None => {
+            #[cfg(target_os = "macos")]
+            let dir = home.map(|p| p.join("Library/Application Support"));
+            #[cfg(windows)]
+            let dir = value("APPDATA").map(PathBuf::from);
+            #[cfg(not(any(target_os = "macos", windows)))]
+            let dir = value("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| home.map(|p| p.join(".config")));
+            dir.map(|p| p.join("go/env"))
+        }
+    };
+    let settings = config
+        .filter(|p| p.is_absolute() && p.metadata().is_ok_and(|m| m.is_file() && m.len() <= 65536))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let saved = |prefix: &str| {
+        settings
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix(prefix))
+            .filter(|s| !s.is_empty())
+            .map(OsString::from)
+    };
+    if let Some(cache) = saved("GOMODCACHE=") {
+        return Some(cache.into());
+    }
+    let root = match value("GOPATH").or_else(|| saved("GOPATH=")) {
+        Some(paths) => std::env::split_paths(&paths)
+            .next()
+            .filter(|p| !p.as_os_str().is_empty())?,
+        None => home?.join("go"),
+    };
+    Some(root.join("pkg/mod"))
 }
 
 fn append_tail(output: &mut Vec<u8>, bytes: &[u8]) {
@@ -188,6 +243,14 @@ fn had_tests(suite: Named, output: &str, go_passed: bool) -> bool {
 pub(super) async fn run(work: &Path, suite: Suite) -> Result<Report> {
     let home = tempfile::tempdir()?;
     let (mut command, runner) = configure(work, suite)?;
+    if matches!(runner, Named::Go) {
+        command.env("GOENV", "off");
+        if let Some(cache) =
+            go_module_cache(std::env::home_dir().as_deref(), |k| std::env::var_os(k))
+        {
+            command.env("GOMODCACHE", std::path::absolute(cache)?);
+        }
+    }
     if matches!(runner, Named::Rust) {
         // Offline Cargo and its toolchain proxy must resolve their caches
         // against the original home, even for a single test launched via Node.
@@ -201,6 +264,11 @@ pub(super) async fn run(work: &Path, suite: Suite) -> Result<Report> {
                 command.env(key, path);
             }
         }
+    }
+    if matches!(runner, Named::Npm | Named::Node) {
+        command
+            .env("npm_config_offline", "true")
+            .env("npm_config_update_notifier", "false");
     }
     #[cfg(unix)]
     command.process_group(0);

@@ -20,7 +20,6 @@ fn escape(title: &str) -> String {
 
 fn run_js(root: &Path, path: &str, name: &str, coverage: bool, runner: Runner) -> Result<Command> {
     let mut node = project_runtime(root, "node")?;
-    let entry = format!("./{path}");
     if runner == Runner::Node {
         node.args(["--test", "--test-reporter=tap"]);
         if !name.is_empty() {
@@ -29,18 +28,32 @@ fn run_js(root: &Path, path: &str, name: &str, coverage: bool, runner: Runner) -
         if coverage {
             node.arg("--experimental-test-coverage");
         }
-        node.arg(entry);
+        node.arg(format!("./{path}"));
     } else {
-        let script = root
-            .join("node_modules/vitest/vitest.mjs")
-            .canonicalize()
-            .context("This project needs a local Vitest installation")?;
+        // Run in the owning package so Vitest loads its config. The runner
+        // itself may be installed there or hoisted to a workspace ancestor.
+        let file = root.join(path);
+        let ancestors = file
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(root));
+        let package = ancestors
+            .clone()
+            .find(|dir| dir.join("package.json").is_file())
+            .unwrap_or(root);
+        let script = ancestors
+            .map(|dir| dir.join("node_modules/vitest/vitest.mjs"))
+            .find(|file| file.is_file())
+            .context("This project needs a local Vitest installation")?
+            .canonicalize()?;
         ensure!(
             script.starts_with(root) && script.is_file(),
             "Invalid local Vitest installation"
         );
-        node.arg(script)
-            .args(["run", "--maxWorkers=1", "--reporter=tap", &entry]);
+        node.current_dir(package)
+            .arg(script)
+            .args(["run", "--maxWorkers=1", "--reporter=tap"])
+            .arg(Path::new(".").join(file.strip_prefix(package)?));
         if !name.is_empty() {
             node.arg("-t").arg(format!("(?:^| ){}", &escape(name)[1..]));
         }

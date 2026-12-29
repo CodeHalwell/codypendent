@@ -193,6 +193,45 @@ func TestSkipped(t *testing.T) { t.Skip("missing fixture") }
     }
 }
 
+#[test]
+fn go_test_module_cache_uses_original_home_and_first_gopath() {
+    let original = tempfile::tempdir().unwrap();
+    let home = original.path();
+    let first = home.join("first workspace");
+    let paths = std::env::join_paths([first.clone(), home.join("second")]).unwrap();
+    let resolve = |gopath: &std::ffi::OsStr| {
+        runner::go_module_cache(Some(home), |key| match key {
+            "GOENV" => Some("off".into()),
+            "GOPATH" => Some(gopath.into()),
+            _ => None,
+        })
+    };
+    assert_eq!(resolve("".as_ref()), Some(home.join("go/pkg/mod")));
+    assert_eq!(resolve(&paths), Some(first.join("pkg/mod")));
+}
+
+#[test]
+fn go_test_module_cache_respects_saved_settings_and_explicit_overrides() {
+    let original = tempfile::tempdir().unwrap();
+    let home = original.path();
+    let config = home.join("go.env");
+    let saved = home.join("saved");
+    let custom = home.join("custom");
+    let resolve = |override_key: &str| {
+        runner::go_module_cache(Some(home), |key| match key {
+            "GOENV" => Some(config.clone().into_os_string()),
+            _ if key == override_key => Some(custom.clone().into_os_string()),
+            _ => None,
+        })
+    };
+    fs::write(&config, format!("GOPATH={}\n", saved.display())).unwrap();
+    assert_eq!(resolve(""), Some(saved.join("pkg/mod")));
+    assert_eq!(resolve("GOPATH"), Some(custom.join("pkg/mod")));
+    fs::write(&config, format!("GOMODCACHE={}\n", saved.display())).unwrap();
+    assert_eq!(resolve("GOPATH"), Some(saved));
+    assert_eq!(resolve("GOMODCACHE"), Some(custom));
+}
+
 #[tokio::test]
 async fn go_test_requires_a_named_pass_even_if_output_claims_success() {
     let package = br#"{"Action":"output","Package":"example","Output":"ok  example\n"}
@@ -308,6 +347,79 @@ async fn unittest_requires_a_pass_beyond_skips_and_expected_failures() {
         assert!(report.output.contains("OK ("), "{}", report.output);
         assert_eq!(report.passed, should_pass, "{}", report.output);
     }
+}
+
+#[tokio::test]
+async fn node_modules_compare_uses_the_selected_tests_package_and_private_dependencies() {
+    let (checkout, patches) = setup().await;
+    let root = checkout.path();
+    let package = root.join("packages/app");
+    let modules = package.join("node_modules");
+    fs::create_dir_all(modules.join("vitest")).unwrap();
+    fs::create_dir_all(package.join("test")).unwrap();
+    fs::write(package.join("package.json"), "{}").unwrap();
+    fs::write(package.join(".gitignore"), "node_modules/\n").unwrap();
+    fs::write(
+        package.join("test/file.test.js"),
+        "test('adds', () => {});\n",
+    )
+    .unwrap();
+    fs::write(modules.join("marker"), "pristine").unwrap();
+    fs::write(
+        modules.join("vitest/vitest.mjs"),
+        r#"import fs from 'node:fs';
+if (!process.argv.includes('./test/file.test.js')) throw Error('wrong test path');
+if (fs.readFileSync('node_modules/marker', 'utf8') !== 'pristine') throw Error('shared files');
+fs.writeFileSync('node_modules/marker', 'changed');
+if (fs.readFileSync('../../one', 'utf8').trim() !== 'alpha') {
+    console.log('not ok 1 - baseline');
+    process.exit(1);
+}
+console.log('ok 1 - adds');
+"#,
+    )
+    .unwrap();
+    git_ok(
+        root,
+        &[
+            "add",
+            "packages/app/package.json",
+            "packages/app/test/file.test.js",
+            "packages/app/.gitignore",
+        ],
+    );
+    git_ok(root, &["commit", "-qm", "nested test"]);
+    let patches = patches[..1].to_vec();
+    let preview = run_review(root, patches.clone(), vec![], Action::Preview)
+        .await
+        .unwrap();
+    let suite = serde_json::from_value(serde_json::json!({
+        "test":{"kind":"test","path":"packages/app/test/file.test.js","name":"adds","runner":"vitest","coverage":false}
+    })).unwrap();
+    let run = run_review(
+        root,
+        patches,
+        vec![],
+        Action::Compare {
+            expected: preview.version,
+            suite,
+        },
+    )
+    .await
+    .unwrap();
+    let baseline = run.baseline.unwrap();
+    assert!(
+        !baseline.passed && baseline.output.contains("not ok 1 - baseline"),
+        "{}",
+        baseline.output
+    );
+    let candidate = run.report.unwrap();
+    assert!(candidate.passed, "{}", candidate.output);
+    assert_eq!(
+        fs::read_to_string(modules.join("marker")).unwrap(),
+        "pristine"
+    );
+    assert_eq!(fs::read_to_string(root.join("one")).unwrap(), "base\n");
 }
 
 #[tokio::test]
